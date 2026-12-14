@@ -905,7 +905,7 @@ export async function listFactsRecent(ownerKey: string, limit: number): Promise<
       for (const d of docs) {
         const fact = toFact(d.id, d.data());
         seen.add(fact.id);
-        if (ownerMatches(fact.pairing || 'legacy', owner)) visible.push(fact);
+        if (!fact.deleted && ownerMatches(fact.pairing || 'legacy', owner)) visible.push(fact);
         if (visible.length >= limit) break;
       }
       if (docs.length < 500) { exhausted = true; break; }
@@ -926,7 +926,7 @@ export async function listFactsRecent(ownerKey: string, limit: number): Promise<
           const data = d.data();
           if (typeof data.updatedAtMs === 'number') continue; // ordered scan already covered it
           const fact = toFact(d.id, data);
-          if (ownerMatches(fact.pairing || 'legacy', owner)) visible.push(fact);
+          if (!fact.deleted && ownerMatches(fact.pairing || 'legacy', owner)) visible.push(fact);
         }
         if (page.docs.length < 500) break;
         last = page.docs[page.docs.length - 1];

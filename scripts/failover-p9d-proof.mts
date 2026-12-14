@@ -200,12 +200,12 @@ try {
   await setUsesToday('gemini', KEY_B, 199, 'proj-drill');
   await setUsesToday('gemini', KEY_C, 0, 'proj-other');
   await ok('boundary 499: the shared project is still selectable and serves via key A', async () => {
-    const ids = (await listRouterKeys('gemini', { ownerKey: 'legacy' })).map((k) => k.key);
+    const ids = (await listRouterKeys('gemini', { unfiltered: true })).map((k) => k.key);
     assert.ok(ids.includes(KEY_A), 'key A must stay at 499 combined uses');
     calls.length = 0;
     const routed = await routeChatCompletion({
       model: 'auto:smart',
-      ownerKey: 'legacy',
+      unfiltered: true,
       messages: [{ role: 'user', content: 'boundary 499 check' }],
       stream: false,
     });
@@ -220,7 +220,7 @@ try {
   // the project-unit check can skip them).
   await setUsesToday('gemini', KEY_B, 200, 'proj-drill');
   await ok('project budget: two keys in one project at 300+200 are both skipped, other project stays', async () => {
-    const ids = (await listRouterKeys('gemini', { ownerKey: 'legacy' })).map((k) => k.key);
+    const ids = (await listRouterKeys('gemini', { unfiltered: true })).map((k) => k.key);
     assert.ok(!ids.includes(KEY_A), 'key A must be skipped at 500 combined uses');
     assert.ok(!ids.includes(KEY_B), 'key B must be skipped at 500 combined uses');
     assert.ok(ids.includes(KEY_C), 'key C (other project) must stay');
@@ -230,7 +230,7 @@ try {
   calls.length = 0;
   const routed = await routeChatCompletion({
     model: 'auto:smart',
-    ownerKey: 'legacy',
+    unfiltered: true,
     messages: [{ role: 'user', content: 'budget-skip route check' }],
     stream: false,
   });
@@ -250,19 +250,19 @@ try {
   await setUsesToday('gemini', KEY_D, 500);
   await setUsesToday('gemini', KEY_E, 0);
   await ok('unlabeled key at 500 is skipped on its own, unlabeled key at 0 stays', async () => {
-    const ids = (await listRouterKeys('gemini', { ownerKey: 'legacy' })).map((k) => k.key);
+    const ids = (await listRouterKeys('gemini', { unfiltered: true })).map((k) => k.key);
     assert.ok(!ids.includes(KEY_D), 'unlabeled key D at 500 must be skipped');
     assert.ok(ids.includes(KEY_E), 'unlabeled key E at 0 must stay');
   });
   await setUsesToday('gemini', KEY_E, 500);
   await setUsesToday('gemini', KEY_C, 500, 'proj-other');
   await ok('no selectable key: the route throws KEYS_UNSELECTABLE (keys exist, all over budget)', async () => {
-    assert.deepEqual((await listRouterKeys('gemini', { ownerKey: 'legacy' })).map((k) => k.key), [], 'no key must be selectable');
+    assert.deepEqual((await listRouterKeys('gemini', { unfiltered: true })).map((k) => k.key), [], 'no key must be selectable');
     let thrown: unknown = null;
     try {
       await routeChatCompletion({
         model: 'auto:smart',
-        ownerKey: 'legacy',
+        unfiltered: true,
         messages: [{ role: 'user', content: 'keyless check' }],
         stream: false,
       });

@@ -234,7 +234,7 @@ await check('L3: a 400 does not park the key (model failure only)', async () => 
   fetchMode = 'fail-400';
   let thrown: unknown;
   try {
-    await router.routeChatCompletion({ model: MODEL, messages: [{ role: 'user', content: 'hi' }], stream: false, ownerKey: 'legacy' });
+    await router.routeChatCompletion({ model: MODEL, messages: [{ role: 'user', content: 'hi' }], stream: false, ownerKey: 'legacy', unfiltered: true });
   } catch (err) {
     thrown = err;
   } finally {
@@ -251,7 +251,7 @@ await check('L3: a 400 does not park the key (model failure only)', async () => 
 await check('L3: a 404 does not park the key either', async () => {
   fetchMode = 'fail-404';
   try {
-    await router.routeChatCompletion({ model: MODEL, messages: [{ role: 'user', content: 'hi' }], stream: false, ownerKey: 'legacy' });
+    await router.routeChatCompletion({ model: MODEL, messages: [{ role: 'user', content: 'hi' }], stream: false, ownerKey: 'legacy', unfiltered: true });
     assert.fail('the 404 turn must throw');
   } catch (err) {
     assert.ok(err instanceof Error && /HTTP 404/.test(err.message), `the throw must carry the 404, got: ${err instanceof Error ? err.message : String(err)}`);
@@ -275,7 +275,7 @@ await check('L2: a >1 MB body throws, counts each delivered use once, key stays 
   fetchMode = 'big-body';
   let thrown: unknown;
   try {
-    await router.routeChatCompletion({ model: MODEL, messages: [{ role: 'user', content: 'hi' }], stream: false, ownerKey: 'legacy' });
+    await router.routeChatCompletion({ model: MODEL, messages: [{ role: 'user', content: 'hi' }], stream: false, ownerKey: 'legacy', unfiltered: true });
   } catch (err) {
     thrown = err;
   } finally {
@@ -411,7 +411,7 @@ await check('L3: a 500 still parks the key (negative control)', async () => {
   const { id } = await routerKeys.addRouterKey('gemini', GEM_F);
   fetchMode = 'fail-500';
   try {
-    await router.routeChatCompletion({ model: MODEL, messages: [{ role: 'user', content: 'hi' }], stream: false, ownerKey: 'legacy' });
+    await router.routeChatCompletion({ model: MODEL, messages: [{ role: 'user', content: 'hi' }], stream: false, ownerKey: 'legacy', unfiltered: true });
     assert.fail('the 500 turn must throw');
   } catch (err) {
     assert.ok(err instanceof Error && /HTTP 500/.test(err.message), `the throw must carry the 500, got: ${err instanceof Error ? err.message : String(err)}`);

@@ -151,7 +151,7 @@ await fs.writeFile(USAGE_PATH, JSON.stringify({
   'gemini-3.8-flash': { requests: 7, promptTokens: 70, completionTokens: 7 },
 }, null, 2), 'utf-8');
 
-const allGemini = await listRouterKeys('gemini');
+const allGemini = await listRouterKeys('gemini', { unfiltered: true });
 const keyA = allGemini.find((k) => k.key === KEY_A);
 const keyB = allGemini.find((k) => k.key === KEY_B);
 assert.ok(keyA, 'expected fake key A in the router pool');
@@ -179,6 +179,7 @@ const prefixB = fingerprintPrefix(keyFingerprint(KEY_B));
   // (b) Two turns, one pinned to each key, then read router-usage.json.
   // Direct model (not auto:smart) so the served model is deterministic.
   const routedA = await routeChatCompletion({
+      unfiltered: true,
     model: 'gemini-3.8-flash',
     messages: [{ role: 'user', content: 'attribution turn A' }],
     stream: false,
@@ -186,6 +187,7 @@ const prefixB = fingerprintPrefix(keyFingerprint(KEY_B));
   });
   await routedA.response.text();
   const routedB = await routeChatCompletion({
+      unfiltered: true,
     model: 'gemini-3.8-flash',
     messages: [{ role: 'user', content: 'attribution turn B' }],
     stream: false,

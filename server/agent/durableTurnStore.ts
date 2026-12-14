@@ -474,10 +474,7 @@ export async function pruneDurableTurnCheckpoints(
     for (const entry of all) {
       // A09-L2: running checkpoints older than the prune age are
       // retired too — otherwise stale running records accumulate and
-      // are re-listed every boot when resume keeps deferring. A
-      // running record younger than the 30-day cap is never pruned.
-      const runningCap = 30 * 24 * 60 * 60 * 1000;
-      if (entry.data.status === 'running' && now - (entry.updatedAtMs || entry.data.updatedAt || 0) <= runningCap) continue;
+      // are re-listed every boot when resume keeps deferring.
       const last =
         entry.updatedAtMs ||
         (typeof entry.data.updatedAt === 'number' ? entry.data.updatedAt : 0) ||
@@ -542,7 +539,6 @@ export async function pruneDiskTurnCheckpoints(
       const raw = await fs.readFile(target, 'utf-8');
       const parsed: unknown = JSON.parse(raw);
       if (!isRecord(parsed)) continue;
-      if (parsed.status === 'running' && now - (typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0) <= 30 * 24 * 60 * 60 * 1000) continue;
       // Running records retire by age like terminal ones (A09-L2).
       const updatedAt = typeof parsed.updatedAt === 'number' ? parsed.updatedAt : NaN;
       const startedAt = typeof parsed.startedAt === 'number' ? parsed.startedAt : NaN;

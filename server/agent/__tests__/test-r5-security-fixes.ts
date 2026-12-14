@@ -206,6 +206,7 @@ try {
         messages: [{ role: 'user', content: 'hi' }],
         stream: false,
         ownerKey: 'legacy',
+        unfiltered: true,
       });
     } catch (err: unknown) {
       thrown = err;
@@ -248,6 +249,7 @@ try {
         messages: [{ role: 'user', content: 'hi' }],
         stream: false,
         ownerKey: 'legacy',
+        unfiltered: true,
       });
     } catch (err: unknown) {
       thrown = err;

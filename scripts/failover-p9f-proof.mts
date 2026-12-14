@@ -179,7 +179,7 @@ const ok = (name: string, fn: () => void) => { fn(); passed++; console.log(`  PA
 await refreshCatalog();
 
 async function routerKeyIdFor(keyValue: string): Promise<string> {
-  const keys = await listRouterKeys('gemini');
+  const keys = await listRouterKeys('gemini', { unfiltered: true });
   const found = keys.find((k) => k.key === keyValue);
   assert.ok(found, `expected ${keyValue.slice(0, 12)}… in the router pool`);
   return found.id;
@@ -190,6 +190,7 @@ try {
   const t0 = Date.now();
   calls.length = 0;
   const result1 = await routeChatCompletion({
+      unfiltered: true,
     model: 'auto:smart',
     messages: [{ role: 'user', content: 'rpm drill case 1' }],
     stream: false,
@@ -235,7 +236,7 @@ try {
   ok('429 RPM Retry-After 120: parked key is NOT disabled — still listed, just unusable until the park ends', () => {
     assert.equal(usableOneWhileParked, false);
   });
-  const listedAfterPark = await listRouterKeys('gemini');
+  const listedAfterPark = await listRouterKeys('gemini', { unfiltered: true });
   ok('429 RPM Retry-After 120: parked key stays in the router pool (disabled keys are dropped)', () => {
     assert.ok(listedAfterPark.some((k) => k.key === KEY_ONE), 'key ONE must still be listed');
     assert.ok(listedAfterPark.some((k) => k.key === KEY_TWO), 'key TWO must still be listed');
@@ -263,6 +264,7 @@ try {
   const t1 = Date.now();
   calls.length = 0;
   const result2 = await routeChatCompletion({
+      unfiltered: true,
     model: 'auto:smart',
     messages: [{ role: 'user', content: 'rpm drill case 2' }],
     stream: false,
@@ -306,7 +308,7 @@ try {
     assert.ok(state2.cooldownUntil - t1 >= 64_000,
       'a 30 s Retry-After must clamp UP to 65 s, not park for ~30 s');
   });
-  const listedAfterClamp = await listRouterKeys('gemini');
+  const listedAfterClamp = await listRouterKeys('gemini', { unfiltered: true });
   const usableTwoWhileParked = await isKeyUsable('gemini', KEY_TWO);
   ok('Retry-After 30: clamped key stays in the router pool (not disabled)', () => {
     assert.ok(listedAfterClamp.some((k) => k.key === KEY_TWO), 'key TWO must still be listed');

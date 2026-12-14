@@ -157,7 +157,7 @@ ok('(d) selectRouterKey no longer exists', () => {
 {
   // Async check: ok() only takes a sync fn, so this check runs inline
   // (awaited) instead of inside ok().
-  const list = await listRouterKeys('gemini');
+  const list = await listRouterKeys('gemini', { unfiltered: true });
   assert.ok(Array.isArray(list) && list.length >= 1, 'expected >= 1 gemini key from env');
   assert.ok(list.every((k) => k.provider === 'gemini'));
   passed++; console.log('  PASS (d) listRouterKeys still returns the provider pool (real rotation)');

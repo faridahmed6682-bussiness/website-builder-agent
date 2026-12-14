@@ -8045,7 +8045,7 @@ const GENERIC_TRIGGERS = new Set([
   'tools', 'development', 'developer', 'application', 'applications',
   'management', 'advanced', 'modern', 'professional', 'quality', 'best',
   'practices', 'guide', 'complete', 'full', 'new', 'help', 'work', 'research',
-  'writing', 'content', 'page', 'website', 'site', 'app',
+  'writing', 'content', 'page', 'website', 'site', 'app', 'email',
 ]);
 const BENGALI_CORE_TRIGGERS: Record<string, string[]> = {
   'frontend-design': ['ওয়েবসাইট', 'ওয়েবসাইট', 'ল্যান্ডিং পেজ', 'ডিজাইন', 'হোমপেজ', 'পোর্টফোলিও', 'landing page', 'homepage'],

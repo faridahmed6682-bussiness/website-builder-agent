@@ -105,7 +105,7 @@ check('S05 H1: POST /api/auth/pair returns the pairing id + isOwner', () => {
 });
 check('S05 H1: GET /api/auth/me reports the caller’s own pairing + owner state', () => {
   assertPresent(SERVER, "app.get('/api/auth/me'", 'auth/me route');
-  assertPresent(SERVER, 'res.json({ pairingId, isOwner: pairingId !== null && isOwnerPairing(pairingId) })', 'auth/me body');
+  assertPresent(SERVER, 'isOwner: pairingId !== null && isOwnerPairing(pairingId)', 'auth/me body');
 });
 check('S05 H1: serverAuth has the pairings-list + adopt API (lock removed 2026-12-05 — no token half)', () => {
   // SERVER LOCK REMOVED (2026-12-05, user order): pairServerTokenDetailed

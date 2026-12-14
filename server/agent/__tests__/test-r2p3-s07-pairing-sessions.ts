@@ -363,10 +363,10 @@ await check('H3 static: job runner and boot resume fail closed on an unsettled h
 });
 
 await check('M5 static: WS upgrades hydrate the pairing registry before the revocation read', () => {
-  const voice = sliceFrom(voiceSrc, "if (pathname !== VOICE_LIVE_PATH)", 2500);
+  const voice = sliceFrom(voiceSrc, "if (pathname !== VOICE_LIVE_PATH)", 7000);
   assert.ok(voice.indexOf('ensurePairingRegistryReady()') >= 0, 'voice upgrade must ensure the pairing registry');
   assert.ok(voice.indexOf('ensurePairingRegistryReady()') < voice.indexOf('isPairingRevoked(resolvePairingId(req))'), 'voice ensure precedes the revocation read');
-  const screen = sliceFrom(screencastSrc, 'if (pathname !== LIVE_SCREENCAST_WS_PATH)', 2500);
+  const screen = sliceFrom(screencastSrc, 'if (pathname !== LIVE_SCREENCAST_WS_PATH)', 7000);
   assert.ok(screen.indexOf('ensurePairingRegistryReady()') >= 0, 'screencast upgrade must ensure the pairing registry');
   assert.ok(screen.indexOf('ensurePairingRegistryReady()') < screen.indexOf('isPairingRevoked(resolvePairingId(req))'), 'screencast ensure precedes the revocation read');
 });

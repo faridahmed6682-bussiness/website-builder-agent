@@ -105,8 +105,8 @@ check('accordion: label row renders only step.label', () => {
 // `details`, and the App upsert merges later updates onto the same step
 // id (so the per-file list accumulates instead of spawning steps).
 check('plumbing: SSE detail maps onto client details', () => {
-  assertPresent(GEMINI, 'details: step.details || step.detail,', 'src/lib/gemini.ts');
-  assertPresent(GEMINI, "output: typeof step.output === 'string' ? step.output : undefined,", 'src/lib/gemini.ts');
+  assertPresent(GEMINI, 'details: typeof raw.details', 'src/lib/gemini.ts');
+  assertPresent(GEMINI, 'parseActionSteps([{', 'src/lib/gemini.ts');
 });
 check('plumbing: App upserts steps by id, merging new detail/output in', () => {
   assertPresent(APP, 'const idx = current.findIndex(s => s.id === step.id);', 'src/App.tsx');

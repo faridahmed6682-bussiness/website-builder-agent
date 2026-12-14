@@ -184,6 +184,7 @@ let passed = 0;
 const ok = (name: string, fn: () => void) => { fn(); passed++; console.log(`  PASS ${name}`); };
 
 const REQUEST = {
+  unfiltered: true,
   model: 'auto:smart',
   messages: [{ role: 'user', content: 'build a landing page' }],
   stream: false,
@@ -227,7 +228,7 @@ try {
       `cooldownUntil ${String(s1.cooldownUntil)} is not ~65 s after the 429 (t429Before ${String(t429Before)})`);
   });
   const status1 = (await routerKeyStatus()).find((k) => k.name === 'gemini key 1 (env)');
-  const poolAfter429 = await listRouterKeys('gemini');
+  const poolAfter429 = await listRouterKeys('gemini', { unfiltered: true });
   const poolKey1 = poolAfter429.find((k) => k.key === KEY_ONE);
   const poolKey2 = poolAfter429.find((k) => k.key === KEY_TWO);
   ok('parked key still in the pool, sorted last, reported as cooldown (~65 s)', () => {

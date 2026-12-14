@@ -277,6 +277,7 @@ ok('nextAfterFailure returns the entry AFTER the failed model', () => {
 // 2+3. Router failover -------------------------------------------------------
 calls.length = 0;
 const result = await routeChatCompletion({
+    unfiltered: true,
   model: 'auto:smart',
   messages: [{ role: 'user', content: 'build a landing page' }],
   stream: false,
@@ -298,7 +299,7 @@ ok('all keys tried on model 1 before dropping to model 2 (same-model rotation)',
 // 5. HTTP-date Retry-After ----------------------------------------------------
 // (STEP 16 (d): selectRouterKey was deleted as dead production code; the
 // proof picks its key from the real rotation list, listRouterKeys().)
-const geminiKeys = await listRouterKeys('gemini');
+const geminiKeys = await listRouterKeys('gemini', { unfiltered: true });
 const key = geminiKeys[0];
 assert.ok(key, 'expected a gemini key');
 const httpDate = new Date(Date.now() + 300_000).toUTCString(); // 300 s out
@@ -428,7 +429,7 @@ const KS_ORCH = 'AIzaFAKEKEYSTATEORCH';
   });
   // Router level: a failure recorded under the router-pool id for
   // AIzaFAKEKEYONE lands in the store under the same value — still one entry.
-  const routerGemini = await listRouterKeys('gemini');
+  const routerGemini = await listRouterKeys('gemini', { unfiltered: true });
   const rkOne = routerGemini.find((k) => k.key === 'AIzaFAKEKEYONE');
   assert.ok(rkOne, 'expected AIzaFAKEKEYONE in the router pool');
   await recordRouterKeyFailure(rkOne.id, 429, '120', 'rate limit');
@@ -508,13 +509,14 @@ const KS_ORCH = 'AIzaFAKEKEYSTATEORCH';
   // 18. Router: a key at budget is skipped by listRouterKeys AND never
   // sent on by routeChatCompletion (the other key serves instead).
   await setUsesToday('gemini', 'AIzaFAKEKEYONE', 500);
-  const geminiAtBudget = await listRouterKeys('gemini');
+  const geminiAtBudget = await listRouterKeys('gemini', { unfiltered: true });
   ok('dailyBudget: router listRouterKeys skips a key at its daily budget', () => {
     assert.ok(!geminiAtBudget.some((k) => k.key === 'AIzaFAKEKEYONE'), 'AIzaFAKEKEYONE at 500/500 must be skipped');
     assert.ok(geminiAtBudget.some((k) => k.key === 'AIzaFAKEKEYTWO'), 'AIzaFAKEKEYTWO under budget must stay');
   });
   calls.length = 0;
   const budgetResult = await routeChatCompletion({
+      unfiltered: true,
     model: 'auto:smart',
     messages: [{ role: 'user', content: 'budget check' }],
     stream: false,
@@ -549,7 +551,7 @@ const KS_ORCH = 'AIzaFAKEKEYSTATEORCH';
   // 499 to 500 and the check flips to over (the budget check sees
   // recordKeySuccess bumps).
   await setUsesToday('gemini', 'AIzaFAKEKEYONE', 499);
-  const geminiUnder = await listRouterKeys('gemini');
+  const geminiUnder = await listRouterKeys('gemini', { unfiltered: true });
   ok('dailyBudget: a key under budget is still selected (router)', () => {
     assert.ok(geminiUnder.some((k) => k.key === 'AIzaFAKEKEYONE'), 'AIzaFAKEKEYONE at 499/500 must stay');
   });
@@ -574,7 +576,7 @@ const KS_ORCH = 'AIzaFAKEKEYSTATEORCH';
   // 21. Rollover: yesterday's 500 uses do not count today (both paths),
   // and a success after the rollover counts from 1, not 501.
   await setUsesToday('gemini', 'AIzaFAKEKEYONE', 500, yesterdayPacific);
-  const geminiRolled = await listRouterKeys('gemini');
+  const geminiRolled = await listRouterKeys('gemini', { unfiltered: true });
   ok('dailyBudget: Pacific day rollover resets the budget (router)', () => {
     assert.ok(geminiRolled.some((k) => k.key === 'AIzaFAKEKEYONE'), 'yesterday 500/500 must not count today');
   });
@@ -607,7 +609,7 @@ const KS_ORCH = 'AIzaFAKEKEYSTATEORCH';
   assert.equal(await isKeyOverDailyBudget('gemini', 'AIzaFAKEKEYONE'), true);
   assert.equal(await isKeyOverDailyBudget('gemini', KS_P3_RESTART), true);
   resetKeyStateCacheForTests(); // simulated restart: drop the in-memory cache
-  const geminiAfterRestart = await listRouterKeys('gemini');
+  const geminiAfterRestart = await listRouterKeys('gemini', { unfiltered: true });
   const restartKeys = [
     { id: 'p3-restart', provider: 'gemini' as const, name: 'p3 restart', apiKey: KS_P3_RESTART, model: 'gemini-4-hydrogen', isActive: true, rpmLimit: 15 },
   ];
@@ -632,7 +634,7 @@ const KS_ORCH = 'AIzaFAKEKEYSTATEORCH';
   });
   let gateErr: unknown = null;
   try {
-    await routeChatCompletion({ model: 'auto:smart', messages: [{ role: 'user', content: 'gate check' }], stream: false });
+    await routeChatCompletion({ unfiltered: true, model: 'auto:smart', messages: [{ role: 'user', content: 'gate check' }], stream: false });
   } catch (e) { gateErr = e; }
   const hasCode = (e: unknown): e is { code: unknown } =>
     typeof e === 'object' && e !== null && 'code' in e;

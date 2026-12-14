@@ -267,6 +267,9 @@ interface CloudHandle {
 let cloudOverride: CloudHandle | null = null;
 export function setCloudHandleForTests(handle: CloudHandle | null): void {
   cloudOverride = handle;
+  // Swapping the backing store must not serve identities cached from
+  // the previous store (tests seed a fresh fake per check).
+  invalidateGoogleIdentityCache();
 }
 
 function getCloudHandle(): CloudHandle | null {

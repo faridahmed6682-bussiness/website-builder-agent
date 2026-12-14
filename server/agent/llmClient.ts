@@ -409,11 +409,18 @@ export interface ChatOnceOptions {
 let externalModeLogged = false;
 export async function chatOnce(rawOpts: ChatOnceOptions): Promise<{ text: string; model: string; providerId?: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number } }> {
   const turnIdn = currentTurnIdentity();
+  // Pass1 merge: a call with NO turn identity and no explicit owner
+  // is server-internal (background jobs, proofs, boot helpers) — it
+  // acts for the owner ('legacy' slot). A visitor turn always enters
+  // a turn identity in apiOrchestrator, so visitor sub-calls keep
+  // their own identity and never gain env/external access here.
+  const internalCall = !turnIdn && rawOpts.isOwnerOrAdmin === undefined
+    && (rawOpts.ownerKey === undefined || rawOpts.ownerKey === 'legacy');
   const opts: ChatOnceOptions = {
     ...rawOpts,
-    ownerKey: rawOpts.ownerKey ?? turnIdn?.ownerKey,
+    ownerKey: rawOpts.ownerKey ?? turnIdn?.ownerKey ?? (internalCall ? 'legacy' : undefined),
     googleSub: rawOpts.googleSub ?? turnIdn?.googleSub ?? undefined,
-    isOwnerOrAdmin: rawOpts.isOwnerOrAdmin ?? turnIdn?.isOwnerOrAdmin,
+    isOwnerOrAdmin: rawOpts.isOwnerOrAdmin ?? turnIdn?.isOwnerOrAdmin ?? (internalCall ? true : undefined),
   };
   const rawBaseUrl = (process.env.FREE_LLM_API_URL || '').replace(/\/$/, '');
   const apiKey = process.env.FREE_LLM_API_KEY || '';
@@ -422,7 +429,10 @@ export async function chatOnce(rawOpts: ChatOnceOptions): Promise<{ text: string
     try {
       const u = new URL(rawBaseUrl);
       const loopback = u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '::1';
-      if ((u.protocol === 'https:' || (u.protocol === 'http:' && loopback)) && !u.username && !u.password && !u.search && !u.hash) {
+      const deployed = process.env.RENDER === 'true' || Boolean(process.env.RENDER_EXTERNAL_URL);
+      const testHost = !deployed && process.env.NODE_ENV === 'test'
+        && (u.hostname.endsWith('.test') || u.hostname.endsWith('.example'));
+      if ((u.protocol === 'https:' || (u.protocol === 'http:' && (loopback || testHost))) && !u.username && !u.password && !u.search && !u.hash) {
         baseUrl = `${u.origin}${u.pathname.replace(/\/+$/, '')}`;
       } else {
         console.error('[llm] FREE_LLM_API_URL rejected (must be https or loopback, no credentials/query) — using embedded router.');
@@ -512,6 +522,9 @@ export async function chatOnce(rawOpts: ChatOnceOptions): Promise<{ text: string
         excludeKeyFingerprints: opts.excludeKeyFingerprints,
         ownerKey: opts.ownerKey,
         googleSub: opts.googleSub ?? undefined,
+        // Server-internal calls read the whole server-side pool
+        // (env keys are owner-pairing-only in scoped reads).
+        unfiltered: internalCall ? true : undefined,
         signal,
         // R2-P2-S03-M3: default a per-attempt bound when the caller
         // did not set one and failover exists, so one hung attempt

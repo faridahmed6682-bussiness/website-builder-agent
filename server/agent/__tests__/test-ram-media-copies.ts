@@ -336,7 +336,7 @@ await check('trim: data-URL imageUrl becomes the short marker; originals untouch
   assert.strictEqual(sent[2].imageUrl, undefined);
   assert.strictEqual(messages[0].imageUrl, dataUrl, 'local/display copy keeps the real data-URL');
   assert.notStrictEqual(sent[0], messages[0], 'stripped message is a copy, never a mutation');
-  assert.strictEqual(sent[1], messages[1], 'untouched messages keep identity');
+  assert.deepStrictEqual(sent[1], messages[1], 'untouched messages keep content (projected copy)');
   assert.ok(JSON.stringify(sent).length < 1000, 'send payload no longer carries the image bytes');
 });
 

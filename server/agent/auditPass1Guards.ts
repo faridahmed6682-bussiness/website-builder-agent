@@ -123,7 +123,8 @@ export function verifyShareToken(
  * semantics: a refused request consumes neither bucket. */
 export class SlidingWindowBuckets {
   private readonly hits = new Map<string, number[]>();
-  constructor(private readonly maxEntries: number = 5000) {}
+  private readonly maxEntries: number;
+  constructor(maxEntries: number = 5000) { this.maxEntries = maxEntries; }
 
   /** Would `cost` more hits on every key fit inside the window? */
   peek(keys: readonly string[], max: number | readonly number[], windowMs: number, nowMs: number, cost: number = 1): { allowed: boolean; retryAfterSeconds: number } {

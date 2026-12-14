@@ -144,7 +144,7 @@ const { routeChatCompletion } = await import('../server/router/index.ts');
 const { listRouterKeys } = await import('../server/router/keys.ts');
 const { keyFingerprint, fingerprintPrefix, resetKeyStateCacheForTests } = await import('../server/agent/keyState.ts');
 
-  const geminiKeys = await listRouterKeys('gemini');
+  const geminiKeys = await listRouterKeys('gemini', { unfiltered: true });
   const keyA = geminiKeys.find((k) => k.key === FAKE_A);
   const keyB = geminiKeys.find((k) => k.key === FAKE_B);
   assert.ok(keyA, 'fake key A must be in the router pool');
@@ -157,13 +157,13 @@ const { keyFingerprint, fingerprintPrefix, resetKeyStateCacheForTests } = await 
 
   // (a/c) Three non-stream turns, pinned: A, B, A. Each returns usage
   // {prompt_tokens: 1, completion_tokens: 1}.
-  const r1 = await routeChatCompletion({ model: LEGACY_MODEL, messages: [{ role: 'user', content: 'hi one' }], stream: false, pinKeyId: keyA.id });
+  const r1 = await routeChatCompletion({ unfiltered: true, model: LEGACY_MODEL, messages: [{ role: 'user', content: 'hi one' }], stream: false, pinKeyId: keyA.id });
   assert.equal(r1.model, LEGACY_MODEL);
   assert.equal(r1.keyName, keyA.name);
-  const r2 = await routeChatCompletion({ model: LEGACY_MODEL, messages: [{ role: 'user', content: 'hi two' }], stream: false, pinKeyId: keyB.id });
+  const r2 = await routeChatCompletion({ unfiltered: true, model: LEGACY_MODEL, messages: [{ role: 'user', content: 'hi two' }], stream: false, pinKeyId: keyB.id });
   assert.equal(r2.model, LEGACY_MODEL);
   assert.equal(r2.keyName, keyB.name);
-  const r3 = await routeChatCompletion({ model: LEGACY_MODEL, messages: [{ role: 'user', content: 'hi three' }], stream: false, pinKeyId: keyA.id });
+  const r3 = await routeChatCompletion({ unfiltered: true, model: LEGACY_MODEL, messages: [{ role: 'user', content: 'hi three' }], stream: false, pinKeyId: keyA.id });
   assert.equal(r3.model, LEGACY_MODEL);
   assert.equal(r3.keyName, keyA.name);
   ok('three pinned non-stream turns served by the pinned keys (A, B, A)', () => {
@@ -175,7 +175,7 @@ const { keyFingerprint, fingerprintPrefix, resetKeyStateCacheForTests } = await 
   // (d) One streaming turn pinned to B. The stream must be consumed so
   // meterStreamUsage records the turn (usage chunk: 5 prompt / 3
   // completion tokens).
-  const r4 = await routeChatCompletion({ model: LEGACY_MODEL, messages: [{ role: 'user', content: 'hi stream' }], stream: true, pinKeyId: keyB.id });
+  const r4 = await routeChatCompletion({ unfiltered: true, model: LEGACY_MODEL, messages: [{ role: 'user', content: 'hi stream' }], stream: true, pinKeyId: keyB.id });
   assert.equal(r4.model, LEGACY_MODEL);
   assert.equal(r4.keyName, keyB.name);
   const streamedText = await r4.response.text();

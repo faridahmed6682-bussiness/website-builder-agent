@@ -165,18 +165,18 @@ const defaultHolder = parallelBuildLeaseHolder();
 const geminiAssigned = assigned.filter((k: RouterKey) => k.provider === 'gemini').map((k: RouterKey) => k.key);
 await okAsync('assignDistinctKeys leases are visible to the holder and hidden without one, then released', async () => {
   assert.ok(geminiAssigned.length >= 2, `expected >=2 assigned Gemini keys, got ${String(geminiAssigned.length)}`);
-  const withoutHolder = (await listRouterKeys('gemini')).map((k: RouterKey) => k.key);
+  const withoutHolder = (await listRouterKeys('gemini', { unfiltered: true })).map((k: RouterKey) => k.key);
   for (const v of geminiAssigned) {
     assert.ok(!withoutHolder.includes(v), 'a leased Gemini key must be hidden without a holder');
   }
-  const withHolder = (await listRouterKeys('gemini', { leaseHolder: defaultHolder })).map((k: RouterKey) => k.key);
+  const withHolder = (await listRouterKeys('gemini', { leaseHolder: defaultHolder, unfiltered: true })).map((k: RouterKey) => k.key);
   for (const v of geminiAssigned) {
     assert.ok(withHolder.includes(v), 'a leased Gemini key must stay for its holder');
   }
   for (const k of assigned) {
     await releaseKey(k.provider, k.key, defaultHolder);
   }
-  const afterRelease = (await listRouterKeys('gemini')).map((k: RouterKey) => k.key);
+  const afterRelease = (await listRouterKeys('gemini', { unfiltered: true })).map((k: RouterKey) => k.key);
   for (const v of geminiAssigned) {
     assert.ok(afterRelease.includes(v), 'a Gemini key must be selectable again after release');
   }
@@ -281,11 +281,12 @@ ok('failing worker -> only its files fail, other parts still merge', () => {
 });
 
 // 7. Router key pinning ---------------------------------------------------------
-const geminiKeys = await listRouterKeys('gemini');
+const geminiKeys = await listRouterKeys('gemini', { unfiltered: true });
 const pinned = geminiKeys.find((k) => k.key === 'AIzaFAKEGEMINITWO');
 assert.ok(pinned, 'expected the second fake Gemini key in the pool');
 calls.length = 0;
 const routed = await routeChatCompletion({
+    unfiltered: true,
   model: 'auto:smart',
   messages: [{ role: 'user', content: 'build a landing page' }],
   stream: false,

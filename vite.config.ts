@@ -49,7 +49,7 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          navigateFallbackDenylist: [/^\/api(\/|$)/, /^\/v1(\/|$)/, /^\/projects(\/|$)/, /^\/generated(\/|$)/, /^\/internal(\/|$)/],
+          navigateFallbackDenylist: [/^\/api\//, /^\/api$/, /^\/v1\//, /^\/v1$/, /^\/projects\//, /^\/projects$/, /^\/generated\//, /^\/generated$/, /^\/internal\//, /^\/internal$/],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
         },
         // A15-M4: no precaching SW in dev (stale shell across HMR

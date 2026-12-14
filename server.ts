@@ -133,6 +133,7 @@ import { flushFreeTierCaps } from './server/agent/freeTierCaps.ts';
 import { flushDirectCache } from './server/agent/directTools.ts';
 import { initDurableTurnStore, pruneDiskTurnCheckpoints, pruneDurableTurnCheckpoints } from './server/agent/durableTurnStore.ts';
 import { translateLivePage, normalizeTranslateLang } from './server/agent/liveTranslate.ts';
+import { runWithTurnIdentity } from './server/agent/turnIdentity.ts';
 import { registerLiveTabs, unregisterLiveTab } from './server/agent/liveKeepAlive.ts';
 import { searchWeb } from './server/agent/webSearch.ts';
 import { attachVoiceLive, closeAllVoiceLiveSessions, closeVoiceLiveSessionsForOwner, bindVoiceConversationId, VOICE_LIVE_MODELS } from './server/agent/voiceLive.ts';
@@ -1334,7 +1335,7 @@ export async function startServer() {
       || url.startsWith('/api/firebase/') || url.startsWith('/api/mcp/config')
       || url === '/api/tools/restart-server' || url === '/api/tools/set-env-variable'
       || url === '/api/tools/execute-sql-query' || url === '/api/tools/manage-task'
-      || url.startsWith('/api/cloud/sessions') || url.startsWith('/api/skills')
+      || url.startsWith('/api/cloud/sessions') || (url.startsWith('/api/skills') && method !== 'GET' && method !== 'HEAD')
       || url === '/api/tools/claw-status' || url === '/api/memory/sync'
     ) return { buckets: apiGuardBuckets.heavy, max: 60 };
     return { buckets: apiGuardBuckets.general, max: method === 'GET' || method === 'HEAD' ? 1200 : 300 };
@@ -3526,7 +3527,10 @@ export async function startServer() {
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
         return res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
       }
-      const translated = await translateLivePage(sessionId, targetLang);
+      const translated = await runWithTurnIdentity(
+        { ownerKey: ownerKeyForPairing(resolvePairingId(req)), isOwnerOrAdmin: isOwnerRequest(req) },
+        () => translateLivePage(sessionId, targetLang),
+      );
       res.json({ success: true, ...translated });
     } catch (err: unknown) {
       if (isWorkerSessionGoneError(err)) {

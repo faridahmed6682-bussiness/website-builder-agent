@@ -264,9 +264,8 @@ await check('a snapshot with one >1 MB file carries a SNAPSHOT TRUNCATED note na
   assert.ok(out.text.includes('SNAPSHOT TRUNCATED'), 'per-file-only truncation must be visible');
   assert.ok(out.text.includes('1 file(s)'), 'note must name the skipped file count');
   assert.ok(out.text.includes('1000001 bytes'), 'note must name the skipped bytes');
-  const parsed = parseCoderOutput(out.text, ['big.txt', 'small.txt']);
-  assert.strictEqual(parsed.size, 1, 'only the small file must parse out');
-  assert.ok((parsed.get('small.txt') ?? '').includes('hello'));
+  assert.strictEqual(out.files?.length, 1, 'only the small file must be collected');
+  assert.ok((out.files?.find((f) => f.rel === 'small.txt')?.content ?? '').includes('hello'));
 });
 
 // ---------------------------------------------------------------------------

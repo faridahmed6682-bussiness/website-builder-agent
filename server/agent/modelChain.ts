@@ -1298,7 +1298,7 @@ async function refreshCatalogInner(ownerKey?: string, googleSub?: string | null)
     // refresh with no requester (boot / 24 h timer) sees env keys only
     // and skips the live fetch when there is no env key, instead of
     // spending the first key in the whole pool.
-    const geminiKeys = await listProviderKeys('gemini', ownerKey, { googleSub });
+    const geminiKeys = await listProviderKeys('gemini', ownerKey, { googleSub, unfiltered: ownerKey === undefined });
     if (geminiKeys.length) {
       let lastErr: unknown = null;
       for (const k of geminiKeys.slice(0, 5)) {

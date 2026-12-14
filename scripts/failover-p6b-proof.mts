@@ -167,7 +167,7 @@ async function setLeaseDirectly(provider: string, apiKey: string, lease: KeyLeas
   resetKeyStateCacheForTests();
 }
 
-const allGemini = await listRouterKeys('gemini');
+const allGemini = await listRouterKeys('gemini', { unfiltered: true });
 const keyA = allGemini.find((k) => k.key === KEY_A);
 const keyB = allGemini.find((k) => k.key === KEY_B);
 assert.ok(keyA, 'expected fake key A in the router pool');
@@ -177,14 +177,14 @@ try {
   // (a) A live lease excludes the key when no holder is given.
   assert.equal(await leaseKey('gemini', KEY_A, 'holder-x'), true);
   await ok('listRouterKeys excludes a key with a live lease (no holder)', async () => {
-    const ids = (await listRouterKeys('gemini')).map((k) => k.id);
+    const ids = (await listRouterKeys('gemini', { unfiltered: true })).map((k) => k.id);
     assert.ok(!ids.includes(keyA.id), 'leased key A must be excluded');
     assert.ok(ids.includes(keyB.id), 'unleased key B must stay');
   });
 
   // (b) The same key stays selectable for its own holder.
   await ok('listRouterKeys keeps a key leased to the given holder', async () => {
-    const ids = (await listRouterKeys('gemini', { leaseHolder: 'holder-x' })).map((k) => k.id);
+    const ids = (await listRouterKeys('gemini', { leaseHolder: 'holder-x', unfiltered: true })).map((k) => k.id);
     assert.ok(ids.includes(keyA.id), 'key A must stay for holder-x');
     assert.ok(ids.includes(keyB.id), 'key B must stay for holder-x');
   });
@@ -192,7 +192,7 @@ try {
   // (c) An expired lease does not exclude the key.
   await setLeaseDirectly('gemini', KEY_B, { holder: 'holder-old', expiresAt: Date.now() - 60_000 });
   await ok('an expired lease does not exclude the key', async () => {
-    const ids = (await listRouterKeys('gemini')).map((k) => k.id);
+    const ids = (await listRouterKeys('gemini', { unfiltered: true })).map((k) => k.id);
     assert.ok(ids.includes(keyB.id), 'key B with an expired lease must stay');
     assert.ok(!ids.includes(keyA.id), 'key A (live lease) must still be excluded');
   });
@@ -202,6 +202,7 @@ try {
   // (d) A pin leased to another holder falls through to the next key.
   calls.length = 0;
   const routedForeign = await routeChatCompletion({
+      unfiltered: true,
     model: 'auto:smart',
     messages: [{ role: 'user', content: 'pin fallthrough check' }],
     stream: false,
@@ -219,6 +220,7 @@ try {
   // (e) A pin leased to this request's holder is served first.
   calls.length = 0;
   const routedOwn = await routeChatCompletion({
+      unfiltered: true,
     model: 'auto:smart',
     messages: [{ role: 'user', content: 'pin own-holder check' }],
     stream: false,

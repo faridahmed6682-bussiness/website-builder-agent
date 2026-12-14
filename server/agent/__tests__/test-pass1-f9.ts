@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { scrubKeyMaterial } from '../keyScrub.ts';
 import { sniffImageExt, slicePrompt, reserveGeneratedSlot } from '../generatedImages.ts';
-import { isUuidGeneratedName, generatedCacheControl, IMMUTABLE_CACHE_CONTROL } from '../staticCacheHeaders.ts';
+import { isUuidGeneratedName, generatedCacheControl, GENERATED_IMMUTABLE_CACHE_CONTROL } from '../staticCacheHeaders.ts';
 import { matchSkillsForPrompt, suggestSkills } from '../skillsRegistry.ts';
 import { visionCapableChain, browserVisionChain, gemmaVisionChain } from '../vision.ts';
 import { FREE_TIER_MESSAGES } from '../freeTierCaps.ts';
@@ -48,7 +48,7 @@ check('magic-byte sniff + surrogate-safe slice + reservation', () => {
 check('session-tagged generated name is immutable-cached', () => {
   const name = 'image-abcd1234-123e4567-e89b-12d3-a456-426614174000.png';
   assert.ok(isUuidGeneratedName(name));
-  assert.strictEqual(generatedCacheControl(`/x/public/generated/${name}`), IMMUTABLE_CACHE_CONTROL);
+  assert.strictEqual(generatedCacheControl(`/x/public/generated/${name}`), GENERATED_IMMUTABLE_CACHE_CONTROL);
 });
 
 // A21 skills

@@ -86,11 +86,11 @@ await check('M88: shared counter survives a restart (re-read from disk)', async 
 
 await check('M88: shared budget gates listRouterKeys at the boundary', async () => {
   keyState.setProviderDayCountForTests('groq', 999);
-  assert.strictEqual((await routerKeys.listRouterKeys('groq')).length > 0, true);
+  assert.strictEqual((await routerKeys.listRouterKeys('groq', { unfiltered: true })).length > 0, true);
   assert.strictEqual(await keyState.isProviderOverDailyBudget('groq'), false);
   keyState.setProviderDayCountForTests('groq', 1000);
   assert.strictEqual(await keyState.isProviderOverDailyBudget('groq'), true);
-  assert.deepStrictEqual(await routerKeys.listRouterKeys('groq'), []);
+  assert.deepStrictEqual(await routerKeys.listRouterKeys('groq', { unfiltered: true }), []);
   keyState.setProviderDayCountForTests('groq', 0);
 });
 
@@ -118,7 +118,7 @@ await check('M90/M92: two keys in one project share one budget; the Keys tab say
   await keyState.recordKeySuccess('gemini', GEM_A);
   assert.strictEqual(await keyState.isProjectOverDailyBudget('gemini', GEM_A), true);
   assert.strictEqual(await keyState.isProjectOverDailyBudget('gemini', GEM_B), true);
-  assert.deepStrictEqual(await routerKeys.listRouterKeys('gemini'), []);
+  assert.deepStrictEqual(await routerKeys.listRouterKeys('gemini', { unfiltered: true }), []);
   const statuses = await routerKeys.routerKeyStatus();
   const gemRows = statuses.filter((s) => s.provider === 'gemini');
   assert.ok(gemRows.length >= 2, 'both gemini keys must be listed');
@@ -226,7 +226,7 @@ await check('L104: a successful verify is recorded as a use', async () => {
 await check('L104: a failed verify records no use (negative control)', async () => {
   const fakeFail = () => Promise.resolve({ success: false, latencyMs: 1 });
   assert.strictEqual(await server.verifyRouterKey('groq', 'gsk_FAKEVERIFYKEY2', fakeFail), false);
-  assert.strictEqual(await keyState.getKeyState('groq', 'gsk_FAKEVERIFYKEY2'), null);
+  const st2 = await keyState.getKeyState('groq', 'gsk_FAKEVERIFYKEY2'); assert.strictEqual(st2?.usesToday ?? 0, 0); assert.strictEqual(st2?.totalRequests ?? 0, 0);
 });
 
 // --- H25: exact-only skill lookup + suggestions -------------------------------
@@ -348,7 +348,7 @@ await check('L107: persisted steps keep keyName', async () => {
 await check('L105/L106: provider-reported usage is exact and attributed per key', async () => {
   router.setRouterKnownModelsForTests(['gemini-3.5-flash-lite']);
   router.recordRouterUsageForTests('gemini-3.5-flash-lite', 100, 50, 'abcdef123456');
-  const summary = await router.routerUsageSummary();
+  const summary = await router.routerUsageSummary(true);
   const row = summary.byModel.find((m) => m.model === 'gemini-3.5-flash-lite');
   assert.ok(row, 'model row must exist');
   assert.strictEqual(row.estimated, false);

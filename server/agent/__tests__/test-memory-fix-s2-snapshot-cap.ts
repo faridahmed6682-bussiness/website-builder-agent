@@ -156,14 +156,14 @@ await check('100 x 1 MB snapshot still completes, truncation visible, parse reco
   assert.ok(out.text.includes('SNAPSHOT TRUNCATED'), 'coder text must carry the truncation note');
   assert.ok(out.text.includes('92 file(s)'), 'note must name the skipped file count');
   assert.ok(out.text.includes('92000000 bytes'), 'note must name the skipped bytes');
-  assert.ok(out.text.includes('file-000.txt'), 'first file must be present');
-  assert.ok(!out.text.includes('file-099.txt'), 'last file must be omitted, not present');
-  // The merge machinery still parses the capped text into real files.
-  const parsed = parseCoderOutput(out.text, allNames);
-  assert.strictEqual(parsed.size, 8, 'parseCoderOutput must recover exactly the 8 capped files');
+  // Structured files contract: snapshot files ride out.files, not text.
+  const rels = (out.files ?? []).map((f) => f.rel);
+  assert.ok(rels.includes('file-000.txt'), 'first file must be present');
+  assert.ok(!rels.includes('file-099.txt'), 'last file must be omitted, not present');
+  assert.strictEqual(rels.length, 8, 'exactly the 8 capped files');
   let parsedBytes = 0;
-  for (const content of parsed.values()) parsedBytes += Buffer.byteLength(content, 'utf-8');
-  assert.strictEqual(parsedBytes, 8 * ONE_MB, 'parsed content must total the 8 collected files, not the ~100 MB snapshot');
+  for (const f of out.files ?? []) parsedBytes += Buffer.byteLength(f.content, 'utf-8');
+  assert.strictEqual(parsedBytes, 8 * ONE_MB, 'content must total the 8 collected files, not the ~100 MB snapshot');
 });
 
 await check('small snapshot through the coder has no truncation note and parses fully', async () => {
@@ -188,9 +188,8 @@ await check('small snapshot through the coder has no truncation note and parses 
   });
 
   assert.ok(!out.text.includes('SNAPSHOT TRUNCATED'), 'small snapshots must not carry a truncation note');
-  const parsed = parseCoderOutput(out.text, ['App.tsx', 'index.css']);
-  assert.strictEqual(parsed.size, 2);
-  assert.ok((parsed.get('App.tsx') ?? '').includes('export default function App'));
+  assert.strictEqual(out.files?.length, 2);
+  assert.ok((out.files?.find((f) => f.rel === 'App.tsx')?.content ?? '').includes('export default function App'));
 });
 
 // ---------------------------------------------------------------------------

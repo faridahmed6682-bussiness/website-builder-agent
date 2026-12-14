@@ -151,7 +151,7 @@ await check('ERR-M6: /api 404 JSON handler sits before the SPA catch-all, no /ap
   assert.ok(!/app\.(get|post|put|patch|delete|use)\(\s*['"]\/api\//.test(after), 'no /api route may be registered after the 404 handler');
 });
 await check('ERR-M7: restart-server answers an honest 501, never a fake success', () => {
-  const i = serverSrc.indexOf('/api/tools/restart-server');
+  const i = serverSrc.indexOf("app.post('/api/tools/restart-server'");
   assert.ok(i >= 0, 'restart-server route must exist');
   const body = serverSrc.slice(i, i + 1200);
   assert.ok(body.includes('status(501)'), 'restart must be a 501 (a redeploy is required)');

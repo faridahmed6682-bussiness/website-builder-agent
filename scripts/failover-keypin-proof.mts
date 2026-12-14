@@ -104,7 +104,7 @@ const ok = (name: string, fn: () => void | Promise<void>): Promise<void> | void 
 };
 
 const fpB = keyFingerprint(KEY_B);
-const allGemini = await listRouterKeys('gemini');
+const allGemini = await listRouterKeys('gemini', { unfiltered: true });
 const keyA = allGemini.find((k) => k.key === KEY_A);
 const keyB = allGemini.find((k) => k.key === KEY_B);
 assert.ok(keyA, 'expected fake key A in the router pool');
@@ -117,6 +117,7 @@ try {
   // (a) Fingerprint pin beats natural order (A is first by insertion).
   calls.length = 0;
   const routedFp = await routeChatCompletion({
+      unfiltered: true,
     model: 'gemini-3.8-flash',
     messages: [{ role: 'user', content: 'fingerprint pin check' }],
     stream: false,
@@ -132,6 +133,7 @@ try {
   // (b) The orchestrator's id for the same value falls through.
   calls.length = 0;
   const routedId = await routeChatCompletion({
+      unfiltered: true,
     model: 'gemini-3.8-flash',
     messages: [{ role: 'user', content: 'orchestrator id pin check' }],
     stream: false,
@@ -148,6 +150,7 @@ try {
   assert.equal(await leaseKey('gemini', KEY_B, 'holder-x'), true);
   calls.length = 0;
   const routedOwn = await routeChatCompletion({
+      unfiltered: true,
     model: 'gemini-3.8-flash',
     messages: [{ role: 'user', content: 'pinned lease own-holder check' }],
     stream: false,
@@ -161,6 +164,7 @@ try {
   });
   calls.length = 0;
   const routedForeign = await routeChatCompletion({
+      unfiltered: true,
     model: 'gemini-3.8-flash',
     messages: [{ role: 'user', content: 'pinned lease foreign-holder check' }],
     stream: false,

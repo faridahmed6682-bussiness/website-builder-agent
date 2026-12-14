@@ -236,6 +236,7 @@ try {
   assert.equal(counts.geminiLive, 3);
   calls.length = 0;
   const result = await routeChatCompletion({
+      unfiltered: true,
     model: 'auto:smart',
     messages: [{ role: 'user', content: 'build a landing page' }],
     stream: false,
@@ -276,7 +277,7 @@ try {
 
   // 4. Router pool: healthy key first, parked key last with a midnight
   // cooldown; status view reports the parked key 'limited'.
-  const routerKeys = await listRouterKeys('gemini');
+  const routerKeys = await listRouterKeys('gemini', { unfiltered: true });
   const idxOne = routerKeys.findIndex((k) => k.key === KEY_ONE);
   const idxTwo = routerKeys.findIndex((k) => k.key === KEY_TWO);
   const routerOne = routerKeys[idxOne];
@@ -323,7 +324,7 @@ try {
   // truth) — the park is still there and both paths still skip the key.
   resetKeyStateCacheForTests();
   const sOneAfterRestart = await getKeyState('gemini', KEY_ONE);
-  const routerKeysAfterRestart = await listRouterKeys('gemini');
+  const routerKeysAfterRestart = await listRouterKeys('gemini', { unfiltered: true });
   const idxOneAfter = routerKeysAfterRestart.findIndex((k) => k.key === KEY_ONE);
   const idxTwoAfter = routerKeysAfterRestart.findIndex((k) => k.key === KEY_TWO);
   await rehydrateKeyStats(orchKeys);

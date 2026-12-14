@@ -202,7 +202,7 @@ try {
   // Router ids for the two fake keys, captured BEFORE the lease (a leased
   // key is excluded from listRouterKeys once exclusion lands, so its id
   // cannot be looked up afterwards).
-  const beforeLease = await listRouterKeys('gemini');
+  const beforeLease = await listRouterKeys('gemini', { unfiltered: true });
   const leasedEntry = beforeLease.find((k) => k.key === LEASED_KEY);
   const spareEntry = beforeLease.find((k) => k.key === SPARE_KEY);
   assert.ok(leasedEntry, 'expected the leased fake key in the router pool before leasing');
@@ -230,7 +230,7 @@ try {
 
   // 3. listRouterKeys excludes the leased key.
   await check('listRouterKeys excludes the leased key', async () => {
-    const keys = await listRouterKeys('gemini');
+    const keys = await listRouterKeys('gemini', { unfiltered: true });
     assert.ok(!keys.some((k) => k.key === LEASED_KEY), 'leased key must be excluded');
     assert.ok(keys.some((k) => k.key === SPARE_KEY), 'spare key must stay selectable');
   });
@@ -255,6 +255,7 @@ try {
   await check('routeChatCompletion pinned to the leased key falls through to another key', async () => {
     const mark = calls.length;
     const result = await routeChatCompletion({
+        unfiltered: true,
       model: 'gemini-3.8-flash',
       messages: [{ role: 'user', content: 'build a landing page' }],
       stream: false,
@@ -273,7 +274,7 @@ try {
   await check('after holder-A releases, the key is selectable again', async () => {
     await releaseKey('gemini', LEASED_KEY, HOLDER_A);
     assert.equal(await getKeyLease('gemini', LEASED_KEY), null, 'expected no live lease after release');
-    const keys = await listRouterKeys('gemini');
+    const keys = await listRouterKeys('gemini', { unfiltered: true });
     assert.ok(keys.some((k) => k.key === LEASED_KEY), 'leased key must be listed again after release');
     const assigned = await assignDistinctKeys(2);
     assert.ok(assigned.some((k) => k.id === leasedId), 'leased key must be assignable again after release');
@@ -287,6 +288,7 @@ try {
   await check('after release, a pinned route serves on the key again', async () => {
     const mark = calls.length;
     const result = await routeChatCompletion({
+        unfiltered: true,
       model: 'gemini-3.8-flash',
       messages: [{ role: 'user', content: 'build a landing page' }],
       stream: false,

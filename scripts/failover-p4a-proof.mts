@@ -209,7 +209,7 @@ try {
 
   // 4. Router-pool 401 -> permanent disable ----------------------------------
   await check('4a 401 disables router key in persisted store', async () => {
-    const keys = await listRouterKeys('gemini');
+    const keys = await listRouterKeys('gemini', { unfiltered: true });
     const target = keys.find((k) => k.key === ROUTER_KEY_1);
     assert.ok(target, 'router key 1 must be listed before the 401');
     disabledRouterKeyId = target.id;
@@ -221,11 +221,11 @@ try {
   });
 
   await check('4b disabled router key dropped by listRouterKeys, survives restart', async () => {
-    const before = await listRouterKeys('gemini');
+    const before = await listRouterKeys('gemini', { unfiltered: true });
     assert.ok(!before.some((k) => k.key === ROUTER_KEY_1), 'disabled key must be dropped');
     assert.ok(before.some((k) => k.key === ROUTER_KEY_2), 'healthy key must stay listed');
     resetKeyStateCacheForTests(); // simulated restart: re-read from disk
-    const after = await listRouterKeys('gemini');
+    const after = await listRouterKeys('gemini', { unfiltered: true });
     assert.ok(!after.some((k) => k.key === ROUTER_KEY_1), 'disabled key must stay dropped after restart');
     const state = await getKeyState('gemini', ROUTER_KEY_1);
     assert.strictEqual(state?.status, 'disabled');
@@ -251,7 +251,7 @@ try {
       keyCfg('p4a-known-1', 'gemini', SECRETS_KNOWN_KEY),
       keyCfg('p4a-groq-1', 'groq', SECRETS_GROQ_KEY),
     ]);
-    const keys = await listRouterKeys('groq', { ownerKey: 'legacy' });
+    const keys = await listRouterKeys('groq', { unfiltered: true });
     const target = keys.find((k) => k.key === SECRETS_GROQ_KEY);
     assert.ok(target, 'secrets groq key must be listed before the 401');
     assert.strictEqual(target.source, 'secrets');
@@ -259,7 +259,7 @@ try {
     const state = await getKeyState('groq', SECRETS_GROQ_KEY);
     assert.strictEqual(state?.status, 'disabled');
     resetKeyStateCacheForTests(); // simulated restart
-    const after = await listRouterKeys('groq', { ownerKey: 'legacy' });
+    const after = await listRouterKeys('groq', { unfiltered: true });
     assert.ok(!after.some((k) => k.key === SECRETS_GROQ_KEY), 'disabled secrets key must stay dropped after restart');
     const status = await routerKeyStatus();
     const entry = status.find((k) => k.source === 'secrets' && k.provider === 'groq');
@@ -270,7 +270,7 @@ try {
 
   // 6. 429 does NOT disable ----------------------------------------------------
   await check('6 429 RPM parks but does not disable', async () => {
-    const keys = await listRouterKeys('gemini');
+    const keys = await listRouterKeys('gemini', { unfiltered: true });
     const target = keys.find((k) => k.key === ROUTER_KEY_3);
     assert.ok(target, 'router key 3 must be listed before the 429');
     await recordRouterKeyFailure(target.id, 429, '30', 'Quota exceeded');
@@ -278,7 +278,7 @@ try {
     assert.ok(state, 'key state must exist after the 429');
     assert.notStrictEqual(state.status, 'disabled', 'a 429 must never disable a key');
     assert.strictEqual(state.status, 'cooldown');
-    const after = await listRouterKeys('gemini');
+    const after = await listRouterKeys('gemini', { unfiltered: true });
     assert.ok(after.some((k) => k.key === ROUTER_KEY_3), 'parked (non-disabled) key must stay selectable');
   });
 } finally {
