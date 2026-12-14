@@ -2434,8 +2434,8 @@ function isVisionCapableFreeModel(id: string, provider: string): boolean {
   // C16-L3: capability words must be whole id SEGMENTS (a text model
   // with "vision" buried in a word no longer qualifies), plus known
   // vision families whose ids carry no capability word.
-  if (/(?:^|[-_/])(?:vl|vision|omni|multimodal)(?:[-_/]|$|\d)/i.test(id)) return true;
-  return /(?:^|[-_/])(?:llava|pixtral|internvl|minicpm-v|glm-4v|moondream|paligemma|idefics|smolvlm|gemma-[34])(?:[-_/]|$|\d)/i.test(id);
+  if (/(?:^|[-_/])(?:vl|vision|omni|multimodal)(?:[-_/]|$|\d|:)/i.test(id)) return true; // ':' terminates a :free suffix (vendor/model-vl:free)
+  return /(?:^|[-_/])(?:llava|pixtral|internvl|minicpm-v|glm-4v|moondream|paligemma|idefics|smolvlm|gemma-[34])(?:[-_/]|$|\d|:)/i.test(id);
 }
 
 export function getAllModelsByTask(opts: { voiceModels?: readonly string[]; ttsModels?: readonly string[]; keyedProviders?: Set<string> } = {}): Record<AllModelTask, AllModelOption[]> {

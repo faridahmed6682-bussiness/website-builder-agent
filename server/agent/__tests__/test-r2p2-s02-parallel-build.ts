@@ -362,7 +362,7 @@ await check('M5: Stop mid-merge stops writing the remaining files of a part', as
 });
 
 // ---------------------------------------------------------------- M6 ---
-await check('M6: leases are refreshed at the top of later waves', async () => {
+await check('M6/C18-L3: wave-top lease refresh is skipped inside TTL/2, lease stays live', async () => {
   freshCwd();
   const sessionId = nextSession('m6');
   const parts = [1, 2, 3, 4, 5].map((i) => ({ title: `P${String(i)}`, files: [`w${String(i)}.html`] }));
@@ -381,8 +381,11 @@ await check('M6: leases are refreshed at the top of later waves', async () => {
     },
   } as never);
   assert.ok(result.parts.every((p) => p.status === 'done'));
-  assert.ok(firstExpiry > 0 && laterExpiry > firstExpiry + 30,
-    `wave-2 lease must be refreshed (first=${String(firstExpiry)} later=${String(laterExpiry)})`);
+  // C18-L3: explicit wave lists honour the TTL/2 skip (the 5-minute
+  // timer refreshes before the 10-minute TTL), so wave 2 inside the
+  // window keeps the original expiry — still comfortably live.
+  assert.ok(firstExpiry > 0 && laterExpiry === firstExpiry && laterExpiry > Date.now() + 60_000,
+    `wave-2 lease must stay live without a redundant refresh (first=${String(firstExpiry)} later=${String(laterExpiry)})`);
 });
 
 // ---------------------------------------------------------------- L1 ---
@@ -581,7 +584,7 @@ await check('L7: directory paths are rejected/clamped, never returned as directo
 });
 
 // ---------------------------------------------------------------- L8 ---
-await check('L8: launch-event throw releases handed leases', async () => {
+await check('L8/C18-L9: launch-event throw degrades, run settles, leases released', async () => {
   freshCwd();
   const sessionId = nextSession('l8');
   const holder = parallelBuildLeaseHolder(sessionId);
@@ -589,7 +592,9 @@ await check('L8: launch-event throw releases handed leases', async () => {
   const k2 = fakeKey('l8k2');
   await leaseKey(k1.provider, k1.key, holder);
   await leaseKey(k2.provider, k2.key, holder);
-  await assert.rejects(runParallelCoders({
+  // C18-L9: a throwing sendEvent must degrade, never fail the turn —
+  // the run settles (empty coder output) and still releases leases.
+  await runParallelCoders({
     task: 't', architecture: 'a',
     parts: [{ title: 'A', files: ['ga.html'] }, { title: 'B', files: ['gb.html'] }],
     keys: [k1, k2], spareKeys: [], sessionId, execCtx: { sessionId, pairingId: 's02-owner' } as never,
@@ -597,16 +602,16 @@ await check('L8: launch-event throw releases handed leases', async () => {
       if (String(e.action ?? '').includes('Launching')) throw new Error('event bus exploded');
     },
     coderFn: async () => ({ text: '', model: 'm' }),
-  } as never), /event bus exploded/);
+  } as never);
   assert.strictEqual(await getKeyLease(k1.provider, k1.key), null, 'key 1 lease released on launch-event throw');
   assert.strictEqual(await getKeyLease(k2.provider, k2.key), null, 'key 2 lease released on launch-event throw');
 });
 
-await check('L8: tryRunParallelBuild post-assignment throw releases assigned keys', async () => {
+await check('L8/C18-L9: tryRunParallelBuild status-event throw degrades, keys released', async () => {
   freshCwd();
   const sessionId = nextSession('l8b');
   const plan = 'ARCHITECTURE: site.\nPARTS:\n1. A — files: ha.html\n2. B — files: hb.html\n';
-  await assert.rejects(tryRunParallelBuild({
+  await tryRunParallelBuild({
     planText: plan, task: 'build', sessionId, execCtx: { sessionId, pairingId: 's02-owner' } as never,
     sendEvent: (e: Record<string, unknown>) => {
       if (e.type === 'agent_status' && e.agent === 'parallel-coder' && e.status === 'working') {
@@ -614,7 +619,7 @@ await check('L8: tryRunParallelBuild post-assignment throw releases assigned key
       }
     },
     coderFn: async () => ({ text: '', model: 'm' }),
-  } as never), /status bus exploded/);
+  } as never);
   for (const k of ENV_KEYS) {
     assert.strictEqual(await getKeyLease('gemini', k), null, `assigned key ${k} must be released on throw`);
   }

@@ -150,7 +150,9 @@ await check('F-12: providerOf returns freellmapi for uncatalogued slash ids', ()
   // Catalog-first behaviour for real ids is unchanged.
   assert.equal(providerOf('google/gemma-4-31b-it:free'), 'openrouter');
   assert.equal(providerOf('openai/gpt-oss-120b'), 'groq');
-  assert.equal(providerOf('gemma-3-27b-it'), 'gemini');
+  // C03-L1: bare gemma-* is Gemini only when the catalog says so;
+  // uncatalogued it is never guessed from shape alone.
+  assert.equal(providerOf('gemma-3-27b-it'), 'freellmapi');
   assert.equal(providerOf('some-unknown-model'), 'freellmapi');
 });
 

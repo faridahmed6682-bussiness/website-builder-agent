@@ -96,6 +96,7 @@ const {
   noteModelAttempt,
   recordModelSuccess,
   noteOpenRouterServedRequest,
+  modelAttemptCountForTests,
   openRouterPoolCountForTests,
   resetOpenRouterPoolDayForTests,
   fetchGeminiModels,
@@ -664,11 +665,12 @@ await check('ORC-L3: tool call past the turn deadline is refused, not started', 
 });
 
 await check('ORC-M5: ROUTER_CHAINS floor only when no providerFilter is set', () => {
-  // setCatalogIdsForTests stamps providers ['test'] — the filter value
-  // is incidental; the fix is that ANY filter drops the auto: floor.
+  // C03-H2: providerOf trusts the id SHAPE over the catalog label
+  // (setCatalogIdsForTests stamps providers ['test']), so filter by
+  // the shape provider 'gemini'; any filter drops the auto: floor.
   setCatalogIdsForTests(['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'test-or-model:free']);
   try {
-    const filtered = getChainForTask('coding', 'test', 40).map((e) => e.model);
+    const filtered = getChainForTask('coding', 'gemini', 40).map((e) => e.model);
     assert.ok(!filtered.some((m) => m.startsWith('auto:')), `filtered chain must have no auto: entries, got ${JSON.stringify(filtered)}`);
     assert.ok(filtered.includes('gemini-3.8-flash'), 'filtered chain keeps the catalog models');
     const unfiltered = getChainForTask('coding', undefined, 40).map((e) => e.model);
@@ -736,8 +738,11 @@ await check('ORC-M7: overall chain deadline stops the chain (faked clock)', asyn
     return new Response(JSON.stringify({ choices: [{ message: { content: 'x' } }], usage: {} }), { status: 500 });
   }) as typeof fetch;
   try {
+    // C03-M12: parked entries are dropped when a healthy entry exists —
+    // the transport check above cooled model-a/model-b, so this check
+    // uses fresh ids or only model-c would be attempted.
     await assert.rejects(
-      () => chatOnce({ internal: true, user: 'hi', chain: ['model-a', 'model-b', 'model-c'], timeoutMs: 5000 }),
+      () => chatOnce({ internal: true, user: 'hi', chain: ['model-dl-a', 'model-dl-b', 'model-dl-c'], timeoutMs: 5000 }),
       /deadline spent/i,
     );
     assert.equal(fetchCalls, 1, `deadline must stop the chain after the first attempt, got ${fetchCalls}`);
@@ -760,8 +765,10 @@ await check('R2-P1-S03-L1: 402 and provider 408 fail over to the next model inst
     return new Response(JSON.stringify({ choices: [{ message: { content: 'third model answered' } }] }), { status: 200 });
   }) as typeof fetch;
   try {
-    const out = await chatOnce({ internal: true, user: 'hi', chain: ['model-a', 'model-b', 'model-c'], timeoutMs: 5000 });
-    assert.strictEqual(out.model, 'model-c');
+    // C03-M12: fresh ids — ORC-M7 cooled model-a/model-b and parked
+    // entries are dropped when a healthy entry exists.
+    const out = await chatOnce({ internal: true, user: 'hi', chain: ['model-l1-a', 'model-l1-b', 'model-l1-c'], timeoutMs: 5000 });
+    assert.strictEqual(out.model, 'model-l1-c');
     assert.strictEqual(out.text, 'third model answered');
     assert.equal(fetchCalls, 3, `expected 3 attempts, got ${fetchCalls}`);
   } finally {
@@ -807,12 +814,12 @@ await check('R2-P1-S03-L2 (negative control): model-fault 400 still walks to the
   let fetchCalls = 0;
   (globalThis as { fetch: typeof fetch }).fetch = (async () => {
     fetchCalls++;
-    if (fetchCalls === 1) return new Response('Model model-a not found', { status: 400 });
+    if (fetchCalls === 1) return new Response('Model model-nc-a not found', { status: 400 });
     return new Response(JSON.stringify({ choices: [{ message: { content: 'second model answered' } }] }), { status: 200 });
   }) as typeof fetch;
   try {
-    const out = await chatOnce({ internal: true, user: 'hi', chain: ['model-a', 'model-b'], timeoutMs: 5000 });
-    assert.strictEqual(out.model, 'model-b');
+    const out = await chatOnce({ internal: true, user: 'hi', chain: ['model-nc-a', 'model-nc-b'], timeoutMs: 5000 });
+    assert.strictEqual(out.model, 'model-nc-b');
     assert.strictEqual(out.text, 'second model answered');
     assert.equal(fetchCalls, 2, `expected 2 attempts, got ${fetchCalls}`);
   } finally {
@@ -822,7 +829,7 @@ await check('R2-P1-S03-L2 (negative control): model-fault 400 still walks to the
   }
 });
 
-await check('R2-P1-S03-L4: reasoning-effort 400 retry counts one attempt per model, not two', async () => {
+await check('R2-P1-S03-L4/C03-M12: reasoning-effort 400 retry counts each actual send', async () => {
   setCatalogIdsForTests(['test-or-model:free']);
   resetOpenRouterPoolDayForTests();
   const savedNow = fakeNow;
@@ -838,17 +845,15 @@ await check('R2-P1-S03-L4: reasoning-effort 400 retry counts one attempt per mod
     return new Response(JSON.stringify({ choices: [{ message: { content: 'answered' } }] }), { status: 200 });
   }) as typeof fetch;
   try {
-    // 10 calls in the same fake minute: a double-count would record
-    // 20 attempts and trip the 20 RPM self-throttle (unhealthy);
-    // one count per call records 10 and stays healthy.
+    // C03-M12 supersedes the old one-count-per-call pin: the effort
+    // retry is a second real provider send, so 10 calls record 20
+    // attempts against the RPM budget (send-budget accounting).
     for (let i = 0; i < 10; i++) {
       const out = await chatOnce({ internal: true, user: 'hi', chain: ['test-or-model:free'], reasoningEffort: 'high', timeoutMs: 5000 });
       assert.strictEqual(out.text, 'answered');
     }
     assert.equal(fetchCalls, 20, `expected 20 fetches (10 x effort-400 + retry), got ${fetchCalls}`);
-    const status = modelChainStatus().find((e) => e.model === 'test-or-model:free');
-    assert.ok(status, 'test-or-model:free must be in the test catalog status');
-    assert.strictEqual(status.healthy, true, '10 logical attempts must not trip the 20 RPM throttle (double-count would)');
+    assert.strictEqual(modelAttemptCountForTests('test-or-model:free'), 20, 'each of the 20 sends counts one attempt (C03-M12)');
   } finally {
     globalThis.fetch = realFetch;
     delete process.env.FREE_LLM_API_URL;
@@ -885,9 +890,12 @@ await check('ORC-L4: OpenRouter attempts do not park the model; served count sti
     const chain = getChainForTask('chat', undefined, 40).map((e) => e.model);
     assert.ok(chain.includes('test-or-model:free'), `OpenRouter model must stay in the chain after 50 attempts, got ${JSON.stringify(chain)}`);
     assert.ok(chain.includes('qwen/qwen3.8-27b'), 'non-OpenRouter model must also stay in the chain after 50 bare attempts (S04 M5: attempts do not burn the served budget)');
-    for (let i = 0; i < 1000; i++) { // Groq cap 1000/day (B03-M4 allowlisted id)
+    for (let i = 0; i < 1000; i++) { // Groq cap 1000/day (C03-H2 shape provider)
       recordModelSuccess('qwen/qwen3.8-27b');
-      fakeNow += 61_000;
+      // 2.1s spacing keeps served-RPM under Groq's 30 while staying
+      // inside one UTC day — 61s spacing crossed midnight and the
+      // day rollover reset the served count before the cap.
+      fakeNow += 2_100;
     }
     const chainCapped = getChainForTask('chat', undefined, 40).map((e) => e.model);
     assert.ok(!chainCapped.includes('qwen/qwen3.8-27b'), 'non-OpenRouter model must park at its 1000/day cap after 1000 served requests');
