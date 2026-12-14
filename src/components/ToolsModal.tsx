@@ -617,7 +617,7 @@ ${stderr}` : '',
                   <h4 className="text-sm font-bold text-white">Google AI Studio Build আর্কিটেকচার ও ৬-ধাপের এক্সিকিউশন পাইপলাইন</h4>
                 </div>
                 <p className="text-slate-300 text-xs leading-relaxed">
-                  ইউজারের যেকোনো প্রম্পট পাওয়ার সাথে সাথে Nexus AI নিচের ৬টি ধাপে স্বয়ংক্রিয়ভাবে রিকোয়ারমেন্ট বিশ্লেষণ, কোডবেস পরীক্ষা, নিখুঁত কোড জেনারেশন, টাইপচেকিং এবং লাইভ প্রিভিউ নিশ্চিত করে:
+                  ইউজারের যেকোনো প্রম্পট পাওয়ার সাথে সাথে Nexus AI নিচের ৬টি ধাপে স্বয়ংক্রিয়ভাবে রিকোয়ারমেন্ট বিশ্লেষণ, কোডবেস পরীক্ষা, নিখুঁত কোড জেনারেশন, টাইপচেকিং এবং লাইভ প্রিভিউ নিশ্চিত করে:
                 </p>
               </div>
 
@@ -628,9 +628,9 @@ ${stderr}` : '',
                     <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-indigo-500/20 text-indigo-300">ধাপ ১</span>
                     <Sparkles className="w-4 h-4 text-indigo-400" />
                   </div>
-                  <h5 className="font-bold text-white text-xs">ইনটেন্ট ট্রায়াজ ও স্কিল নির্বাচন (Triage & Skill Check)</h5>
+                  <h5 className="font-bold text-white text-xs">ইনটেন্ট ট্রায়াজ ও স্কিল নির্বাচন (Triage & Skill Check)</h5>
                   <p className="text-slate-400 text-[11px] leading-relaxed">
-                    প্রম্পটের বিষয়বস্তু শনাক্ত করে {skillsCountLabel}টি ডোমেন স্কিলের মধ্য থেকে প্রযোজ্য স্কিলগুলো (যেমন: frontend-design, pwa, firebase, cloudsql) সক্রিয় করে কাজের নিয়ম লোড করা।
+                    প্রম্পটের বিষয়বস্তু শনাক্ত করে {skillsCountLabel}টি ডোমেন স্কিলের মধ্য থেকে প্রযোজ্য স্কিলগুলো (যেমন: frontend-design, pwa, firebase, cloudsql) সক্রিয় করে কাজের নিয়ম লোড করা।
                   </p>
                   <div className="pt-1.5 border-t border-slate-800/80 flex flex-wrap gap-1 text-[10px] text-slate-500 font-mono">
                     <span className="bg-slate-950 px-1.5 py-0.5 rounded">read_skill</span>
@@ -646,7 +646,7 @@ ${stderr}` : '',
                   </div>
                   <h5 className="font-bold text-white text-xs">কনটেক্সট সংগ্রহ ও কোডবেস ইনসপেকশন (Inspection)</h5>
                   <p className="text-slate-400 text-[11px] leading-relaxed">
-                    কোড লেখার পূর্বে পুরো ডিরেক্টরি কাঠামো, প্যাকেজ ও বিদ্যমান ফাইলগুলো পড়া। সিম্বল ও টেক্সট খোঁজার জন্য গ্রিপ (grep) ও গ্লোব (glob) সার্চ ব্যবহার।
+                    কোড লেখার পূর্বে পুরো ডিরেক্টরি কাঠামো, প্যাকেজ ও বিদ্যমান ফাইলগুলো পড়া। সিম্বল ও টেক্সট খোঁজার জন্য গ্রিপ (grep) ও গ্লোব (glob) সার্চ ব্যবহার।
                   </p>
                   <div className="pt-1.5 border-t border-slate-800/80 flex flex-wrap gap-1 text-[10px] text-slate-500 font-mono">
                     <span className="bg-slate-950 px-1.5 py-0.5 rounded">view_file</span>
@@ -663,7 +663,7 @@ ${stderr}` : '',
                   </div>
                   <h5 className="font-bold text-white text-xs">সার্জিক্যাল কোড এক্সিকিউশন (Surgical Execution)</h5>
                   <p className="text-slate-400 text-[11px] leading-relaxed">
-                    কোনো ফাঁকা বা প্লেসহোল্ডার কোড ছাড়া সম্পূর্ণ প্রিমিয়াম কোড লেখা। নতুন লাইব্রেরি ব্যবহারের পূর্বে প্যাকেজ ইনস্টল করা এবং সুনির্দিষ্ট লাইনে এডিট করা।
+                    কোনো ফাঁকা বা প্লেসহোল্ডার কোড ছাড়া সম্পূর্ণ প্রিমিয়াম কোড লেখা। নতুন লাইব্রেরি ব্যবহারের পূর্বে প্যাকেজ ইনস্টল করা এবং সুনির্দিষ্ট লাইনে এডিট করা।
                   </p>
                   <div className="pt-1.5 border-t border-slate-800/80 flex flex-wrap gap-1 text-[10px] text-slate-500 font-mono">
                     <span className="bg-slate-950 px-1.5 py-0.5 rounded">write_to_file</span>
@@ -677,9 +677,9 @@ ${stderr}` : '',
                     <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-300">ধাপ ৪</span>
                     <Hammer className="w-4 h-4 text-amber-400" />
                   </div>
-                  <h5 className="font-bold text-white text-xs">ডুয়াল ভেরিফিকেশন লুপ (Dual Verification)</h5>
+                  <h5 className="font-bold text-white text-xs">ডুয়াল ভেরিফিকেশন লুপ (Dual Verification)</h5>
                   <p className="text-slate-400 text-[11px] leading-relaxed">
-                    কোড তৈরির পর সাথে সাথে TypeScript চেকার (tsc --noEmit) এবং প্রোডাকশন বিল্ড চালিয়ে যাচাই করা। কোনো এরর থাকলে সাথে সাথে সেলফ-হিলিং করা।
+                    কোড তৈরির পর সাথে সাথে TypeScript চেকার (tsc --noEmit) এবং প্রোডাকশন বিল্ড চালিয়ে যাচাই করা। কোনো এরর থাকলে সাথে সাথে সেলফ-হিলিং করা।
                   </p>
                   <div className="pt-1.5 border-t border-slate-800/80 flex flex-wrap gap-1 text-[10px] text-slate-500 font-mono">
                     <span className="bg-slate-950 px-1.5 py-0.5 rounded">compile_applet</span>
@@ -711,7 +711,7 @@ ${stderr}` : '',
                   </div>
                   <h5 className="font-bold text-white text-xs">অ্যাকশন হিস্ট্রি ও সামারি রিপোর্ট (Structured Summary)</h5>
                   <p className="text-slate-400 text-[11px] leading-relaxed">
-                    কোন কোন ফাইল তৈরি বা এডিট হয়েছে এবং কী কী কমান্ড চলেছে তার ধাপে ধাপে অ্যাকর্ডিয়ন ও সংক্ষিপ্ত, তথ্যবহুল সারাংশ ব্যবহারকারীর সামনে উপস্থাপন।
+                    কোন কোন ফাইল তৈরি বা এডিট হয়েছে এবং কী কী কমান্ড চলেছে তার ধাপে ধাপে অ্যাকর্ডিয়ন ও সংক্ষিপ্ত, তথ্যবহুল সারাংশ ব্যবহারকারীর সামনে উপস্থাপন।
                   </p>
                   <div className="pt-1.5 border-t border-slate-800/80 flex flex-wrap gap-1 text-[10px] text-slate-500 font-mono">
                     <span className="bg-slate-950 px-1.5 py-0.5 rounded">ActionSteps</span>

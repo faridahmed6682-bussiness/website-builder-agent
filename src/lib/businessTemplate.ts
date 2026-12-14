@@ -718,12 +718,13 @@ var Biz = (function () {
     var cancelBtn = el('cancelBtn');
     if (cancelBtn) cancelBtn.style.display = (b.status === 'done' || b.status === 'cancelled') ? 'none' : '';
     if (b.status === 'new') {
-      html += '<p class="note">দোকান থেকে ফোনে নিশ্চিত করা হবে। বুকিং বাতিল করতে চাইলে নিচের বোতাম চাপুন।</p>';
+      html += '<p class="note">বুকিং বাতিল করতে চাইলে নিচের বোতাম চাপুন।</p>';
       // R4 M2: the send path — without it the shop never learns of
       // the booking. WhatsApp / mailto when configured, else the
       // honest on-device note (same pattern as the enquiry form).
       var wa = bookingWhatsAppUrl(b);
       var mail = bookingMailto(b);
+      if (wa || mail) html += '<p class="note">বুকিংটি পাঠালে দোকান থেকে ফোনে নিশ্চিত করা হবে।</p>';
       if (wa) html += '<p style="text-align:center;margin-top:14px"><a class="btn" href="' + esc(wa) + '" target="_blank" rel="noopener">হোয়াটসঅ্যাপে বুকিং পাঠান</a></p>';
       if (mail) html += '<p style="text-align:center;margin-top:10px"><a class="btn secondary" href="' + esc(mail) + '">ইমেইলে বুকিং পাঠান</a></p>';
       // R5 M2: a number that is set but unusable (e.g. '017…' typed
@@ -941,7 +942,7 @@ Biz.renderMap('mapBox'); });
 
 export const BIZ_BOOKING_HTML = BIZ_HEAD('বুকিং করুন — রূপসী বিউটি পার্লার', 'রূপসী বিউটি পার্লারে সেবা বুক করুন: সেবা, তারিখ ও সময় বাছুন — বুকিং এই ডিভাইসেই সংরক্ষিত হয়।', true) + BIZ_HEADER('booking') + `<div class="wrap">
 <h1>বুকিং করুন</h1>
-<p class="sub">সেবা, তারিখ ও সময় বাছুন — বুকিং এই ডিভাইসেই সংরক্ষিত হয়, দোকান থেকে ফোনে নিশ্চিত করা হবে।</p>
+<p class="sub">সেবা, তারিখ ও সময় বাছুন — বুকিং এই ডিভাইসেই সংরক্ষিত হয়। WhatsApp বা ইমেইলে পাঠালে দোকান থেকে নিশ্চিত করা হবে।</p>
 <form id="bookingForm" onsubmit="return submitBooking(event)">
 <label for="serviceSel">সেবা</label>
 <select id="serviceSel" onchange="onServiceChange()"></select>

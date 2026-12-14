@@ -1339,7 +1339,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
               <span>একসাথে অনেক key বসান (বাল্ক)</span>
             </p>
             <p className="text-[11px] text-slate-500 leading-relaxed">
-              একটি Gmail নাম দিয়ে ওই Gmail-এর সব key (১০–১৫টি) একসাথে পেস্ট করুন — এক লাইনে একটা key। Gemini (AIza… / AQ.…), Groq (gsk_…) ও OpenRouter (sk-or-v1-…) নিজে থেকেই চেনা হবে এবং সেভের আগে যাচাই হবে। Key-র মান কোথাও দেখানো হয় না।
+              একটি Gmail নাম দিয়ে ওই Gmail-এর সব key (10–15টি) একসাথে পেস্ট করুন — এক লাইনে একটা key। Gemini (AIza… / AQ.…), Groq (gsk_…) ও OpenRouter (sk-or-v1-…) নিজে থেকেই চেনা হবে এবং সংরক্ষণের আগে যাচাই হবে। Key-র মান কোথাও দেখানো হয় না।
             </p>
             <div>
               <label className="text-[10px] text-slate-400 mb-1 block">Gmail / Group নাম (ঐচ্ছিক — রোটেশন সব Gmail-এর মধ্যে ভাগ করে চলবে):</label>
@@ -1449,7 +1449,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                 title="When enabled, Nexus strictly runs only using your added API keys and never falls back to built-in server quota."
               >
                 {preferOnlyFreeKeys ? <ToggleRight className="w-4 h-4 text-emerald-400" /> : <ToggleLeft className="w-4 h-4" />}
-                <span>শুধুমাত্র আমার যুক্ত করা Free API Keys ব্যবহার করো</span>
+                <span>শুধুমাত্র আমার যুক্ত করা Free API Keys ব্যবহার করুন</span>
               </button>
             </div>
 
@@ -1457,7 +1457,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
               <div className="p-4 bg-slate-900/40 border border-dashed border-slate-800 rounded-xl text-center text-slate-500 text-xs">
                 {signedIn
                   ? `এই অ্যাকাউন্টের (${googleAuth?.user?.email || 'signed-in account'}) জন্য এখনো কোনো key নেই। উপরে আপনার ফ্রি Gemini / OpenRouter / Groq কী ও মডেল যুক্ত করুন।`
-                  : 'এখনো কোনো কাস্টম কী যুক্ত করা হয়নি। উপরে আপনার ফ্রি Gemini / OpenRouter / Groq কী ও মডেল যুক্ত করুন।'}
+                  : 'এখনো কোনো কাস্টম কী যুক্ত করা হয়নি। উপরে আপনার ফ্রি Gemini / OpenRouter / Groq কী ও মডেল যুক্ত করুন।'}
               </div>
             ) : (
               keys.map((k) => {

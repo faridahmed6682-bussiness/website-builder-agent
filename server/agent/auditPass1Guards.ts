@@ -72,11 +72,21 @@ export const MAX_GENERATED_IMAGE_BYTES = 10 * 1024 * 1024;
  * file extension are not trusted. Returns the extension to store
  * under, or null for non-image / oversize payloads. */
 export function generatedImageExtension(buf: Buffer): string | null {
-  if (buf.length === 0 || buf.length > MAX_GENERATED_IMAGE_BYTES) return null;
-  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'png';
-  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'jpg';
-  if (buf.length >= 6 && buf.toString('ascii', 0, 6).startsWith('GIF8')) return 'gif';
-  if (buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'webp';
+  if (buf.length < 32 || buf.length > MAX_GENERATED_IMAGE_BYTES) return null;
+  // Pass2 B16-L2: full signature + trailer structure, not prefix-only
+  // (a polyglot header + junk no longer passes; a legitimate tiny
+  // flat-colour PNG/GIF under 1 KB does).
+  if (buf.length >= 45
+    && buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+    && buf.toString('ascii', 12, 16) === 'IHDR'
+    && buf.subarray(buf.length - 12).includes(Buffer.from('IEND'))) return 'png';
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff
+    && buf[buf.length - 2] === 0xff && buf[buf.length - 1] === 0xd9) return 'jpg';
+  const gifHead = buf.toString('ascii', 0, 6);
+  if ((gifHead === 'GIF87a' || gifHead === 'GIF89a') && buf[buf.length - 1] === 0x3b) return 'gif';
+  if (buf.length >= 20 && buf.toString('ascii', 0, 4) === 'RIFF'
+    && buf.toString('ascii', 8, 12) === 'WEBP'
+    && buf.readUInt32LE(4) + 8 <= buf.length) return 'webp';
   return null;
 }
 

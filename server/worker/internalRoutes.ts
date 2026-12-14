@@ -205,7 +205,7 @@ export function scrubWorkerResultText(
   secret?: string | null,
   extraLiterals: readonly string[] = [],
 ): string {
-  return scrubText(text, secret, extraLiterals, null);
+  return scrubText(text, secret, extraLiterals, 2_000_000); // B23-L5: never scrub unbounded text
 }
 
 /** Deep-scrub every string in a handler result (objects, arrays,

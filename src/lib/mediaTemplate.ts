@@ -88,7 +88,7 @@ export const GALLERY_PHOTOS: GalleryPhoto[] = [
 
 export const GALLERY_PHOTOS_JSON = JSON.stringify(GALLERY_PHOTOS, null, 2) + '\n';
 
-export const GALLERY_JS = `/* মেহেদীর ছবিঘর — গ্যালারি স্ক্রিপ্ট (gallery.js)
+export const GALLERY_JS = `/* আমার ছবিঘর — গ্যালারি স্ক্রিপ্ট (gallery.js)
    গ্রিড + লাইটবক্স + ক্যাটাগরি ফিল্টার + থিম টগল।
    লাইটবক্স: কীবোর্ডে চলে (তীর চিহ্নে আগের/পরের ছবি, Esc বন্ধ করে),
    খোলা থাকলে ফোকাস ভেতরে আটকে থাকে, বন্ধ হলে ফোকাস আগের
@@ -309,7 +309,7 @@ const GALLERY_HEAD = (title: string, desc: string): string => `<!DOCTYPE html>
 `;
 
 const GALLERY_HEADER = (active: string): string => `<header class="topbar"><div class="wrap">
-<a class="brand" href="./index.html">📷 মেহেদীর ছবিঘর</a>
+<a class="brand" href="./index.html">📷 আমার ছবিঘর</a>
 <nav aria-label="প্রধান মেনু">
 <a href="./index.html"${active === 'home' ? ' class="active" aria-current="page"' : ''}>হোম</a>
 <a href="./gallery.html"${active === 'gallery' ? ' class="active" aria-current="page"' : ''}>গ্যালারি</a>
@@ -319,7 +319,7 @@ const GALLERY_HEADER = (active: string): string => `<header class="topbar"><div 
 </div></header>
 `;
 
-const GALLERY_FOOTER = `<footer class="footer"><div class="wrap">মেহেদীর ছবিঘর — রংপুরের এক ছোট ব্যবসায়ীর তোলা ও সংগ্রহ করা ছবি। ছবিগুলো Unsplash থেকে নেওয়া।</div></footer>
+const GALLERY_FOOTER = `<footer class="footer"><div class="wrap">আমার ছবিঘর — সংগ্রহ করা ছবি। ছবিগুলো Unsplash থেকে নেওয়া।</div></footer>
 <script src="./gallery.js"></script>
 </body>
 </html>`;
@@ -336,7 +336,7 @@ function staticFigure(p: GalleryPhoto, eager: boolean): string {
   return `<figure><img src="${p.src}" srcset="${p.srcset}" sizes="(max-width: 600px) 400px, (max-width: 1000px) 800px, 1200px" width="${String(p.width)}" height="${String(p.height)}" loading="${eager ? 'eager' : 'lazy'}" decoding="async" alt="${p.alt}"><figcaption>${p.caption}</figcaption></figure>`;
 }
 
-export const GALLERY_INDEX_HTML = GALLERY_HEAD('মেহেদীর ছবিঘর — প্রকৃতি, পাহাড় আর সমুদ্রের ছবি', 'মেহেদীর ছবিঘর: প্রকৃতি, পাহাড় আর সমুদ্রের ছবি — গ্যালারি পাতায় বড় করে দেখুন, কীবোর্ড দিয়েও ঘুরে দেখতে পারবেন।') + GALLERY_HEADER('home') + `<div class="wrap">
+export const GALLERY_INDEX_HTML = GALLERY_HEAD('আমার ছবিঘর — প্রকৃতি, পাহাড় আর সমুদ্রের ছবি', 'আমার ছবিঘর: প্রকৃতি, পাহাড় আর সমুদ্রের ছবি — গ্যালারি পাতায় বড় করে দেখুন, কীবোর্ড দিয়েও ঘুরে দেখতে পারবেন।') + GALLERY_HEADER('home') + `<div class="wrap">
 <div class="hero"><h1>প্রকৃতি, পাহাড় আর সমুদ্রের ছবি</h1><p>রংপুরের এক ছোট ব্যবসায়ীর পছন্দের ছবি — পাহাড়ের ভোর, বনের পথ, সমুদ্রের ঢেউ। "সব ছবি দেখুন"-এ গেলে ছবিতে চাপ দিয়ে বড় করে দেখা যায়, কীবোর্ডের তীর চিহ্নে আগের-পরের ছবি, Esc চাপলে বন্ধ হয়।</p><a class="btn" href="./gallery.html">সব ছবি দেখুন</a></div>
 <div class="featured">
 ${staticFigure(GALLERY_PHOTOS[0], true)}
@@ -346,7 +346,7 @@ ${staticFigure(GALLERY_PHOTOS[1], false)}
 </div>
 ` + GALLERY_FOOTER;
 
-export const GALLERY_PAGE_HTML = GALLERY_HEAD('গ্যালারি — মেহেদীর ছবিঘর', 'মেহেদীর ছবিঘরের সব ছবি: ক্যাটাগরি দিয়ে সাজান, বড় করে দেখুন — কীবোর্ড দিয়েও চলে।') + GALLERY_HEADER('gallery') + `<div class="wrap">
+export const GALLERY_PAGE_HTML = GALLERY_HEAD('গ্যালারি — আমার ছবিঘর', 'আমার ছবিঘরের সব ছবি: ক্যাটাগরি দিয়ে সাজান, বড় করে দেখুন — কীবোর্ড দিয়েও চলে।') + GALLERY_HEADER('gallery') + `<div class="wrap">
 <h1 style="font-size:26px;margin-top:26px">সব ছবি</h1>
 <div class="filters" role="group" aria-label="ক্যাটাগরি দিয়ে সাজান">
 <button type="button" data-filter="সব" aria-pressed="true">সব</button>
@@ -366,9 +366,9 @@ ${GALLERY_PHOTOS.map((p) => staticFigure(p, false)).join('\n')}
 </div>
 ` + GALLERY_FOOTER;
 
-export const GALLERY_ABOUT_HTML = GALLERY_HEAD('সম্পর্কে — মেহেদীর ছবিঘর', 'মেহেদীর ছবিঘর সম্পর্কে: রংপুরের এক ছোট ব্যবসায়ীর পছন্দের ছবির সংগ্রহ।') + GALLERY_HEADER('about') + `<div class="wrap"><div class="about">
+export const GALLERY_ABOUT_HTML = GALLERY_HEAD('সম্পর্কে — আমার ছবিঘর', 'আমার ছবিঘর সম্পর্কে: পছন্দের ছবির সংগ্রহ।') + GALLERY_HEADER('about') + `<div class="wrap"><div class="about">
 <h1>ছবিঘর সম্পর্কে</h1>
-<p>আমি মেহেদী হাসান — রংপুরের একজন ছোট ব্যবসায়ী। ব্যবসার পাশাপাশি প্রকৃতির ছবি দেখতে ও সংগ্রহ করতে ভালোবাসি। এই ছবিঘরে আমার পছন্দের ছবিগুলো সাজানো আছে: পাহাড়ের ভোর, বনের পথ, সমুদ্রের ঢেউ আর সোনালি মাঠ।</p>
+<p>প্রকৃতির ছবি দেখতে ও সংগ্রহ করতে ভালোবাসি। এই ছবিঘরে পছন্দের ছবিগুলো সাজানো আছে: পাহাড়ের ভোর, বনের পথ, সমুদ্রের ঢেউ আর সোনালি মাঠ। নিজের নাম ও পরিচয় এখানে বসান।</p>
 <p>ছবিগুলো Unsplash থেকে নেওয়া — যারা ছবিগুলো তুলেছেন, তাঁদের প্রতি কৃতজ্ঞতা। গ্যালারি পাতায় ছবিতে চাপ দিলে বড় করে দেখা যায়; কীবোর্ডের তীর চিহ্নে আগের-পরের ছবি ঘোরা যায়, Esc চাপলে বন্ধ হয়।</p>
 <p>আলো বা অন্ধকার — যেভাবে পড়তে ভালো লাগে, ওপরে বোতাম চাপলেই থিম বদলে যাবে, আর পছন্দটা এই ডিভাইসে মনে থাকবে।</p>
 </div></div>
@@ -476,7 +476,7 @@ export const SECTION_LIBRARY: SectionDef[] = [
     html: `<footer class="border-t py-10 px-6 text-center text-slate-600">
 <nav aria-label="ফুটার মেনু" class="flex gap-4 justify-center flex-wrap"><a href="./index.html">হোম</a></nav>
 <p class="mt-4">রংপুর — প্রতিদিন সকাল ১০টা থেকে রাত ৮টা (শুক্রবার বন্ধ)</p>
-<p class="mt-1">© মেহেদীর দোকান</p>
+<p class="mt-1">© আমার দোকান</p>
 </footer>`,
   },
   {

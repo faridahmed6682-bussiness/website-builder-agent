@@ -238,7 +238,7 @@ function runShop(js: string): { Shop: ShopApi; elements: Map<string, FakeEl> } {
 
 await check('M2: Shop normalizes the order URL and contact button the same way', () => {
   const { Shop, elements } = runShop(SHOP_JS);
-  Shop.addToCart('guard-12', 1);
+  Shop.addToCart('razor-12', 1);
   const order = Shop.buildOrder({ name: 'ফরিদ', phone: '01712345678', address: 'রংপুর সদর', area: 'dhaka', payment: 'cod', txnId: '' });
   for (const raw of ['01712345678', '+8801712345678', '8801 7123 45678']) {
     Shop.config.whatsappNumber = raw;
@@ -535,7 +535,7 @@ await check('L6: checkout has no waNote branch; order-success still shows the no
   assert.ok(!SHOP_CHECKOUT_HTML.includes('id="waNote"'), 'checkout HTML must not carry the waNote element');
   assert.ok(!SHOP_CHECKOUT_HTML.includes("getElementById('waNote')"), 'placeOrder must not touch waNote');
   const { Shop, elements } = runShop(SHOP_JS);
-  Shop.addToCart('guard-12', 1);
+  Shop.addToCart('razor-12', 1);
   const order = Shop.buildOrder({ name: 'ফরিদ', phone: '01712345678', address: 'রংপুর সদর', area: 'dhaka', payment: 'cod', txnId: '' });
   Shop.saveOrder(order);
   Shop.initOrderSuccess();
@@ -548,7 +548,7 @@ await check('L6: checkout has no waNote branch; order-success still shows the no
 await check('L7: mosque notice carries the example label, like the prayer table', () => {
   const mosque = (STATIC_TEMPLATES as Array<{ id: string; html: string }>).find((t) => t.id === 'mosque');
   assert.ok(mosque, 'mosque template exists');
-  assert.ok(mosque.html.includes('জরুরি নোটিশ (উদাহরণ — নিজের মসজিদের নোটিশ বসান)'), 'the notice must be labelled as sample text');
+  assert.ok(mosque.html.includes('জরুরি নোটিশ (উদাহরণ)'), 'the notice must be labelled as sample text');
   assert.ok(mosque.html.includes('উদাহরণ সময়সূচি'), 'the prayer-table label is untouched');
 });
 

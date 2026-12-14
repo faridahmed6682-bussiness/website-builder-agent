@@ -687,7 +687,7 @@ export async function chatOnce(rawOpts: ChatOnceOptions): Promise<{ text: string
           // below. The thrown error propagates out of chatOnce via the
           // catch below (it is neither an abort nor a transport error).
           if (res.status === 400 && !isModelFault400(text)) {
-            throw new Error(`LLM request rejected (HTTP 400): ${scrubKeyMaterial(text).slice(0, 200)}`);
+            throw new Error(`LLM request rejected (HTTP 400): ${scrubKeyMaterial(text, [apiKey]).slice(0, 200)}`);
           }
           // A20 (M91): a 401 is an auth failure, not a fatal error —
           // record the model failure and move to the next model instead
@@ -724,7 +724,7 @@ export async function chatOnce(rawOpts: ChatOnceOptions): Promise<{ text: string
           // R5 M1: `text` is the raw upstream body — scrub key-shaped
           // material before it rides out in the thrown error (recordModelFailure
           // above stores only a status label, never this text).
-          throw new Error(`LLM request failed (HTTP ${String(res.status)}): ${scrubKeyMaterial(text).slice(0, 200)}`);
+          throw new Error(`LLM request failed (HTTP ${String(res.status)}): ${scrubKeyMaterial(text, [apiKey]).slice(0, 200)}`);
         }
         // M3: a SyntaxError from JSON.parse is a MODEL failure (the model
         // returned unparseable JSON), not a fatal error — record it and

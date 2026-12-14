@@ -163,6 +163,9 @@ import {
   fileWriteSucceeded,
   hydrateServerTurnMessages,
   imageAttachSizeError,
+  imageHeaderDimensions,
+  imagePixelError,
+  isAnimatedImage,
   isTurnRunningForCloudSync,
   JOB_POLL_FETCH_TIMEOUT_MS,
   JOB_POLL_RESUME_THROTTLE_MS,
@@ -208,18 +211,18 @@ const STARTER_PROMPTS = [
     title: "PWA টাস্ক ও নোটস অ্যাপ",
     badge: "PWA Offline",
     color: "from-indigo-500/20 to-purple-500/20 border-indigo-500/30 text-indigo-300",
-    prompt: "একটি পূর্ণাঙ্গ প্রগ্রেসিভ ওয়েব অ্যাপ (PWA) টাস্ক ও নোটস ম্যানেজার বানাও যাতে অফলাইন ক্যাশ, ইনস্টল বাটন (beforeinstallprompt), ফিল্টারিং ও লোকালস্টোরেজ পারসিসটেন্স থাকে।"
+    prompt: "একটি পূর্ণাঙ্গ প্রোগ্রেসিভ ওয়েব অ্যাপ (PWA) টাস্ক ও নোটস ম্যানেজার বানাও যাতে অফলাইন ক্যাশ, ইনস্টল বোতাম (beforeinstallprompt), ফিল্টারিং ও লোকালস্টোরেজ পার্সিস্টেন্স থাকে।"
   },
   {
     icon: ShoppingBag,
     title: "ই-কমার্স শপিং স্টোর",
     badge: "E-Commerce",
     color: "from-emerald-500/20 to-teal-500/20 border-emerald-500/30 text-emerald-300",
-    prompt: "একটি আধুনিক গ্যাজেট ও ফ্যাশন ই-কমার্স স্টোর ওয়েবসাইট তৈরি করো যাতে প্রোডাক্ট ফিল্টারিং, ইন্টারেক্টিভ কার্ট ড্রয়ার, কোড ভ্যালিডেশন ও চেকআউট মডাল থাকে।"
+    prompt: "একটি আধুনিক গ্যাজেট ও ফ্যাশন ই-কমার্স স্টোর ওয়েবসাইট তৈরি করো যাতে প্রোডাক্ট ফিল্টারিং, ইন্টারেক্টিভ কার্ট ড্রয়ার, কোড ভ্যালিডেশন ও চেকআউট মডাল থাকে।"
   },
   {
     icon: BarChart3,
-    title: "SaaS এনালিটিক্স ড্যাশবোর্ড",
+    title: "SaaS অ্যানালিটিক্স ড্যাশবোর্ড",
     badge: "Dashboard",
     color: "from-blue-500/20 to-cyan-500/20 border-blue-500/30 text-blue-300",
     prompt: "একটি প্রফেশনাল SaaS বিজনেস অ্যানালিটিক্স ড্যাশবোর্ড তৈরি করো যাতে ইন্টারঅ্যাক্টিভ চার্ট, মেট্রিক কেপিআই কার্ড, ডেটা টেবিল ও ডার্ক থিম থাকে।"
@@ -233,17 +236,17 @@ const STARTER_PROMPTS = [
   },
   {
     icon: Briefcase,
-    title: "ক্রিয়েটিভ পোর্টফোলিও",
+    title: "ক্রিয়েটিভ পোর্টফোলিও",
     badge: "Portfolio",
     color: "from-fuchsia-500/20 to-pink-500/20 border-fuchsia-500/30 text-fuchsia-300",
-    prompt: "একটি আকর্ষণীয় গ্লাসফর্মিজম ডার্ক পোর্টফোলিও ওয়েবসাইট তৈরি করো যাতে প্রোজেক্ট ফিল্টারিং, স্কিল বার, টেস্টিমোনিয়াল ও রিয়েল-টাইম কন্টাক্ট ফর্ম থাকে।"
+    prompt: "একটি আকর্ষণীয় গ্লাসমরফিজম ডার্ক পোর্টফোলিও ওয়েবসাইট তৈরি করো যাতে প্রোজেক্ট ফিল্টারিং, স্কিল বার, টেস্টিমোনিয়াল ও রিয়েল-টাইম কন্টাক্ট ফর্ম থাকে।"
   },
   {
     icon: CheckSquare,
     title: "ড্র্যাগ & ড্রপ কানবান বোর্ড",
     badge: "Productivity",
     color: "from-rose-500/20 to-red-500/20 border-rose-500/30 text-rose-300",
-    prompt: "একটি ইন্টারঅ্যাক্টিভ ড্র্যাগ-অ্যান্ড-ড্রপ কানবান প্রজেক্ট ম্যানেজমেন্ট ওয়েব অ্যাপ বানাও (To Do, In Progress, Done) যাতে লোকালস্টোরেজে টাস্ক সেভ থাকে।"
+    prompt: "একটি ইন্টারঅ্যাক্টিভ ড্র্যাগ-অ্যান্ড-ড্রপ কানবান প্রজেক্ট ম্যানেজমেন্ট ওয়েব অ্যাপ বানাও (To Do, In Progress, Done) যাতে লোকালস্টোরেজে টাস্ক সেভ থাকে।"
   }
 ];
 
@@ -322,6 +325,7 @@ interface ChatMessage {
   /** Legacy plain-text field read by the rebuild/redo lookup. */
   text?: string;
   imageUrl?: string;
+  imageUrls?: string[];
   isFinished?: boolean;
   isError?: boolean;
   keyInfo?: ChatMessageKeyInfo;
@@ -388,6 +392,10 @@ export function sanitizeChatMessage(value: unknown): ChatMessage | null {
   if (typeof value.id === 'string' && value.id) msg.id = value.id;
   if (typeof value.text === 'string') msg.text = value.text;
   if (typeof value.imageUrl === 'string' && value.imageUrl) msg.imageUrl = value.imageUrl;
+  if (Array.isArray(value.imageUrls)) {
+    const urls = value.imageUrls.filter((u): u is string => typeof u === 'string' && Boolean(u)).slice(-12);
+    if (urls.length) msg.imageUrls = urls;
+  }
   if (typeof value.isFinished === 'boolean') msg.isFinished = value.isFinished;
   if (typeof value.isError === 'boolean') msg.isError = value.isError;
   if (isRecord(value.keyInfo)) {
@@ -488,7 +496,7 @@ const FallbackMessageRow = React.memo(function FallbackMessageRow({ m, i, speaki
   onOpenPreview: (message: ChatMessage) => void;
 }) {
 const fullText = m.parts.map((part) => part.text).join('\n');
-if (m.role === 'model' && !fullText.trim() && !m.imageUrl) return null;
+if (m.role === 'model' && !fullText.trim() && !m.imageUrl && !m.imageUrls?.length) return null;
 return (
 <div className={cn(
   "flex gap-4 max-w-4xl mx-auto w-full min-w-0",
@@ -555,7 +563,7 @@ return (
     {m.role === 'model' && !m.isError && fullText.trim() && (
       <button
         onClick={() => { onPlay(i, fullText); }}
-        title={speakingActive ? 'Stop speaking' : 'Hear this reply spoken'}
+        title={speakingActive ? 'শোনা বন্ধ করুন' : 'এই উত্তরটি শুনুন'}
         className="inline-flex items-center gap-1.5 px-2.5 py-1 mt-0.5 rounded-lg text-[11px] font-medium text-slate-400 hover:text-slate-200 hover:bg-slate-800/80 transition-all w-fit"
       >
         {speakingActive ? (
@@ -563,12 +571,15 @@ return (
         ) : (
           <Volume2 className="w-3.5 h-3.5 text-indigo-400" />
         )}
-        <span>{speakingActive ? 'Stop' : 'শুনুন'}</span>
+        <span>{speakingActive ? 'বন্ধ করুন' : 'শুনুন'}</span>
       </button>
     )}
-    {m.imageUrl && (
-      <img src={m.imageUrl} loading="lazy" decoding="async" referrerPolicy="no-referrer" onError={(e) => { e.currentTarget.style.display = 'none'; }} className="rounded-xl w-full max-w-sm border border-slate-800 shadow-2xl" alt={m.role === 'user' ? 'আপনার পাঠানো ছবি' : 'তৈরি করা ছবি'} />
-    )}
+    {(m.imageUrls?.length ? m.imageUrls : m.imageUrl ? [m.imageUrl] : []).map((url, imgIdx) => (
+      <span key={`${url}-${String(imgIdx)}`} className="block w-full max-w-sm">
+        <img src={url} loading="lazy" decoding="async" referrerPolicy="no-referrer" onError={(e) => { e.currentTarget.style.display = 'none'; const ph = e.currentTarget.nextElementSibling as HTMLElement | null; if (ph) ph.style.display = 'block'; }} className="rounded-xl w-full border border-slate-800 shadow-2xl" alt={m.role === 'user' ? 'আপনার পাঠানো ছবি' : 'তৈরি করা ছবি'} />
+        <span style={{ display: 'none' }} className="rounded-xl border border-slate-800 bg-slate-900 px-4 py-3 text-xs text-slate-400">🖼️ ছবিটির মেয়াদ শেষ হয়ে গেছে (তৈরি ছবি ৭ দিন থাকে) — আবার বানাতে বললেই নতুন করে তৈরি হবে।</span>
+      </span>
+    ))}
     {/* Instant Live Preview Button inside message when website code is generated */}
     {m.role === 'model' && hasPreview && (fullText.includes('```html') || fullText.includes('<!DOCTYPE')) && (
       <button
@@ -940,6 +951,10 @@ export default function App() {
   }, [googleAuth.user]);
   // Vision (build from image), team status, usage display, unified dashboard.
   const [attachedImage, setAttachedImage] = useState<{ dataUrl: string; base64: string; mime: string } | null>(null);
+  // B16-M4: attach generation — a stale decode (removed/replaced/
+  // session switched) must never resurrect an attachment.
+  const attachGenRef = useRef(0);
+  const clearAttachedImage = (): void => { attachGenRef.current += 1; setAttachedImage(null); };
   const [teamStatuses, setTeamStatuses] = useState<AgentStatus[]>([]);
   // Team panel visibility: the Multi-Agent button opens it (it stays open
   // during a run, and shows the 4 agents idle when no run is active).
@@ -2088,13 +2103,13 @@ export default function App() {
   // chunk used to re-render the whole App + re-linkify all history.
   // The latest text is buffered and flushed on a timer, and always
   // flushed before finalize/error handling reads the messages.
-  const pendingTextRef = useRef<{ sessionId: string; text: string; imageUrl?: string } | null>(null);
+  const pendingTextRef = useRef<{ sessionId: string; text: string; imageUrl?: string; imageUrls?: string[] } | null>(null);
   const pendingTextTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const flushPendingText = (): void => {
   const pending = pendingTextRef.current;
     if (!pending) return;
     pendingTextRef.current = null;
-    const { text, imageUrl } = pending;
+    const { text, imageUrl, imageUrls } = pending;
     const sessionId = pending.sessionId;
     setMessages(prev => {
       const last = prev.at(-1);
@@ -2104,6 +2119,7 @@ export default function App() {
           ...last,
           parts: [{ text }],
           imageUrl: imageUrl || last.imageUrl,
+          imageUrls: imageUrls?.length ? imageUrls : last.imageUrls,
           actionSteps: actionStepsRef.current,
           modifiedFiles: modifiedFilesRef.current,
         }];
@@ -2112,6 +2128,7 @@ export default function App() {
           role: 'model',
           parts: [{ text }],
           imageUrl,
+          imageUrls,
           // A12-M11: stamp key info that arrived before the bubble.
           keyInfo: pendingKeyInfoRef.current ?? undefined,
           actionSteps: actionStepsRef.current,
@@ -2149,9 +2166,9 @@ export default function App() {
     onStreamGap: (_reason: string) => {
       setActionLog('স্ট্রিমে কিছু আপডেট হারিয়েছে — সার্ভার থেকে মিলিয়ে নেওয়া হচ্ছে…');
     },
-    onUpdateText: (text: string, imageUrl?: string) => {
+    onUpdateText: (text: string, imageUrl?: string, imageUrls?: string[]) => {
       lastStreamedTextRef.current = text;
-      pendingTextRef.current = { sessionId, text, imageUrl };
+      pendingTextRef.current = { sessionId, text, imageUrl, imageUrls };
       if (!pendingTextTimerRef.current) {
         pendingTextTimerRef.current = setTimeout(() => {
           pendingTextTimerRef.current = null;
@@ -2241,16 +2258,16 @@ export default function App() {
 
     let replyText: string;
     if (isExhausted) {
-      replyText = errMsg || "⚠️ সব API চেষ্টা ব্যর্থ হয়েছে — চেকপয়েন্ট সংরক্ষিত আছে।";
+      replyText = errMsg || "⚠️ সব API চেষ্টা ব্যর্থ হয়েছে — চেকপয়েন্ট সংরক্ষিত আছে।";
     } else if (isRateLimit) {
-      replyText = errMsg || "ফ্রি মডেলের দৈনিক লিমিট (Rate Limit) পূর্ণ হয়েছে। অনুগ্রহ করে একটু অপেক্ষা করুন অথবা 🔑 মেনুতে নতুন API কী যুক্ত করুন।";
+      replyText = errMsg || "ফ্রি মডেলের দৈনিক লিমিট (Rate Limit) পূর্ণ হয়েছে। অনুগ্রহ করে একটু অপেক্ষা করুন অথবা 🔑 মেনুতে নতুন API কী যুক্ত করুন।";
       setCooldown(retryAfterSec ?? 30);
     } else if (isAuthFailure || errMsg.includes('কার্যকর API Key')) {
-      replyText = errMsg || "বৈধ API Key প্রয়োজন। অনুগ্রহ করে 🔑 API Keys মেনুতে আপনার Google AI Studio বা OpenRouter API Key যুক্ত করুন।";
+      replyText = errMsg || "বৈধ API Key প্রয়োজন। অনুগ্রহ করে 🔑 API Keys মেনুতে আপনার Google AI Studio বা OpenRouter API Key যুক্ত করুন।";
       // A12-L1: no auto-open stealing focus.
     } else {
       // Pass2 B12-L1: cap raw server/provider text in the bubble.
-      replyText = (errMsg ? errMsg.slice(0, 800) : '') || "একটি সাময়িক সমস্যা হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।";
+      replyText = (errMsg ? errMsg.slice(0, 800) : '') || "একটি সাময়িক সমস্যা হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।";
     }
     // A12-M5: complete the in-flight bubble instead of orphaning it
     // and appending a second error bubble.
@@ -2835,6 +2852,7 @@ export default function App() {
             (text): ChatMessage => ({
               role: 'model', parts: [{ text }],
               imageUrl: snapshot.latestImageUrl,
+              imageUrls: snapshot.imageUrls,
               actionSteps: settledSteps, modifiedFiles: files,
               keyInfo: snapshot.keyInfo, isFinished: true,
             }),
@@ -2961,6 +2979,7 @@ export default function App() {
           (text): ChatMessage => ({
             role: 'model', parts: [{ text }],
             imageUrl: snapshot.latestImageUrl,
+            imageUrls: snapshot.imageUrls,
             actionSteps: actionStepsRef.current, modifiedFiles: files,
             isFinished: false,
           }),
@@ -2968,11 +2987,12 @@ export default function App() {
         if (!snapshot.committedText && snapshot.latestImageUrl) {
           const last = next.at(-1);
           if (last?.role === 'model' && !last.isFinished) {
-            next = [...next.slice(0, -1), { ...last, imageUrl: snapshot.latestImageUrl }];
+            next = [...next.slice(0, -1), { ...last, imageUrl: snapshot.latestImageUrl, imageUrls: snapshot.imageUrls ?? last.imageUrls }];
           } else {
             next = [...next, {
               role: 'model', parts: [{ text: '' }],
               imageUrl: snapshot.latestImageUrl,
+              imageUrls: snapshot.imageUrls,
               actionSteps: actionStepsRef.current, modifiedFiles: files,
               isFinished: false,
             }];
@@ -2996,9 +3016,9 @@ export default function App() {
     };
     const progressCallbacks: TurnStreamCallbacks = {
       ...callbacks,
-      onUpdateText: (text, imageUrl) => {
+      onUpdateText: (text, imageUrl, imageUrls) => {
         noteProgressIfNew({ kind: 'text', text });
-        callbacks.onUpdateText(text, imageUrl);
+        callbacks.onUpdateText(text, imageUrl, imageUrls);
       },
       onAction: (action) => {
         noteProgressIfNew({ kind: 'action', action });
@@ -3211,7 +3231,7 @@ export default function App() {
     // Pass2 B12-M6: only a typed send clears the composer; a
     // starter/repo-work/rebuild override preserves the typed draft.
     if (typeof overrideText !== 'string') setInput('');
-    setAttachedImage(null);
+    clearAttachedImage();
     setIsLoading(true);
     setError(null);
     setActionLog("Nexus AI: এজেন্ট পাইপলাইন ও টুলস প্রস্তুত হচ্ছে...");
@@ -3565,7 +3585,7 @@ export default function App() {
       role: 'model',
       parts: [{ text: (savedToDisk
         ? savedText
-        : `✅ "${template.title}" টেমপ্লেটটি প্রিভিউতে দেখা যাচ্ছে — কোনো AI কল ছাড়াই! (সার্ভারে সংরক্ষণ করা যায়নি, তাই পেজ রিলোড করলে এটি হারিয়ে যাবে — সংরক্ষণ করতে Download বাটন ব্যবহার করুন।)`)
+        : `✅ "${template.title}" টেমপ্লেটটি প্রিভিউতে দেখা যাচ্ছে — কোনো AI কল ছাড়াই! (সার্ভারে সংরক্ষণ করা যায়নি, তাই পেজ রিলোড করলে এটি হারিয়ে যাবে — সংরক্ষণ করতে Download বোতাম ব্যবহার করুন।)`)
         + (failureNote ? `\n\n${failureNote}` : '') }],
     };
     const finalMessages = [...newMessages, modelMessage];
@@ -3755,7 +3775,7 @@ export default function App() {
     setQuestionSubmitError(null);
     setLastUsage(null);
     setTeamStatuses([]);
-    setAttachedImage(null);
+    clearAttachedImage();
     setSessionProjectFiles(null);
     setPreviewKey(k => k + 1);
   };
@@ -3899,7 +3919,7 @@ export default function App() {
         setQuestionSubmitError(null);
         setLastUsage(null);
         setTeamStatuses([]);
-        setAttachedImage(null);
+        clearAttachedImage();
         // R2-P3-S24-M1: a pull deferred while this session's turn ran
         // detached merges now (no-op while a turn is still running;
         // the settle/finalize then retries).
@@ -4536,7 +4556,7 @@ export default function App() {
                 <Zap className="w-8 h-8 text-white" />
               </div>
               <h2 className="text-2xl sm:text-3xl font-extrabold mb-2 text-white tracking-tight text-center">
-                Nexus AI Studio • PWA ও ফুল-স্ট্যাক ওয়েবসাইট বিল্ডার
+                Nexus AI Studio • PWA ও ফুল-স্ট্যাক ওয়েবসাইট বিল্ডার
               </h2>
               <p className="text-slate-400 text-xs sm:text-sm mb-8 text-center max-w-xl leading-relaxed">
                 Google AI Studio-এর মতো যেকোনো PWA মোবাইল অ্যাপ, ই-কমার্স, ড্যাশবোর্ড, পোর্টফোলিও বা আর্কেড গেম এক ক্লিকে তৈরি করুন।
@@ -4927,7 +4947,7 @@ export default function App() {
                       button itself is 28px — the rose circle sits inside
                       a larger invisible hit area. */}
                   <button
-                    onClick={() => { setAttachedImage(null); }}
+                    onClick={clearAttachedImage}
                     className="absolute -top-1.5 -right-1.5 w-7 h-7 flex items-center justify-center text-white"
                     title="Remove image"
                     aria-label="Remove image"
@@ -4947,65 +4967,87 @@ export default function App() {
                   const file = e.target.files?.[0];
                   e.target.value = '';
                   if (!file) return;
-                  // R2-P3-S24-L6: reject oversized files BEFORE
-                  // reading them whole into memory.
                   const sizeError = imageAttachSizeError(file.size);
-                  if (sizeError) {
-                    setError(sizeError);
-                    return;
-                  }
-                  const reader = new FileReader();
-                  // Slice-24 L4: a corrupt/unreadable file used to
-                  // fail silently (no error handlers, no feedback).
-                  reader.onerror = () => {
-                    setError('ছবিটি পড়া যায়নি — ফাইলটি নষ্ট হতে পারে, অন্য একটি ছবি চেষ্টা করুন।');
-                  };
-                  reader.onload = () => {
-                    const img = new Image();
-                    img.onerror = () => {
-                      setError(/heic|heif/i.test(file.type + file.name)
-                        ? 'HEIC ছবি এই ব্রাউজারে খোলে না — ছবিটা JPG/PNG করে আবার পাঠান।'
-                        : 'ছবিটি খোলা যায়নি — ফাইলটি নষ্ট বা সমর্থিত ফরম্যাট নয় (JPG/PNG/WebP/GIF পাঠান)।');
-                    };
-                    img.onload = () => {
-                      // R2-P3-S24-L6: zero-dimension images (e.g. an
-                      // SVG with no intrinsic size) used to store
-                      // base64: undefined from a 0x0 canvas.
-                      const dims = scaledImageDimensions(img.width, img.height);
-                      if (!dims) {
-                        setError('ছবিটির মাপ বোঝা যায়নি — অন্য একটি ছবি চেষ্টা করুন। (Could not read the image dimensions — try another image.)');
+                  if (sizeError) { setError(sizeError); return; }
+                  const gen = ++attachGenRef.current;
+                  const sessionAtPick = currentSessionIdRef.current;
+                  const stillCurrent = (): boolean =>
+                    attachGenRef.current === gen && currentSessionIdRef.current === sessionAtPick;
+                  void (async () => {
+                    try {
+                      // B16-M5: header dimensions first — reject a
+                      // decompression bomb before any full decode.
+                      const head = new Uint8Array(await file.slice(0, 65536).arrayBuffer());
+                      const headerDims = imageHeaderDimensions(head);
+                      const pixelError = imagePixelError(headerDims);
+                      if (pixelError) { if (stillCurrent()) setError(pixelError); return; }
+                      const animated = isAnimatedImage(head);
+                      const finish = (source: CanvasImageSource, w: number, h: number): void => {
+                        if (!stillCurrent()) return;
+                        const dims = scaledImageDimensions(w, h);
+                        if (!dims) {
+                          setError('ছবিটির মাপ বোঝা যায়নি — অন্য একটি ছবি চেষ্টা করুন। (Could not read the image dimensions — try another image.)');
+                          return;
+                        }
+                        const canvas = document.createElement('canvas');
+                        canvas.width = dims.width;
+                        canvas.height = dims.height;
+                        const ctx = canvas.getContext('2d');
+                        if (!ctx) {
+                          setError('ছবিটি প্রস্তুত করা যায়নি — অন্য একটি ছবি চেষ্টা করুন। (Could not prepare the image — try another image.)');
+                          return;
+                        }
+                        ctx.fillStyle = '#ffffff';
+                        ctx.fillRect(0, 0, canvas.width, canvas.height);
+                        ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+                        const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+                        const base64 = base64FromDataUrl(dataUrl);
+                        if (!base64) {
+                          setError('ছবিটি প্রস্তুত করা যায়নি — অন্য একটি ছবি চেষ্টা করুন। (Could not prepare the image — try another image.)');
+                          return;
+                        }
+                        setAttachedImage({ dataUrl, base64, mime: 'image/jpeg' });
+                        if (animated) {
+                          setError('নোট: অ্যানিমেটেড ছবির শুধু প্রথম ফ্রেমটি পাঠানো হবে।');
+                        }
+                      };
+                      if (typeof createImageBitmap === 'function' && headerDims) {
+                        const target = scaledImageDimensions(headerDims.width, headerDims.height);
+                        const bitmap = await createImageBitmap(file, target
+                          ? { resizeWidth: target.width, resizeHeight: target.height }
+                          : undefined);
+                        finish(bitmap, bitmap.width, bitmap.height);
+                        bitmap.close();
                         return;
                       }
-                      const canvas = document.createElement('canvas');
-                      canvas.width = dims.width;
-                      canvas.height = dims.height;
-                      const ctx = canvas.getContext('2d');
-                      // Pass2 B12-L8: a null context used to attach a
-                      // blank white image instead of erroring.
-                      if (!ctx) {
-                        setError('ছবিটি প্রস্তুত করা যায়নি — অন্য একটি ছবি চেষ্টা করুন।');
-                        return;
+                      const reader = new FileReader();
+                      reader.onerror = () => {
+                        if (stillCurrent()) setError('ছবিটি পড়া যায়নি — ফাইলটি নষ্ট হতে পারে, অন্য একটি ছবি চেষ্টা করুন।');
+                      };
+                      reader.onload = () => {
+                        if (typeof reader.result !== 'string') {
+                          if (stillCurrent()) setError('ছবিটি পড়া যায়নি — অন্য একটি ছবি চেষ্টা করুন।');
+                          return;
+                        }
+                        const img = new Image();
+                        img.onerror = () => {
+                          if (!stillCurrent()) return;
+                          setError(/heic|heif/i.test(file.type + file.name)
+                            ? 'HEIC ছবি এই ব্রাউজারে খোলে না — ছবিটা JPG/PNG করে আবার পাঠান।'
+                            : 'ছবিটি খোলা যায়নি — ফাইলটি নষ্ট বা সমর্থিত ফরম্যাট নয় (JPG/PNG/WebP/GIF পাঠান)।');
+                        };
+                        img.onload = () => { finish(img, img.width, img.height); };
+                        img.src = reader.result;
+                      };
+                      reader.readAsDataURL(file);
+                    } catch {
+                      if (stillCurrent()) {
+                        setError(/heic|heif/i.test(file.type + file.name)
+                          ? 'HEIC ছবি এই ব্রাউজারে খোলে না — ছবিটা JPG/PNG করে আবার পাঠান।'
+                          : 'ছবিটি খোলা যায়নি — ফাইলটি নষ্ট বা সমর্থিত ফরম্যাট নয় (JPG/PNG/WebP/GIF পাঠান)।');
                       }
-                      // White background: transparent PNG/SVG must not turn black in JPEG.
-                      ctx.fillStyle = '#ffffff';
-                      ctx.fillRect(0, 0, canvas.width, canvas.height);
-                      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-                      // Pass2 B12-L8: GIFs flatten to a static frame —
-                      // say so instead of silently dropping animation.
-                      if (/gif/i.test(file.type + file.name)) {
-                        setError('GIF ছবিটি স্থির (static) ছবি হিসেবে পাঠানো হবে — অ্যানিমেশন থাকবে না।');
-                      }
-                      const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
-                      const base64 = base64FromDataUrl(dataUrl);
-                      if (!base64) {
-                        setError('ছবিটি প্রস্তুত করা যায়নি — অন্য একটি ছবি চেষ্টা করুন। (Could not prepare the image — try another image.)');
-                        return;
-                      }
-                      setAttachedImage({ dataUrl, base64, mime: 'image/jpeg' });
-                    };
-                    if (typeof reader.result === 'string') img.src = reader.result;
-                  };
-                  reader.readAsDataURL(file);
+                    }
+                  })();
                 }}
               />
               {/* C2: hidden below sm — the Plus cluster above opens the same
@@ -5104,7 +5146,7 @@ export default function App() {
             {lastUsage && (
               <div className="flex justify-center">
                 <span className="text-[10px] text-slate-500">
-                  This turn: {lastUsage.requests ?? 0} requests · {(lastUsage.inputTokens ?? 0).toLocaleString()} in / {(lastUsage.outputTokens ?? 0).toLocaleString()} out tokens · ফ্রি সীমার মধ্যে হলে $0 (paid key-এর হিসাব আলাদা)
+                  এই টার্নে: {lastUsage.requests ?? 0}টি রিকোয়েস্ট · {(lastUsage.inputTokens ?? 0).toLocaleString()} ইন / {(lastUsage.outputTokens ?? 0).toLocaleString()} আউট টোকেন · ফ্রি সীমার মধ্যে হলে $0 (paid key-এর হিসাব আলাদা)
                 </span>
               </div>
             )}
@@ -5149,7 +5191,7 @@ export default function App() {
                 </div>
                 <span className="hidden xl:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-500/10 text-indigo-300 border border-indigo-500/20 flex-shrink-0">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                  চ্যাট নির্দিষ্ট লাইভ
+                  এই চ্যাটের লাইভ প্রিভিউ
                 </span>
               </div>
 
@@ -5383,11 +5425,11 @@ export default function App() {
                       className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all shadow-sm"
                     >
                       {copiedCode ? <Check className="w-3.5 h-3.5 text-emerald-300" /> : <Copy className="w-3.5 h-3.5" />}
-                      <span>{copiedCode ? 'কপি হয়েছে!' : 'কোড কপি করুন'}</span>
+                      <span>{copiedCode ? 'কপি হয়েছে!' : 'কোড কপি করুন'}</span>
                     </button>
                   </div>
                   <pre className="flex-1 whitespace-pre-wrap break-all text-slate-300 leading-relaxed font-mono overflow-auto">
-                    {currentSessionHtml || "<!-- এখনো কোনো ওয়েবসাইট বা PWA কোড জেনারেট হয়নি -->"}
+                    {currentSessionHtml || "<!-- এখনো কোনো ওয়েবসাইট বা PWA কোড জেনারেট হয়নি -->"}
                   </pre>
                 </div>
               ) : previewDevice === 'mobile' && !isSplitPreviewFullscreen ? (
@@ -5410,7 +5452,7 @@ export default function App() {
                     // build that used to appear here as if it belonged
                     // to this chat.
                     <div className="w-full h-full bg-white pt-5 flex items-center justify-center text-center px-6 text-sm text-slate-500">
-                      এখনো কোনো ওয়েবসাইট তৈরি হয়নি — চ্যাটে বানাতে বলুন।
+                      এখনো কোনো ওয়েবসাইট তৈরি হয়নি — চ্যাটে বানাতে বলুন।
                     </div>
                   ) : (
                     <iframe
@@ -5435,7 +5477,7 @@ export default function App() {
                   // CLI-M6: empty state for a new chat — see the mobile
                   // branch above; never the shared /projects/index.html.
                   <div className="w-full h-full bg-white flex items-center justify-center text-center px-6 text-sm text-slate-500">
-                    এখনো কোনো ওয়েবসাইট তৈরি হয়নি — চ্যাটে বানাতে বলুন।
+                    এখনো কোনো ওয়েবসাইট তৈরি হয়নি — চ্যাটে বানাতে বলুন।
                   </div>
                 ) : (
                   <iframe

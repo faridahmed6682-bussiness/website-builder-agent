@@ -393,18 +393,18 @@ const STARTER_PROMPTS = [
     title: "PWA টাস্ক ও নোটস অ্যাপ",
     badge: "PWA Offline",
     color: "from-indigo-500/20 to-purple-500/20 border-indigo-500/30 text-indigo-300",
-    prompt: "একটি পূর্ণাঙ্গ প্রগ্রেসিভ ওয়েব অ্যাপ (PWA) টাস্ক ও নোটস ম্যানেজার বানাও যাতে অফলাইন ক্যাশ, ইনস্টল বাটন (beforeinstallprompt), ফিল্টারিং ও লোকালস্টোরেজ পারসিসটেন্স থাকে।"
+    prompt: "একটি পূর্ণাঙ্গ প্রোগ্রেসিভ ওয়েব অ্যাপ (PWA) টাস্ক ও নোটস ম্যানেজার বানাও যাতে অফলাইন ক্যাশ, ইনস্টল বোতাম (beforeinstallprompt), ফিল্টারিং ও লোকালস্টোরেজ পার্সিস্টেন্স থাকে।"
   },
   {
     icon: ShoppingBag,
     title: "ই-কমার্স শপিং স্টোর",
     badge: "E-Commerce",
     color: "from-emerald-500/20 to-teal-500/20 border-emerald-500/30 text-emerald-300",
-    prompt: "একটি আধুনিক গ্যাজেট ও ফ্যাশন ই-কমার্স স্টোর ওয়েবসাইট তৈরি করো যাতে প্রোডাক্ট ফিল্টারিং, ইন্টারেক্টিভ কার্ট ড্রয়ার, কোড ভ্যালিডেশন ও চেকআউট মডাল থাকে।"
+    prompt: "একটি আধুনিক গ্যাজেট ও ফ্যাশন ই-কমার্স স্টোর ওয়েবসাইট তৈরি করো যাতে প্রোডাক্ট ফিল্টারিং, ইন্টারেক্টিভ কার্ট ড্রয়ার, কোড ভ্যালিডেশন ও চেকআউট মডাল থাকে।"
   },
   {
     icon: BarChart3,
-    title: "SaaS এনালিটিক্স ড্যাশবোর্ড",
+    title: "SaaS অ্যানালিটিক্স ড্যাশবোর্ড",
     badge: "Dashboard",
     color: "from-blue-500/20 to-cyan-500/20 border-blue-500/30 text-blue-300",
     prompt: "একটি প্রফেশনাল SaaS বিজনেস অ্যানালিটিক্স ড্যাশবোর্ড তৈরি করো যাতে ইন্টারঅ্যাক্টিভ চার্ট, মেট্রিক কেপিআই কার্ড, ডেটা টেবিল ও ডার্ক থিম থাকে।"
@@ -418,17 +418,17 @@ const STARTER_PROMPTS = [
   },
   {
     icon: Briefcase,
-    title: "ক্রিয়েটিভ পোর্টফোলিও",
+    title: "ক্রিয়েটিভ পোর্টফোলিও",
     badge: "Portfolio",
     color: "from-fuchsia-500/20 to-pink-500/20 border-fuchsia-500/30 text-fuchsia-300",
-    prompt: "একটি আকর্ষণীয় গ্লাসফর্মিজম ডার্ক পোর্টফোলিও ওয়েবসাইট তৈরি করো যাতে প্রোজেক্ট ফিল্টারিং, স্কিল বার, টেস্টিমোনিয়াল ও রিয়েল-টাইম কন্টাক্ট ফর্ম থাকে।"
+    prompt: "একটি আকর্ষণীয় গ্লাসমরফিজম ডার্ক পোর্টফোলিও ওয়েবসাইট তৈরি করো যাতে প্রোজেক্ট ফিল্টারিং, স্কিল বার, টেস্টিমোনিয়াল ও রিয়েল-টাইম কন্টাক্ট ফর্ম থাকে।"
   },
   {
     icon: CheckSquare,
     title: "ড্র্যাগ & ড্রপ কানবান বোর্ড",
     badge: "Productivity",
     color: "from-rose-500/20 to-red-500/20 border-rose-500/30 text-rose-300",
-    prompt: "একটি ইন্টারঅ্যাক্টিভ ড্র্যাগ-অ্যান্ড-ড্রপ কানবান প্রজেক্ট ম্যানেজমেন্ট ওয়েব অ্যাপ বানাও (To Do, In Progress, Done) যাতে লোকালস্টোরেজে টাস্ক সেভ থাকে।"
+    prompt: "একটি ইন্টারঅ্যাক্টিভ ড্র্যাগ-অ্যান্ড-ড্রপ কানবান প্রজেক্ট ম্যানেজমেন্ট ওয়েব অ্যাপ বানাও (To Do, In Progress, Done) যাতে লোকালস্টোরেজে টাস্ক সেভ থাকে।"
   }
 ];
 
@@ -741,7 +741,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       if (!isLatest()) return;
       if (!res.ok) {
         if (sessionId === currentSessionIdRef.current) {
-          setProjectFilesLoadError('প্রজেক্ট ফাইল লোড করা যায়নি — সার্ভার জেগে উঠতে পারে, আবার চেষ্টা করুন।');
+          setProjectFilesLoadError('প্রজেক্ট ফাইল লোড করা যায়নি — সার্ভার জেগে উঠছে, আবার চেষ্টা করুন।');
         }
         return;
       }
@@ -910,7 +910,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
 
   const handleRestoreVersion = async (version: ProjectVersion) => {
     if (!currentSessionId || restoringVersionId || fileOpLockRef.current) return;
-    const dirtyNote = isArtifactDirty ? ' আপনার অসেভ করা এডিট হারিয়ে যাবে।' : '';
+    const dirtyNote = isArtifactDirty ? ' আপনার সংরক্ষণ না করা এডিট হারিয়ে যাবে।' : '';
     if (!window.confirm(`এই ভার্সনে ফিরে যাবেন? বর্তমান ফাইলগুলো এই ভার্সনের ফাইল দিয়ে বদলে যাবে।${dirtyNote}`)) return;
     if (!acquireFileOp()) return;
     const forSession = currentSessionId;
@@ -1995,7 +1995,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   // the exact same onRestoreCheckpoint path as the single checkpoint.
   const handleRestoreHistoryEntry = async (entry: CheckpointHistoryEntry) => {
     if (!currentSessionId || !onRestoreCheckpoint || checkpointBusyRef.current || fileOpLockRef.current) return;
-    if (!window.confirm(`এই চেকপয়েন্ট ফিরিয়ে আনবেন? বর্তমান মেসেজ ও ফাইল বদলে যাবে।${isArtifactDirty ? ' অসেভ করা এডিট হারিয়ে যাবে।' : ''}`)) return;
+    if (!window.confirm(`এই চেকপয়েন্ট ফিরিয়ে আনবেন? বর্তমান মেসেজ ও ফাইল বদলে যাবে।${isArtifactDirty ? ' সংরক্ষণ না করা এডিট হারিয়ে যাবে।' : ''}`)) return;
     if (!acquireFileOp()) return;
     const forSession = currentSessionId;
     checkpointBusyRef.current = true;
@@ -2028,14 +2028,14 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       setCheckpointHistory((prev) => prev.filter((e) => e.key !== entry.key));
     } catch {
       if (currentSessionIdRef.current !== forSession) return;
-      setCheckpointToast('⚠ চেকপয়েন্ট মুছতে পারা যায়নি — আবার চেষ্টা করুন');
+      setCheckpointToast('⚠ চেকপয়েন্ট মুছে ফেলা যায়নি — আবার চেষ্টা করুন');
 
     }
   };
 
   const handleRestoreCheckpoint = async () => {
     if (!currentSessionId || !onRestoreCheckpoint || checkpointBusyRef.current || fileOpLockRef.current) return;
-    if (!window.confirm(`চেকপয়েন্ট ফিরিয়ে আনবেন? বর্তমান মেসেজ ও ফাইল বদলে যাবে।${isArtifactDirty ? ' অসেভ করা এডিট হারিয়ে যাবে।' : ''}`)) return;
+    if (!window.confirm(`চেকপয়েন্ট ফিরিয়ে আনবেন? বর্তমান মেসেজ ও ফাইল বদলে যাবে।${isArtifactDirty ? ' সংরক্ষণ না করা এডিট হারিয়ে যাবে।' : ''}`)) return;
     if (!acquireFileOp()) return;
     const forSession = currentSessionId;
     checkpointBusyRef.current = true;
@@ -3524,7 +3524,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                         .join('\n');
                       setActiveCoderTab('chat');
                       handleSend(untrustedPreviewErrorPrompt(
-                        'Live Preview-তে Runtime JavaScript Error ধরা পড়েছে। অনুগ্রহ করে HTML/JS ফাইলটি inspect ও fix করে verify_live_preview দিয়ে যাচাই করো।',
+                        'Live Preview-তে Runtime JavaScript Error ধরা পড়েছে। অনুগ্রহ করে HTML/JS ফাইলটি inspect ও fix করে verify_live_preview দিয়ে যাচাই করো।',
                         errSummary.split('\n'),
                       ));
                     }}
@@ -3556,7 +3556,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             )}
             {!isPreviewFullscreen && previewLoadTimedOut && !noProjectYet && !isSandpackActive && (
               <div className="bg-amber-500/10 border-b border-amber-500/30 px-4 py-2.5 flex items-center justify-between gap-3 flex-shrink-0" role="alert">
-                <p className="text-xs text-amber-200 min-w-0">প্রিভিউ লোড হতে দেরি হচ্ছে — সার্ভার জেগে উঠতে পারে।</p>
+                <p className="text-xs text-amber-200 min-w-0">প্রিভিউ লোড হতে দেরি হচ্ছে — সার্ভার জেগে উঠছে।</p>
                 <button type="button" onClick={() => { setPreviewKey((k) => k + 1); }} className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-100 text-[11px] font-bold flex-shrink-0 cursor-pointer">রিফ্রেশ করুন</button>
               </div>
             )}
@@ -3664,7 +3664,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                       onSendFixPrompt={(errSummary) => {
                         setActiveCoderTab('chat');
                         handleSend(untrustedPreviewErrorPrompt(
-                          'Sandpack Live Preview-তে React/TypeScript Error ধরা পড়েছে। অনুগ্রহ করে ফাইলগুলো inspect ও fix করে verify_live_preview দিয়ে যাচাই করো।',
+                          'Sandpack Live Preview-তে React/TypeScript Error ধরা পড়েছে। অনুগ্রহ করে ফাইলগুলো inspect ও fix করে verify_live_preview দিয়ে যাচাই করো।',
                           errSummary.split('\n'),
                         ));
                       }}
@@ -3683,7 +3683,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     onSendFixPrompt={(errSummary) => {
                       setActiveCoderTab('chat');
                       handleSend(untrustedPreviewErrorPrompt(
-                        'Sandpack Live Preview-তে React/TypeScript Error ধরা পড়েছে। অনুগ্রহ করে ফাইলগুলো inspect ও fix করে verify_live_preview দিয়ে যাচাই করো।',
+                        'Sandpack Live Preview-তে React/TypeScript Error ধরা পড়েছে। অনুগ্রহ করে ফাইলগুলো inspect ও fix করে verify_live_preview দিয়ে যাচাই করো।',
                         errSummary.split('\n'),
                       ));
                     }}

@@ -41,7 +41,7 @@ const shop = STATIC_TEMPLATES.find((t: { id: string }) => t.id === 'shop');
 assert.ok(shop, 'shop template exists');
 assert.ok(Array.isArray(shop.files) && shop.files.length === 8, 'shop has 8 files');
 const shopJs = shop.files.find((f: { path: string }) => f.path === 'shop.js')?.html;
-assert.ok(shopJs && shopJs.includes("'shop-cart-'") && shopJs.includes("slug: 'munsi-store'"), 'shop.js carries the cart schema');
+assert.ok(shopJs && shopJs.includes("'shop-cart-'") && shopJs.includes("slug: 'amar-dokan'"), 'shop.js carries the cart schema');
 assert.ok(!shop.html.includes('8801700000000'), 'shop index has no hardcoded WhatsApp number');
 assert.ok(!shop.html.includes('০১৭০০-০০০০০০'), 'shop index has no fake phone');
 
@@ -149,19 +149,19 @@ vm.runInContext(shopJs, sandbox);
 const Shop = (sandbox as { Shop?: Record<string, (...args: unknown[]) => unknown> }).Shop;
 assert.ok(Shop, 'Shop global exposed');
 // Cart round-trip: add, reload (re-run the script), items survive.
-Shop.addToCart('guard-12', 2);
+Shop.addToCart('razor-12', 2);
 assert.equal(Shop.cartCount(), 2, 'cart holds 2 Guard');
 Shop.addToCart('crochet-bag', 1);
 assert.equal(Shop.cartCount(), 3, 'cart holds 3 items');
-assert.equal(Shop.cartSubtotal(), 240 * 2 + 850, 'subtotal 240x2 + 850');
+assert.equal(Shop.cartSubtotal(), 180 * 2 + 850, 'subtotal 180x2 + 850');
 vm.runInContext(shopJs, sandbox); // reload: re-reads localStorage
 assert.equal(Shop.cartCount(), 3, 'cart survives reload (localStorage round-trip)');
-assert.equal(Shop.cartSubtotal(), 240 * 2 + 850, 'subtotal survives reload');
+assert.equal(Shop.cartSubtotal(), 180 * 2 + 850, 'subtotal survives reload');
 // Delivery rule: Dhaka 60 / outside 120 / free at >= 1000.
 assert.equal(Shop.deliveryCharge(100, 'dhaka'), 60, 'Dhaka delivery 60');
 assert.equal(Shop.deliveryCharge(100, 'outside'), 120, 'outside delivery 120');
 assert.equal(Shop.deliveryCharge(1000, 'dhaka'), 0, 'free delivery at 1000');
-assert.equal(Shop.cartTotal('dhaka'), 240 * 2 + 850, 'total is free-delivery at subtotal >= 1000');
+assert.equal(Shop.cartTotal('dhaka'), 180 * 2 + 850, 'total is free-delivery at subtotal >= 1000');
 // COD validation: bad phone rejected, good order builds.
 const badOrder = Shop.validateOrder({ name: 'ক', phone: '123', address: 'রংপুর', area: 'dhaka', payment: 'cod', txnId: '' });
 assert.ok(Array.isArray(badOrder) && badOrder.length > 0, 'bad phone rejected');
@@ -169,14 +169,14 @@ const goodForm = { name: 'ফরিদ', phone: '01712345678', address: 'রং�
 assert.deepEqual(Shop.validateOrder(goodForm), [], 'good COD form validates');
 const order = Shop.buildOrder(goodForm) as { id: string; total: number; subtotal: number; delivery: number; payment: string; items: Array<{ qty: number }> };
 assert.match(order.id, /^ORD-\d{8}-\d{4}$/, 'order id format ORD-YYYYMMDD-XXXX');
-assert.equal(order.subtotal, 240 * 2 + 850, 'order subtotal');
+assert.equal(order.subtotal, 180 * 2 + 850, 'order subtotal');
 assert.equal(order.delivery, 0, 'order delivery free at subtotal >= 1000');
-assert.equal(order.total, 240 * 2 + 850, 'order total');
+assert.equal(order.total, 180 * 2 + 850, 'order total');
 assert.equal(order.payment, 'cod', 'order payment cod');
 const msg = Shop.buildWhatsAppMessage(order) as string;
 assert.ok(msg.includes(order.id), 'message carries the order id');
 assert.ok(msg.includes('ফরিদ'), 'message carries the customer name');
-assert.ok(msg.includes('1330'), 'message carries the total');
+assert.ok(msg.includes('1210'), 'message carries the total');
 const bkashForm = { name: 'ফরিদ', phone: '01712345678', address: 'রংপুর সদর', area: 'outside', payment: 'bkash', txnId: '' };
 const bkashErrors = Shop.validateOrder(bkashForm) as string[];
 assert.ok(bkashErrors.some((e: string) => e.includes('লেনদেন')), 'bKash without txn id rejected');

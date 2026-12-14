@@ -11,6 +11,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { ownerKeyForPairing, pairingFileStem } from './sessionOwnership.ts';
+import { scrubKeyMaterial } from './keyScrub.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 export const LESSONS_FILE = path.join(DATA_DIR, 'lessons.md');
@@ -151,12 +152,12 @@ async function recordLessonNow(error: string, fix: string, context?: string, own
   const owner = ownerKeyForPairing(ownerKey ?? null);
   const file = lessonsFileFor(owner);
   const seed = file === LESSONS_FILE ? DEFAULT_LESSONS : DEFAULT_LESSONS_OTHER;
-  const e = (error || '').trim().slice(0, 500);
-  const f = (fix || '').trim().slice(0, 500);
+  const e = scrubKeyMaterial((error || '').trim()).slice(0, 500);
+  const f = scrubKeyMaterial((fix || '').trim()).slice(0, 500);
   if (!e || !f) return;
   const now = new Date();
   const stamp = now.toISOString().slice(0, 16).replace('T', ' ');
-  const entry = `\n## ${stamp}${context ? ` — ${context.slice(0, 80)}` : ''}\n- Error: ${e}\n- Fix: ${f}\n`;
+  const entry = `\n## ${stamp}${context ? ` — ${scrubKeyMaterial(context).slice(0, 80)}` : ''}\n- Error: ${e}\n- Fix: ${f}\n`;
   const current = await readLessonsFile(file, seed, true);
   // VER-L9: dedup on the full normalised `Error:` line — the old
   // 120-char substring match treated two different errors sharing a

@@ -207,7 +207,7 @@ footer{text-align:center;color:#64748b;padding:28px;font-size:13px}
 <div class="wrap">
 <header><div class="logo">Mehedi<span>.</span></div><nav><a href="#work">Work</a><a href="#skills">Skills</a><a href="#contact">Contact</a></nav></header>
 <div class="hero">
-<div class="avatar">MH</div>
+<div class="avatar">🔗</div>
 <h1>Hi, I'm Mehedi Hasan —<br><span>Designer &amp; Developer</span></h1>
 <p>I build clean, fast websites and brands for small businesses in Bangladesh — from landing pages to full online shops.</p>
 <a class="btn" href="#work">See my work</a><a class="btn ghost" href="#contact">Hire me</a>
@@ -415,7 +415,7 @@ footer{background:#881337;color:#fbcfe8;text-align:center;padding:22px;font-size
 <label for="salonDate">পছন্দের তারিখ</label><input id="salonDate" type="date" required>
 <p id="bookError" style="color:#b91c1c;font-size:13px;margin-top:4px"></p>
 <button type="submit">বুকিং নিশ্চিত করুন</button>
-</form><div id="done">✅ ধন্যবাদ! আপনার বুকিংটি পেয়েছি — শীঘ্রই ফোনে নিশ্চিত করা হবে।</div><div id="bookSend" style="display:none;margin-top:14px"></div></div>
+</form><div id="done">✅ ধন্যবাদ! বুকিংটি এই ডিভাইসে সংরক্ষিত হয়েছে — WhatsApp-এ পাঠালে সেলুন থেকে নিশ্চিত করা হবে।</div><div id="bookSend" style="display:none;margin-top:14px"></div></div>
 <p class="hours">🕙 খোলা থাকে: প্রতিদিন সকাল ১০টা — রাত ৮টা (শুক্রবার বন্ধ)<br>📍 জাহাজ কোম্পানি মোড়, রংপুর</p>
 </div>
 <footer>© ২০২৬ রূপসী বিউটি পার্লার • রংপুর</footer>
@@ -490,10 +490,10 @@ footer{background:#1e3a8a;color:#bfdbfe;text-align:center;padding:22px;font-size
 <div class="hero"><span class="badge">🎓 ২০২৬ শিক্ষাবর্ষে ভর্তি চলছে</span><h1>ভালো ফলাফলের ঠিকানা</h1><p>অভিজ্ঞ শিক্ষক, ছোট ব্যাচ, নিয়মিত পরীক্ষা ও অভিভাবক মিটিং — আপনার সন্তানের সাফল্য আমাদের অঙ্গীকার।</p></div>
 <div class="wrap">
 <div class="stats">
-<div><b>—</b>অভিজ্ঞ শিক্ষক (সংখ্যা বসান)</div>
-<div><b>—</b>শিক্ষার্থী (সংখ্যা বসান)</div>
-<div><b>—</b>পাসের হার (আসল হার বসান)</div>
-<div><b>—</b>অভিজ্ঞতা (আসল সংখ্যা বসান)</div>
+<div><b>—</b>অভিজ্ঞ শিক্ষক</div>
+<div><b>—</b>শিক্ষার্থী</div>
+<div><b>—</b>পাসের হার</div>
+<div><b>—</b>বছরের অভিজ্ঞতা</div>
 </div>
 <h2>আমাদের কোর্সসমূহ</h2><p class="sub">৬ষ্ঠ থেকে দ্বাদশ শ্রেণি — বিজ্ঞান, ব্যবসায় শিক্ষা ও মানবিক</p>
 <div class="courses">
@@ -509,9 +509,9 @@ footer{background:#1e3a8a;color:#bfdbfe;text-align:center;padding:22px;font-size
 <tr><td>সন্ধ্যা ব্যাচ</td><td>সন্ধ্যা ৬টা — ৯টা</td><td>শনি – বৃহস্পতি</td></tr></table>
 <h2 style="margin-top:40px">আমাদের শিক্ষকবৃন্দ</h2><p class="sub">অভিজ্ঞ শিক্ষক — নিচে আসল শিক্ষকদের নাম ও বিষয় বসান।</p>
 <div class="teachers">
-<div class="t"><div class="av">শি</div><b>(শিক্ষকের নাম বসান)</b><br><span style="color:#64748b;font-size:13px">বিষয় • বিশ্ববিদ্যালয় বসান</span></div>
-<div class="t"><div class="av">শি</div><b>(শিক্ষকের নাম বসান)</b><br><span style="color:#64748b;font-size:13px">বিষয় • বিশ্ববিদ্যালয় বসান</span></div>
-<div class="t"><div class="av">শি</div><b>(শিক্ষকের নাম বসান)</b><br><span style="color:#64748b;font-size:13px">বিষয় • বিশ্ববিদ্যালয় বসান</span></div>
+<div class="t"><div class="av">শি</div><b>গণিত</b><br><span style="color:#64748b;font-size:13px">গণিত বিভাগ</span></div>
+<div class="t"><div class="av">শি</div><b>ইংরেজি</b><br><span style="color:#64748b;font-size:13px">ইংরেজি বিভাগ</span></div>
+<div class="t"><div class="av">শি</div><b>বিজ্ঞান</b><br><span style="color:#64748b;font-size:13px">বিজ্ঞান বিভাগ</span></div>
 </div>
 <div class="form" id="admit"><h2>ভর্তির ফর্ম</h2>
 <form onsubmit="return admitNow(event)">
@@ -579,7 +579,7 @@ footer{background:#134e4a;color:#99f6e4;text-align:center;padding:22px;font-size
 <body>
 <header><div class="moon">☪️</div><h1>জামে মসজিদ, রংপুর</h1><p>বিসমিল্লাহির রাহমানির রাহিম — নামাজ কায়েম করুন, যাকাত দিন</p></header>
 <div class="wrap">
-<div class="notice">📢 <b>জরুরি নোটিশ (উদাহরণ — নিজের মসজিদের নোটিশ বসান):</b> আগামী শুক্রবার জুমার খুতবা শুরু দুপুর ১২:৩০ মিনিটে। মসজিদের নতুন ভবনের ছাদ ঢালাইয়ের কাজ চলছে — দানের জন্য কমিটির সঙ্গে যোগাযোগ করুন।</div>
+<div class="notice">📢 <b>জরুরি নোটিশ (উদাহরণ):</b> আগামী শুক্রবার জুমার খুতবা শুরু দুপুর ১২:৩০ মিনিটে। মসজিদের নতুন ভবনের ছাদ ঢালাইয়ের কাজ চলছে — দানের জন্য কমিটির সঙ্গে যোগাযোগ করুন।</div>
 <h2>🕌 নামাজের সময়সূচি</h2>
 <p style="color:#475569;font-size:14px;margin-bottom:12px">উদাহরণ সময়সূচি — নিজের মসজিদের সময় বসান। নিচের সময়গুলো আসল সময় নয়।</p>
 <table>
@@ -593,13 +593,13 @@ footer{background:#134e4a;color:#99f6e4;text-align:center;padding:22px;font-size
 </table>
 <div class="grid">
 <div class="card"><h3>📖 কুরআন শিক্ষা</h3><p>শিশুদের জন্য প্রতিদিন বাদ ফজর ও বাদ আসর কুরআন শিক্ষার ক্লাস। ভর্তি সম্পূর্ণ ফ্রি।</p></div>
-<div class="card"><h3>🕌 ইমাম ও খতিব</h3><p><b>(ইমামের নাম বসান)</b></p></div>
+<div class="card"><h3>🕌 ইমাম ও খতিব</h3><p>পাঁচ ওয়াক্ত নামাজ ও জুমার খুতবা পরিচালনা করেন।</p></div>
 <div class="card"><h3>💰 এ মাসের দান</h3><p class="big">—</p><p>নিজের মসজিদের আসল দানের হিসাব ও লক্ষ্য এখানে বসান।</p></div>
 <div class="card"><h3>📅 আসন্ন অনুষ্ঠান</h3><p>ইসলামিক আলোচনা সভা — আগামী শুক্রবার বাদ মাগরিব। সবার আমন্ত্রণ রইল।</p></div>
 </div>
 <div class="donate"><h2 style="color:#fff">মসজিদের উন্নয়নে দান করুন</h2><p>সদকায়ে জারিয়া — আপনার দানেই গড়ে উঠবে আল্লাহর ঘর। দান করতে মসজিদ কমিটির সঙ্গে যোগাযোগ করুন।</p></div>
 </div>
-<footer>© ২০২৬ জামে মসজিদ কমিটি • রংপুর • সভাপতি: (নাম বসান)</footer>
+<footer>© ২০২৬ জামে মসজিদ কমিটি</footer>
 </body>
 </html>`,
   },
@@ -727,7 +727,7 @@ footer{padding:26px;color:#9f1239;font-size:14px}
 <!-- নিজের নাম, তারিখ ও ভেন্যু বসান — নিচের নাম/তারিখ খালি জায়গা, উদাহরণ নয়। -->
 <h1>বর ❤️ কনে</h1>
 <p>আমাদের বিয়েতে আপনাদের সাদর আমন্ত্রণ</p>
-<span class="date">📅 (বিয়ের তারিখ বসান)</span>
+<span class="date">📅 তারিখ শীঘ্রই জানানো হবে</span>
 <div class="count">
 <div><b id="d">--</b><span>দিন</span></div>
 <div><b id="h">--</b><span>ঘণ্টা</span></div>
@@ -738,12 +738,12 @@ footer{padding:26px;color:#9f1239;font-size:14px}
 <div class="wrap">
 <div class="card"><h2>💌 আমন্ত্রণ</h2><p>আলহামদুলিল্লাহ, আল্লাহর অশেষ রহমতে আমাদের বিয়ের দিন ঠিক হয়েছে। এই আনন্দের দিনে আপনার উপস্থিতি আমাদের জন্য সবচেয়ে বড় উপহার। আপনি ও আপনার পরিবার সাদরে আমন্ত্রিত।</p></div>
 <div class="card"><h2>🎉 অনুষ্ঠানসূচি</h2><div class="program">
-<div><span>🎊 হলুদ</span><b>(দিন ও সময় বসান)</b></div>
-<div><span>💍 বিয়ে (আকদ)</span><b>(দিন ও সময় বসান)</b></div>
-<div><span>🍽️ ওয়ালিমা / ভোজ</span><b>(দিন ও সময় বসান)</b></div>
-<div><span>🎁 বৌভাত</span><b>(দিন ও সময় বসান)</b></div>
+<div><span>🎊 হলুদ</span><b>সময় শীঘ্রই জানানো হবে</b></div>
+<div><span>💍 বিয়ে (আকদ)</span><b>সময় শীঘ্রই জানানো হবে</b></div>
+<div><span>🍽️ ওয়ালিমা / ভোজ</span><b>সময় শীঘ্রই জানানো হবে</b></div>
+<div><span>🎁 বৌভাত</span><b>সময় শীঘ্রই জানানো হবে</b></div>
 </div></div>
-<div class="card"><h2>📍 ভেন্যু</h2><p class="venue"><b>(ভেন্যুর নাম বসান)</b><br>(ঠিকানা বসান)</p></div>
+<div class="card"><h2>📍 ভেন্যু</h2><p class="venue">ভেন্যুর ঠিকানা আমন্ত্রণপত্রে জানানো হবে।</p></div>
 <div class="card"><h2>✅ উপস্থিতি জানান (RSVP)</h2>
 <form onsubmit="return rsvpNow(event)">
 <label for="rsvpName">আপনার নাম</label><input id="rsvpName" required placeholder="আপনার নাম">
@@ -751,7 +751,7 @@ footer{padding:26px;color:#9f1239;font-size:14px}
 <button type="submit">উপস্থিতি নিশ্চিত করুন</button>
 </form><div id="done">❤️ ধন্যবাদ! আপনার উপস্থিতির অপেক্ষায় থাকব।</div><div id="rsvpSend" style="display:none;margin-top:14px"></div></div>
 </div>
-<footer>(দুই পরিবারের নাম বসান) • রংপুর, বাংলাদেশ</footer>
+<footer>আমাদের বিয়ে • বাংলাদেশ</footer>
 <script>
 var target=null; /* নিজের বিয়ের তারিখ ও সময় বসান, যেমন: new Date('2026-12-12T11:00:00+06:00').getTime() — তারিখ না বসালে কাউন্টডাউন '—' দেখাবে। */
 function tick(){
@@ -994,9 +994,9 @@ footer{background:#1a2e05;color:#a3e635;text-align:center;padding:26px;font-size
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="theme-color" content="#0e7490">
-<title>মেহেদী হাসান — সব লিংক এক জায়গায়</title>
+<title>আমার সব লিংক এক জায়গায়</title>
 <meta name="description" content="সব সোশ্যাল লিংক এক পেজে — বায়ো লিংকের জন্য।">
-<meta property="og:title" content="মেহেদী হাসান — সব লিংক এক জায়গায়">
+<meta property="og:title" content="আমার সব লিংক এক জায়গায়">
 <meta property="og:description" content="সব সোশ্যাল লিংক এক পেজে — বায়ো লিংকের জন্য।">
 <meta property="og:type" content="website">
 <style>
@@ -1018,11 +1018,11 @@ footer{opacity:.7;font-size:12px;margin-top:28px}
 </head>
 <body>
 <div class="card">
-<div class="avatar">MH</div>
-<h1>মেহেদী হাসান</h1>
-<p class="sub">@your-handle • রংপুর, বাংলাদেশ</p>
+<div class="avatar">🔗</div>
+<h1>আমার সব লিংক</h1>
+<p class="sub">বাংলাদেশ</p>
 <p class="bio">নিচের লিংকগুলো নিজের আসল প্রোফাইলের লিংক দিয়ে বদলান — যাচাই না করা হ্যান্ডেল বসাবেন না।</p>
-<p class="bio">ছোট ব্যবসায়ী ও ওয়েব ডেভেলপার 🛒 হাতে বানানো ক্রোশে, রেজার ও নিত্যপ্রয়োজনীয় পণ্য — অনলাইনে অর্ডার করুন 👇</p>
+<p class="bio">আমার সব সোশ্যাল লিংক এক জায়গায় 👇</p>
 <div class="links">
 <div class="link"><span class="ic">📘</span>ফেসবুক পেজ<span class="go">→</span></div>
 <div class="link"><span class="ic">▶️</span>ইউটিউব চ্যানেল<span class="go">→</span></div>
@@ -1031,7 +1031,7 @@ footer{opacity:.7;font-size:12px;margin-top:28px}
 <div class="link"><span class="ic">✉️</span>ইমেইল করুন<span class="go">→</span></div>
 </div>
 <!-- মালিকের জন্য: আসল লিংক পেলে প্রতিটি .link সারি <a href="আসল-লিংক"> দিয়ে বদলান — যাচাই না করা লিংক বসাবেন না। -->
-<footer>© ২০২৬ মেহেদী হাসান • সব লিংক এক জায়গায়</footer>
+<footer>© ২০২৬ • সব লিংক এক জায়গায়</footer>
 </div>
 </body>
 </html>`,

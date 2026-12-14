@@ -661,7 +661,7 @@ export async function deployHtmlFile(
           deferredInstallPrompt = null;
         });
       } else {
-        alert('অ্যাপটি ইনস্টল করতে ব্রাউজারের শেয়ার বা মেনু থেকে "Add to Home Screen" বা "Install" নির্বাচন করুন।');
+        alert('অ্যাপটি ইনস্টল করতে ব্রাউজারের শেয়ার বা মেনু থেকে "Add to Home Screen" বা "Install" নির্বাচন করুন।');
       }
     };
   </script>

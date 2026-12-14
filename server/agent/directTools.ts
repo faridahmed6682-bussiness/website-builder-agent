@@ -520,7 +520,7 @@ export function matchDirectCommand(prompt: string, sessionId?: string, origin?: 
   }
 
   // --- Read a file ----------------------------------------------------------
-  const showFile = /^(show|read|open|view|cat|দেখাও|খোলো|পড়ো|পড়ো)\b/i.test(p) && !/\b(write|edit|create|make|delete|change|update|fix|remove|add|rename|replace|build|deploy)\b/i.test(p);
+  const showFile = /^(show|read|open|view|cat|দেখাও|খোলো|পড়ো|পড়ো)\b/i.test(p) && !/\b(write|edit|create|make|delete|change|update|fix|remove|add|rename|replace|build|deploy)\b/i.test(p);
   if (showFile) {
     const m = FILE_PATH_RE.exec(p);
     if (m) {
@@ -617,7 +617,7 @@ export function matchDirectCommand(prompt: string, sessionId?: string, origin?: 
   }
 
   // --- Read a skill by name -------------------------------------------------
-  const skillM = /^(show|read|load)\b.*\bskill\b\s+["']?([a-z0-9][a-z0-9-]+)["']?\s*$/i.exec(p);
+  const skillM = /^(show|read|load)\b.*\bskill\b\s+["']?([a-z0-9][a-z0-9-]*)["']?\s*$/i.exec(p);
   if (skillM) {
     return { kind: 'tool', tool: 'read_skill', args: { SkillName: skillM[2] }, label: `⚡ Skill "${skillM[2]}" (direct — no model call)`, cacheable: false };
   }

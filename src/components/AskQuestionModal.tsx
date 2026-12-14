@@ -111,7 +111,7 @@ export const AskQuestionModal: React.FC<AskQuestionModalProps> = ({
             </div>
             <div>
               <h3 className="text-sm font-bold text-white">Nexus Clarifying Questions</h3>
-              <p className="text-[11px] text-slate-400">সঠিক ডিজাইন ও ফিচার নির্ধারণের জন্য উত্তর দিন অথবা Skip করুন</p>
+              <p className="text-[11px] text-slate-400">সঠিক ডিজাইন ও ফিচার নির্ধারণের জন্য উত্তর দিন অথবা এড়িয়ে যান</p>
             </div>
           </div>
           <button
@@ -209,7 +209,7 @@ export const AskQuestionModal: React.FC<AskQuestionModalProps> = ({
           </div>
           <div className="flex flex-wrap items-center justify-end gap-2.5 px-5 py-3 border-t border-slate-800 flex-shrink-0">
             {pendingQuestion.questions.every((_, i) => !(selectedMap[i]?.length) && !(customMap[i] || '').trim()) && !notes.trim() && (
-              <span className="flex-1 text-left text-[11px] text-slate-500">কোনো উত্তর বেছে নেওয়া হয়নি — Submit করলে ডিফল্ট ধরে এগিয়ে যাবে।</span>
+              <span className="flex-1 text-left text-[11px] text-slate-500">কোনো উত্তর বেছে নেওয়া হয়নি — জমা দিলে ডিফল্ট ধরে এগিয়ে যাবে।</span>
             )}
             {submitError && (
               <p className="flex-1 text-left text-[11px] text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded-lg px-3 py-2 mr-auto">

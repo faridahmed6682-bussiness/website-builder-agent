@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { scrubKeyMaterial } from './keyScrub.ts';
+import { scrubKeyMaterial, scrubDeep } from './keyScrub.ts';
 import { ownerMatches } from './sessionOwnership.ts';
 
 export type TurnStatus = 'running' | 'done' | 'exhausted' | 'error' | 'cancelled';
@@ -171,6 +171,7 @@ export interface PersistedTurnRecord {
   modifiedFiles: string[];
   committedText: string;
   latestImageUrl?: string;
+  imageUrls?: string[];
   previewUrl?: string;
   keyInfo?: Record<string, unknown>;
   teamStatuses: TurnTeamStatus[];
@@ -497,12 +498,14 @@ function scrubOptionalText(v: unknown, maxLen = 4000): string | undefined {
 
 /** Plain length cap (no key scrub) for ids/URLs/paths, where scrubbing
  * could mangle a legitimate value. */
+// Pass2 B23-L4: ids/URLs/paths are scrubbed too — a signed URL with
+// ?key=/?token= must not persist or replay verbatim.
 function capPlain(v: unknown, maxLen: number): string {
-  return typeof v === 'string' ? v.slice(0, maxLen) : '';
+  return typeof v === 'string' ? scrubKeyMaterial(v).slice(0, maxLen) : '';
 }
 
 function capPlainOptional(v: unknown, maxLen: number): string | undefined {
-  return typeof v === 'string' ? v.slice(0, maxLen) : undefined;
+  return typeof v === 'string' ? scrubKeyMaterial(v).slice(0, maxLen) : undefined;
 }
 
 function finiteNumber(v: unknown): number | undefined {
@@ -536,7 +539,7 @@ function boundedUnknown(
     const out: Record<string, unknown> = {};
     for (const [key, item] of Object.entries(value).slice(0, 32)) {
       const bounded = boundedUnknown(item, budget, maxStringChars, depth + 1);
-      if (bounded !== undefined) out[key.slice(0, 128)] = bounded;
+      if (bounded !== undefined) out[scrubKeyMaterial(key).slice(0, 128)] = bounded;
     }
     return out;
   }
@@ -556,7 +559,7 @@ function boundedExtras(
   for (const [key, value] of Object.entries(source)) {
     if (knownKeys.has(key) || value === undefined) continue;
     const bounded = boundedUnknown(value, budget, 1024);
-    if (bounded !== undefined) extras[key.slice(0, 128)] = bounded;
+    if (bounded !== undefined) extras[scrubKeyMaterial(key).slice(0, 128)] = bounded;
   }
   return extras;
 }
@@ -567,7 +570,7 @@ const RECORD_KEYS: ReadonlySet<string> = new Set([
   'customSystemInstruction', 'outputFormat', 'multiAgent', 'coderEngine',
   'origin', 'preferOnlyCustomKeys', 'stickyKeyId', 'status', 'startedAt',
   'updatedAt', 'finishedAt', 'actionSteps', 'activityLogs', 'actionLog',
-  'modifiedFiles', 'committedText', 'latestImageUrl', 'previewUrl',
+  'modifiedFiles', 'committedText', 'latestImageUrl', 'imageUrls', 'previewUrl',
   'keyInfo', 'teamStatuses', 'pendingQuestion', 'usage', 'failedApis',
   'doneFiles', 'pendingFiles', 'failedFiles', 'finalError', 'isAuthError',
   'isExhausted', 'terminalEvent', 'checkpoint',
@@ -861,6 +864,7 @@ export function normalizePersistedTurnRecord(value: unknown): PersistedTurnRecor
           : undefined,
     finishedAt: typeof value.finishedAt === 'number' && Number.isFinite(value.finishedAt) ? value.finishedAt : undefined,
     latestImageUrl: capPlainOptional(value.latestImageUrl, MAX_URL_CHARS),
+    imageUrls: capStringList(value.imageUrls, 12, 'last', MAX_URL_CHARS).map((u) => scrubKeyMaterial(u)),
     previewUrl: capPlainOptional(value.previewUrl, MAX_URL_CHARS),
     keyInfo: isRecord(value.keyInfo)
       ? (boundedUnknown(value.keyInfo, { nodes: 256 }, 256) as Record<string, unknown>)
@@ -942,6 +946,7 @@ function sanitizeRecordForDisk(record: PersistedTurnRecord): PersistedTurnRecord
     modifiedFiles: capStringList(record.modifiedFiles, 200, 'first'),
     committedText: scrubText(record.committedText, 40000),
     latestImageUrl: capPlainOptional(record.latestImageUrl, MAX_URL_CHARS),
+    imageUrls: capStringList(record.imageUrls, 12, 'last', MAX_URL_CHARS).map((u) => scrubKeyMaterial(u)),
     previewUrl: capPlainOptional(record.previewUrl, MAX_URL_CHARS),
     keyInfo: isRecord(record.keyInfo)
       ? (boundedUnknown(record.keyInfo, { nodes: 256 }, 256) as Record<string, unknown>)
@@ -2115,7 +2120,8 @@ export function emitTurnEvent(turn: ActiveTurn, data: Record<string, unknown>): 
       break;
     case 'image':
       if (typeof data.imageUrl === 'string') {
-        rec.latestImageUrl = data.imageUrl.slice(0, MAX_URL_CHARS);
+        rec.latestImageUrl = scrubKeyMaterial(data.imageUrl).slice(0, MAX_URL_CHARS);
+        rec.imageUrls = [...(rec.imageUrls ?? []), rec.latestImageUrl].slice(-12);
       }
       break;
     case 'action':
@@ -2196,7 +2202,7 @@ export function emitTurnEvent(turn: ActiveTurn, data: Record<string, unknown>): 
       break;
     case 'preview_ready':
       if (typeof data.url === 'string' && data.url) {
-        rec.previewUrl = data.url.slice(0, MAX_URL_CHARS);
+        rec.previewUrl = scrubKeyMaterial(data.url).slice(0, MAX_URL_CHARS);
         importantUpdate = true;
       }
       break;
@@ -2272,7 +2278,7 @@ export function emitTurnEvent(turn: ActiveTurn, data: Record<string, unknown>): 
     // RAM S09: per-subscriber bounded queue — a backpressured
     // subscriber queues/coalesces instead of growing the socket
     // buffer; a dead one is detached by its cleanup (onDead).
-    if (!enqueueSseEvent(sub, data)) {
+    if (!enqueueSseEvent(sub, scrubDeep(data))) {
       turn.subscribers.delete(sub);
     }
   }
@@ -2426,8 +2432,8 @@ export function replaySnapshotToResponse(rec: PersistedTurnRecord, res: SseRespo
   if (rec.committedText) {
     writeSseChunk(res, { type: 'text', text: rec.committedText });
   }
-  if (rec.latestImageUrl) {
-    writeSseChunk(res, { type: 'image', imageUrl: rec.latestImageUrl });
+  for (const imageUrl of (rec.imageUrls?.length ? rec.imageUrls : rec.latestImageUrl ? [rec.latestImageUrl] : [])) {
+    writeSseChunk(res, { type: 'image', imageUrl });
   }
   if (rec.previewUrl) {
     writeSseChunk(res, { type: 'preview_ready', url: rec.previewUrl, sessionId: rec.sessionId, timestamp: rec.updatedAt });

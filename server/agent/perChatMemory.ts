@@ -31,6 +31,7 @@ import {
 import { ensureSessionAccess, isOwnerKey, ownerMatches } from './sessionOwnership.ts';
 import { chatOnce, cheapChain } from './llmClient.ts';
 import { atomicWriteFile } from './atomicFile.ts';
+import { scrubKeyMaterial } from './keyScrub.ts';
 
 // ---------------------------------------------------------------------------
 // Shape (verbatim contract, schemaVersion 1)
@@ -379,10 +380,10 @@ async function writeCloudMemory(memory: PerChatMemory): Promise<void> {
     // must never land in the cloud uncapped either.
     const data: Record<string, unknown> = {
       conversationId: memory.conversationId,
-      summary: memory.summary.slice(0, MAX_SUMMARY_CHARS),
+      summary: scrubKeyMaterial(memory.summary).slice(0, MAX_SUMMARY_CHARS),
       // R2-P1-S16-L3: cap each string too, like the read path — an
       // oversized record must never land in the cloud uncapped either.
-      decisions: memory.decisions.slice(0, MAX_DECISIONS).map((d) => ({ ...d, text: d.text.slice(0, MAX_DECISION_CHARS) })),
+      decisions: memory.decisions.slice(0, MAX_DECISIONS).map((d) => ({ ...d, text: scrubKeyMaterial(d.text).slice(0, MAX_DECISION_CHARS) })),
       workDone: memory.workDone.slice(0, MAX_WORK_DONE).map((w) =>
         clean({
           ...w,
@@ -393,7 +394,7 @@ async function writeCloudMemory(memory: PerChatMemory): Promise<void> {
             : undefined,
         }),
       ),
-      openItems: memory.openItems.slice(0, MAX_OPEN_ITEMS).map((s) => s.slice(0, MAX_DECISION_CHARS)),
+      openItems: memory.openItems.slice(0, MAX_OPEN_ITEMS).map((s) => scrubKeyMaterial(s).slice(0, MAX_DECISION_CHARS)),
       summarizedUpToMs: memory.summarizedUpToMs,
       summarizedTurnCount: memory.summarizedTurnCount,
       updatedAtMs: memory.updatedAtMs,

@@ -139,7 +139,7 @@ await check('ERR-M5: unhandledRejection / uncaughtException log then exit(1)', (
   assert.ok(i >= 0, 'unhandledRejection handler must exist');
   const body = serverSrc.slice(i, i + 1200);
   assert.ok(body.includes('process.exit(1)'), 'the process must exit after logging a fatal process error');
-  assert.ok(body.includes('scrubKeyMaterial'), 'the fatal error must be scrubbed before logging');
+  assert.ok(body.includes('scrubKeyMaterial') || body.includes('scrubbedErrorText'), 'the fatal error must be scrubbed before logging');
 });
 await check('ERR-M6: /api 404 JSON handler sits before the SPA catch-all, no /api routes after it', () => {
   const handlerAt = serverSrc.indexOf("app.use('/api', (_req, res) => {");

@@ -33,7 +33,8 @@ check('scrubber covers Pass1 shapes', () => {
 
 // A16 image helpers
 check('magic-byte sniff + surrogate-safe slice + reservation', () => {
-  assert.strictEqual(sniffImageExt(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2])), 'png');
+  assert.strictEqual(sniffImageExt(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64')), 'png'); // Pass2 B16-L2: structural sniff
+  assert.strictEqual(sniffImageExt(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2])), null, 'prefix-only polyglot rejected');
   assert.strictEqual(sniffImageExt(Buffer.from('<svg onload=alert(1)>')), null);
   assert.strictEqual(sniffImageExt(Buffer.from('<html>nope</html>')), null);
   const sliced = slicePrompt('a'.repeat(299) + '😀😀', 300);

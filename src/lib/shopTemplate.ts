@@ -8,17 +8,19 @@
 //   WhatsApp. No backend, no Firebase in this phase.
 // - SHOP_CONFIG numbers are EMPTY by default — the shop owner fills them
 //   in. Never a hardcoded or invented phone/payment number.
-// - No placeholder text, no lorem text, no fake products: the eight
-//   products below are the real Munsi Store products.
+// - No placeholder text, no lorem text: neutral seed identity and
+//   generic example products (Pass2 B29 — a visitor applying this
+//   template must not publish claiming to be the site owner).
+//   The shop owner edits SHOP_CONFIG + PRODUCTS to their own.
 
-export const SHOP_JS = `/* মুনসি স্টোর — শেয়ার্ড শপ স্ক্রিপ্ট (shop.js)
+export const SHOP_JS = `/* আমার দোকান — শেয়ার্ড শপ স্ক্রিপ্ট (shop.js)
    দোকান সেটআপ: নিচের SHOP_CONFIG-এ আপনার নিজের নম্বরগুলো বসান।
    - whatsappNumber: অর্ডার যাবে এই WhatsApp নম্বরে (দেশের কোডসহ, যেমন 8801XXXXXXXXX)
    - bkashNumber / nagadNumber: পেমেন্ট নম্বর (খালি রাখলে ওই পেমেন্ট অপশন দেখাবে না)
    নম্বর না বসালে দোকান চলবে — শুধু ওই অপশনগুলো "এখনো বসানো হয়নি" দেখাবে। */
 var SHOP_CONFIG = {
-  slug: 'munsi-store',
-  shopName: 'মুনসি স্টোর',
+  slug: 'amar-dokan',
+  shopName: 'আমার দোকান',
   whatsappNumber: '',
   bkashNumber: '',
   nagadNumber: '',
@@ -28,8 +30,8 @@ var SHOP_CONFIG = {
 };
 
 var PRODUCTS = [
-  { id: 'guard-12', name: 'জিলেট গার্ড রেজার (১২ পিস)', price: 240, cat: 'grooming', pic: '🪒' },
-  { id: 'lord-razor', name: 'লর্ড ডিসপোজেবল রেজার', price: 40, cat: 'grooming', pic: '✂️' },
+  { id: 'razor-12', name: 'ডিসপোজেবল রেজার (১২ পিস)', price: 180, cat: 'grooming', pic: '🪒' },
+  { id: 'razor-single', name: 'ডিসপোজেবল রেজার (১ পিস)', price: 30, cat: 'grooming', pic: '✂️' },
   { id: 'crochet-bag', name: 'হ্যান্ডমেড ক্রোশে ব্যাগ', price: 850, cat: 'fashion', pic: '👜' },
   { id: 'cushion-cover', name: 'গ্র্যানি স্কয়ার কুশন কভার', price: 650, cat: 'home', pic: '🧶' },
   { id: 'tote-bag', name: 'সানফ্লাওয়ার টোট ব্যাগ', price: 950, cat: 'fashion', pic: '🌻' },
@@ -379,7 +381,7 @@ var Shop = (function () {
     var order = getLastOrder();
     if (!order) { box.innerHTML = '<p>কোনো অর্ডার পাওয়া যায়নি।</p>'; return; }
     var html = '<div class="row"><span>অর্ডার আইডি</span><b>' + esc(order.id) + '</b></div>';
-    if (!SHOP_CONFIG.whatsappNumber) html += '<p class="setup">দোকানের WhatsApp নম্বর এখনো বসানো হয়নি — অর্ডারটি সংরক্ষিত হয়েছে, দোকানদার ফোনে যোগাযোগ করবেন।</p>';
+    if (!SHOP_CONFIG.whatsappNumber) html += '<p class="setup">দোকানের WhatsApp নম্বর এখনো বসানো হয়নি — অর্ডারটি শুধু এই ডিভাইসে সংরক্ষিত হয়েছে, দোকানের কাছে পৌঁছায়নি। দোকানে নিজে ফোন করে জানান।</p>';
     // R4 L3: WhatsApp retry — the only send used to be the checkout
     // popup (placeOrder); if it was blocked or closed unsent, the
     // order never reached the shop and this page offered no resend.
@@ -388,12 +390,12 @@ var Shop = (function () {
     // R5 M2: a number that is set but unusable normalizes to '' —
     // say so plainly instead of leaving the customer with no resend
     // and no explanation.
-    else if (SHOP_CONFIG.whatsappNumber) html += '<p class="setup">দোকানের WhatsApp নম্বরটি সঠিক ফরম্যাটে বসানো হয়নি (8801XXXXXXXXX) — অর্ডারটি সংরক্ষিত হয়েছে, দোকানদার ফোনে যোগাযোগ করবেন।</p>';
+    else if (SHOP_CONFIG.whatsappNumber) html += '<p class="setup">দোকানের WhatsApp নম্বরটি সঠিক ফরম্যাটে বসানো হয়নি (8801XXXXXXXXX) — অর্ডারটি শুধু এই ডিভাইসে সংরক্ষিত হয়েছে। দোকানে নিজে ফোন করে জানান।</p>';
     order.items.forEach(function (it) { html += '<div class="row"><span>' + esc(it.name) + ' × ' + it.qty + '</span><span>৳' + (it.price * it.qty) + '</span></div>'; });
     html += '<div class="row"><span>পণ্যের মোট</span><span>৳' + order.subtotal + '</span></div>';
     html += '<div class="row"><span>ডেলিভারি</span><span>৳' + order.delivery + '</span></div>';
     html += '<div class="total">সব মিলিয়ে: ৳' + order.total + '</div>';
-    html += '<p class="note">দোকানদার শীঘ্রই ফোনে যোগাযোগ করবেন।</p>';
+    if (wa) html += '<p class="note">WhatsApp-এ অর্ডারটি পাঠালে দোকানদার ফোনে যোগাযোগ করে নিশ্চিত করবেন।</p>';
     box.innerHTML = html;
   }
   function initPage() {
@@ -512,15 +514,15 @@ ${noindex ? '<meta name="robots" content="noindex">' : ''}
 `;
 
 const SHOP_HEADER = (on: string): string => `<body>
-<header><div class="nav"><div class="logo">🛒 মুনসি স্টোর</div><nav class="nav-links"><a href="./index.html"${on === 'home' ? ' class="on"' : ''}>হোম</a><a href="./products.html"${on === 'products' ? ' class="on"' : ''}>পণ্য</a><a href="./cart.html"${on === 'cart' ? ' class="on"' : ''}>কার্ট (<span data-cart-count>0</span>)</a><a href="./contact.html"${on === 'contact' ? ' class="on"' : ''}>যোগাযোগ</a></nav></div></header>
+<header><div class="nav"><div class="logo">🛒 আমার দোকান</div><nav class="nav-links"><a href="./index.html"${on === 'home' ? ' class="on"' : ''}>হোম</a><a href="./products.html"${on === 'products' ? ' class="on"' : ''}>পণ্য</a><a href="./cart.html"${on === 'cart' ? ' class="on"' : ''}>কার্ট (<span data-cart-count>0</span>)</a><a href="./contact.html"${on === 'contact' ? ' class="on"' : ''}>যোগাযোগ</a></nav></div></header>
 `;
 
-const SHOP_FOOTER = `<footer><div id="footerContact">© ২০২৬ মুনসি স্টোর • রংপুর</div></footer>
+const SHOP_FOOTER = `<footer><div id="footerContact">© ২০২৬ আমার দোকান • রংপুর</div></footer>
 <script src="./shop.js"></script>
 </body>
 </html>`;
 
-export const SHOP_INDEX_HTML = SHOP_HEAD('মুনসি স্টোর — অনলাইন শপ', 'মুনসি স্টোর: জিলেট গার্ড রেজার, হ্যান্ডমেড ক্রোশে, টুথব্রাশ — ক্যাশ অন ডেলিভারিতে সারা দেশে ডেলিভারি।') + SHOP_HEADER('home') + `<div class="hero"><h1>প্রয়োজনীয় সব পণ্য এক জায়গায়</h1><p>ক্যাশ অন ডেলিভারি • সারা দেশে ডেলিভারি</p></div>
+export const SHOP_INDEX_HTML = SHOP_HEAD('আমার দোকান — অনলাইন শপ', 'আমার দোকান: রেজার, হ্যান্ডমেড ক্রোশে, টুথব্রাশ — ক্যাশ অন ডেলিভারিতে সারা দেশে ডেলিভারি।') + SHOP_HEADER('home') + `<div class="hero"><h1>প্রয়োজনীয় সব পণ্য এক জায়গায়</h1><p>ক্যাশ অন ডেলিভারি • সারা দেশে ডেলিভারি</p></div>
 <div class="wrap">
 <h2 style="font-size:20px;margin-bottom:14px">জনপ্রিয় পণ্য</h2>
 <div class="grid" id="featuredGrid"></div>
@@ -530,7 +532,7 @@ export const SHOP_INDEX_HTML = SHOP_HEAD('মুনসি স্টোর — �
 <script>document.addEventListener('DOMContentLoaded', function () { Shop.renderFeatured('featuredGrid'); });</script>
 ` + SHOP_FOOTER;
 
-export const SHOP_PRODUCTS_HTML = SHOP_HEAD('সব পণ্য — মুনসি স্টোর', 'মুনসি স্টোরের সব পণ্য: রেজার, ক্রোশে ব্যাগ, টুথব্রাশ। সার্চ, ফিল্টার ও দাম অনুযায়ী সাজান।') + SHOP_HEADER('products') + `<div class="wrap">
+export const SHOP_PRODUCTS_HTML = SHOP_HEAD('সব পণ্য — আমার দোকান', 'আমার দোকানের সব পণ্য: রেজার, ক্রোশে ব্যাগ, টুথব্রাশ। সার্চ, ফিল্টার ও দাম অনুযায়ী সাজান।') + SHOP_HEADER('products') + `<div class="wrap">
 <h1>সব পণ্য</h1>
 <p class="sub">সার্চ করুন, ক্যাটাগরি বাছুন, দাম অনুযায়ী সাজান।</p>
 <div class="filters">
@@ -566,7 +568,7 @@ document.addEventListener('DOMContentLoaded', function () { Shop.renderProducts(
 </script>
 ` + SHOP_FOOTER;
 
-export const SHOP_CART_HTML = SHOP_HEAD('আপনার কার্ট — মুনসি স্টোর', 'মুনসি স্টোরের কার্ট: পণ্যের পরিমাণ বদলান, মোট দেখুন, অর্ডার করুন।', true) + SHOP_HEADER('cart') + `<div class="wrap">
+export const SHOP_CART_HTML = SHOP_HEAD('আপনার কার্ট — আমার দোকান', 'আমার দোকানের কার্ট: পণ্যের পরিমাণ বদলান, মোট দেখুন, অর্ডার করুন।', true) + SHOP_HEADER('cart') + `<div class="wrap">
 <h1>আপনার কার্ট</h1>
 <p class="sub">কার্ট ব্রাউজারে সংরক্ষিত থাকে — পেজ রিফ্রেশ দিলেও পণ্য হারাবে না।</p>
 <div class="box"><h2>🛒 কার্টের পণ্য</h2><div id="cartItems">কার্ট এখনো খালি — পছন্দের পণ্য যোগ করুন।</div><div class="total" id="cartTotal"></div></div>
@@ -576,7 +578,7 @@ export const SHOP_CART_HTML = SHOP_HEAD('আপনার কার্ট — ম
 <script>document.addEventListener('DOMContentLoaded', function () { Shop.renderCartPage(); });</script>
 ` + SHOP_FOOTER;
 
-export const SHOP_CHECKOUT_HTML = SHOP_HEAD('অর্ডার করুন — মুনসি স্টোর', 'মুনসি স্টোরে ক্যাশ অন ডেলিভারি অর্ডার করুন: নাম, ফোন, ঠিকানা দিন — বিকাশ/নগদেও পেমেন্ট করা যায়।', true) + SHOP_HEADER('cart') + `<div class="wrap">
+export const SHOP_CHECKOUT_HTML = SHOP_HEAD('অর্ডার করুন — আমার দোকান', 'আমার দোকানে ক্যাশ অন ডেলিভারি অর্ডার করুন: নাম, ফোন, ঠিকানা দিন — বিকাশ/নগদেও পেমেন্ট করা যায়।', true) + SHOP_HEADER('cart') + `<div class="wrap">
 <h1>অর্ডার করুন</h1>
 <p class="sub">ক্যাশ অন ডেলিভারি — পণ্য হাতে পেয়ে টাকা দিন।</p>
 <div class="box"><h2>অর্ডারের বিবরণ</h2><div id="orderSummary"></div></div>
@@ -645,7 +647,7 @@ function placeOrder(ev) {
 </script>
 ` + SHOP_FOOTER;
 
-export const SHOP_ORDER_SUCCESS_HTML = SHOP_HEAD('অর্ডার সম্পন্ন হয়েছে — মুনসি স্টোর', 'আপনার অর্ডারটি সম্পন্ন হয়েছে। অর্ডার আইডি ও বিবরণ এখানে দেখুন।', true) + SHOP_HEADER('cart') + `<div class="wrap">
+export const SHOP_ORDER_SUCCESS_HTML = SHOP_HEAD('অর্ডার সম্পন্ন হয়েছে — আমার দোকান', 'আপনার অর্ডারটি সম্পন্ন হয়েছে। অর্ডার আইডি ও বিবরণ এখানে দেখুন।', true) + SHOP_HEADER('cart') + `<div class="wrap">
 <h1>অর্ডার সম্পন্ন হয়েছে</h1>
 <p class="sub">ধন্যবাদ! আপনার অর্ডারটি সংরক্ষিত হয়েছে।</p>
 <div class="box"><h2>অর্ডারের বিবরণ</h2><div id="orderDetail"></div></div>
@@ -654,10 +656,10 @@ export const SHOP_ORDER_SUCCESS_HTML = SHOP_HEAD('অর্ডার সম্�
 <script>document.addEventListener('DOMContentLoaded', function () { Shop.initOrderSuccess(); });</script>
 ` + SHOP_FOOTER;
 
-export const SHOP_CONTACT_HTML = SHOP_HEAD('যোগাযোগ — মুনসি স্টোর', 'মুনসি স্টোরের সাথে যোগাযোগ করুন: হোয়াটসঅ্যাপে মেসেজ করুন বা ফোন করুন।') + SHOP_HEADER('contact') + `<div class="wrap">
+export const SHOP_CONTACT_HTML = SHOP_HEAD('যোগাযোগ — আমার দোকান', 'আমার দোকানের সাথে যোগাযোগ করুন: হোয়াটসঅ্যাপে মেসেজ করুন বা ফোন করুন।') + SHOP_HEADER('contact') + `<div class="wrap">
 <h1>যোগাযোগ</h1>
 <p class="sub">যেকোনো প্রশ্ন বা অর্ডারের জন্য মেসেজ করুন।</p>
-<div class="box"><h2>মুনসি স্টোর</h2>
+<div class="box"><h2>আমার দোকান</h2>
 <p>ঠিকানা: রংপুর, বাংলাদেশ</p>
 <p>ডেলিভারি: সারা দেশে ক্যাশ অন ডেলিভারি</p>
 <div id="contactWhatsApp" style="margin-top:16px"></div>

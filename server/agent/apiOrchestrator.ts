@@ -223,11 +223,16 @@ interface StatusError extends Error {
   code?: unknown;
 }
 
+// Pass2 B23-L1: errMsgText SCRUBS (like server.ts errMsg) — the raw
+// variant was the trap behind the unscrubbed SSE error sites.
+// Diagnostic words survive scrubbing, so classifiers reading the
+// result (429/quota/network) are unaffected.
 function errMsgText(err: unknown, fallback = ''): string {
-  if (err instanceof Error) return err.message || fallback;
-  if (isRecord(err) && typeof err.message === 'string') return err.message || fallback;
-  if (typeof err === 'string') return err || fallback;
-  return fallback;
+  const raw = err instanceof Error ? (err.message || fallback)
+    : isRecord(err) && typeof err.message === 'string' ? (err.message || fallback)
+    : typeof err === 'string' ? (err || fallback)
+    : fallback;
+  return scrubKeyMaterial(raw);
 }
 
 function errStatusNum(err: unknown): number | undefined {
@@ -2688,7 +2693,7 @@ export function selectBestKey(
   if (stickyId && !excludeKeyIds.has(stickyId)) {
     const preferredKey = prioritizedPool.find(k => k.id === stickyId);
     if (preferredKey) {
-      return { key: preferredKey, reason: 'পূর্বের সচল কী অগ্রাধিকার পেয়েছে (Remembered Working Key)' };
+      return { key: preferredKey, reason: 'পূর্বের সচল কী অগ্রাধিকার পেয়েছে (Remembered Working Key)' };
     }
   }
 
@@ -3053,14 +3058,14 @@ export async function recordKeyRateLimit(keyId: string, kind: RateLimitKind, ret
 // class (invalid key / rate-limited / unreachable) and the HTTP
 // status — never the provider's body.
 const TEST_KEY_GENERIC_MESSAGE = 'Could not verify this key — check the key and try again.';
-export function sanitizeTestKeyError(raw: string, provider: string, status?: number): string {
+export function sanitizeTestKeyError(raw: string, provider: string, status?: number, literalKey?: string): string {
   const msg = (raw || '').trim();
   if (!msg) return TEST_KEY_GENERIC_MESSAGE;
   // Key-like material must never round-trip, even inside a provider error.
   // R3 M2: share the single KEY_MATERIAL_RE above (fresh RegExp — the
   // shared one is global, so .test() on it would be stateful) so the
   // test-key path cannot drift from the system-log scrubber again.
-  if (new RegExp(KEY_MATERIAL_RE.source, 'i').test(msg)) {
+  if ((literalKey && literalKey.length >= 4 && msg.includes(literalKey)) || new RegExp(KEY_MATERIAL_RE.source, 'i').test(msg)) {
     return TEST_KEY_GENERIC_MESSAGE;
   }
   if (isPermanentInvalidKeyError(status, msg) || /invalid (api )?key|incorrect api key|authentication failed|unauthorized/i.test(msg)) {
@@ -3147,11 +3152,11 @@ export async function testApiKey(
           return {
             success: false,
             latencyMs,
-            message: `Google সার্ভার এই AQ. কী-টি গ্রহণ করেনি (401 ACCESS_TOKEN_TYPE_UNSUPPORTED)। কারণ: (১) Google Cloud Console > Credentials-এ "API restrictions"-এ ভুল করে "Gemini API" দেওয়া থাকলে পরিবর্তন করে "Generative Language API" করুন অথবা "Don't restrict key" রাখুন; অথবা (২) কী-টি বাতিল/সীমাবদ্ধ হলে aistudio.google.com থেকে নতুন প্রজেক্টে নতুন কী তৈরি করুন।`
+            message: `Google সার্ভার এই AQ. কী-টি গ্রহণ করেনি (401 ACCESS_TOKEN_TYPE_UNSUPPORTED)। কারণ: (১) Google Cloud Console > Credentials-এ "API restrictions"-এ ভুল করে "Gemini API" দেওয়া থাকলে পরিবর্তন করে "Generative Language API" করুন অথবা "Don't restrict key" রাখুন; অথবা (২) কী-টি বাতিল/সীমাবদ্ধ হলে aistudio.google.com থেকে নতুন প্রজেক্টে নতুন কী তৈরি করুন।`
           };
         }
         // A20-M87: never forward the raw provider error.
-        return { success: false, latencyMs, message: sanitizeTestKeyError(rawMsg, provider) };
+        return { success: false, latencyMs, message: sanitizeTestKeyError(rawMsg, provider, undefined, apiKey) };
       }
     }
 
@@ -3185,10 +3190,10 @@ export async function testApiKey(
           return {
             success: false,
             latencyMs,
-            message: "User not found: এই OpenRouter কী-টি অকার্যকর বা মেয়াদোত্তীর্ণ।"
+            message: "User not found: এই OpenRouter কী-টি অকার্যকর বা মেয়াদোত্তীর্ণ।"
           };
         }
-        return { success: false, latencyMs, message: sanitizeTestKeyError(rawMsg, provider, res.status) };
+        return { success: false, latencyMs, message: sanitizeTestKeyError(rawMsg, provider, res.status, apiKey) };
       }
       await maybeReenable(apiKey);
       return { success: true, latencyMs, message: `Connected to ${provider.toUpperCase()} (${targetModel}) in ${String(latencyMs)}ms.` };
@@ -3196,7 +3201,7 @@ export async function testApiKey(
 
     return { success: false, latencyMs: 0, message: `Unknown provider: ${provider}` };
   } catch (err: unknown) {
-    return { success: false, latencyMs: Date.now() - start, message: sanitizeTestKeyError(errMsgText(err, 'Connection failed'), provider) };
+    return { success: false, latencyMs: Date.now() - start, message: sanitizeTestKeyError(errMsgText(err, 'Connection failed'), provider, undefined, apiKey) };
   }
 }
 
@@ -4559,7 +4564,7 @@ function isCasualOrConversationalOnly(promptText: string): boolean {
 
   // Short casual chat/intro questions (<= 6 words, no coding/workspace intent)
   const wordCount = clean.split(/\s+/).filter(Boolean).length;
-  if (wordCount <= 6 && /^(who are you|what can you do|how are you|what is your name|তুমি কে|আপনি কে|কি করতে পারো|কী করতে পারো|তুমি কি পারো|পরিচয় দাও)/i.test(clean)) {
+  if (wordCount <= 6 && /^(who are you|what can you do|how are you|what is your name|তুমি কে|আপনি কে|কি করতে পারো|কী করতে পারো|তুমি কি পারো|পরিচয় দাও)/i.test(clean)) {
     return true;
   }
   return false;
@@ -4568,7 +4573,7 @@ function isCasualOrConversationalOnly(promptText: string): boolean {
 function looksLikeUnfinishedNarration(text: string): boolean {
   const trimmed = (text || '').trim();
   if (!trimmed) return false;
-  return /(শুরু করব|যুক্ত করব|তৈরি করব|করছি|করব\.?$|প্রতিক্ষয়ে|আরেকটি টুল কল|I will now|Let me |Next,? I will|Starting tool)/i.test(trimmed.slice(-220));
+  return /(শুরু করব|যুক্ত করব|তৈরি করব|করছি|করব\.?$|প্রতিক্ষয়ে|আরেকটি টুল কল|I will now|Let me |Next,? I will|Starting tool)/i.test(trimmed.slice(-220));
 }
 
 function convertSchemaToJsonSchema(schema: unknown): Record<string, unknown> {
@@ -5140,13 +5145,25 @@ export function createInTurnReadCache(sessionId?: string) {
     return readTargetForToolCall(toolName, args, sessionId);
   };
 
+  // B21-L4: canonical read_skill args — every alias shape the
+  // executor accepts (SkillName/skillName/skill/name + offset)
+  // fingerprints identically.
+  const canonicalArgs = (toolName: string, args: unknown): unknown => {
+    if (toolName !== 'read_skill' || !isRecord(args)) return args;
+    const name = String(args.SkillName || args.skillName || args.skill || args.name || '').trim();
+    const offset = Number(args.SkillOffset ?? args.skillOffset ?? args.offset) || 0;
+    return { SkillName: name, SkillOffset: offset };
+  };
+  const skillNameOf = (args: unknown): string =>
+    isRecord(args) ? String(args.SkillName || args.skillName || args.skill || args.name || '').trim() : '';
+
   return {
     get(toolName: string, args: unknown): Record<string, unknown> | null {
       if (!CROSS_ROUND_CACHEABLE_TOOLS.has(toolName)) return null;
-      if (toolName === 'read_skill' && isRecord(args) && String(args.SkillName || args.skillName || '').trim().toLowerCase() === 'list') {
+      if (toolName === 'read_skill' && skillNameOf(args).toLowerCase() === 'list') {
         return null;
       }
-      const fp = toolCallFingerprint({ name: toolName, args });
+      const fp = toolCallFingerprint({ name: toolName, args: canonicalArgs(toolName, args) });
       const entry = cache.get(fp);
       if (!entry) return null;
       if (entry.target !== null && duplicateReadIsStale(entry.seq, entry.target, mutatedAt)) {
@@ -5159,9 +5176,9 @@ export function createInTurnReadCache(sessionId?: string) {
       if (!CROSS_ROUND_CACHEABLE_TOOLS.has(toolName)) return;
       if (!isRecord(toolResult) || toolResult.error || toolResult.success === false) return;
       if (toolName === 'read_skill') {
-        const sName = isRecord(args) ? String(args.SkillName || args.skillName || '').trim() : '';
+        const sName = skillNameOf(args);
         if (!sName || sName.toLowerCase() === 'list') return;
-        const fp = toolCallFingerprint({ name: toolName, args });
+        const fp = toolCallFingerprint({ name: toolName, args: canonicalArgs(toolName, args) });
         cache.set(fp, {
           seq,
           target: null,
@@ -5233,7 +5250,15 @@ export function isRealPlanResult(toolName: string, toolResult: Record<string, un
   }
   if (toolName === 'read_skill') {
     const instructions = toolResult.instructions;
-    return typeof instructions === 'string' && instructions.trim().length > 0;
+    if (typeof instructions !== 'string' || instructions.trim().length === 0) return false;
+    // B21-H1: the STOP stub (fullTextIncluded:false with a pointer)
+    // is not a real skill read — it must not satisfy the plan /
+    // frontend-design gate. Inline-only skills have no pointer and
+    // their instructions are the full text, so they still count.
+    if (toolResult.fullTextIncluded === false
+      && /server\/agent\/skills\//.test(instructions)) return false;
+    if (instructions.startsWith('STOP —')) return false;
+    return true;
   }
   if (toolName === 'plan') {
     return toolResult.success === true && Array.isArray(toolResult.steps) && toolResult.steps.length > 0;
@@ -5676,10 +5701,20 @@ export const READ_SKILL_MAX_CHARS = 20_000;
 export function truncateToolOutput(value: unknown, toolName?: string): string {
   const cap = toolName === 'read_skill' ? READ_SKILL_MAX_CHARS : TOOL_RESULT_MAX_CHARS;
   const raw = typeof value === 'string' ? value : JSON.stringify(value ?? null);
-  const text = scrubKeyMaterial(raw);
+  // B23-L5: pre-cap the scrub input at 4x the output cap (dropping a
+  // 512-char guard band so a secret split at the cut cannot survive
+  // as a fragment); final slice still happens after scrubbing.
+  const scrubInput = raw.length > cap * 4 ? raw.slice(0, cap * 4 - 512) : raw;
+  const text = scrubKeyMaterial(scrubInput);
+  if (raw.length > cap * 4) {
+    return text.slice(0, cap) +
+      `\n…[truncated: ${String(raw.length - cap)} more chars omitted — ${toolName === 'read_skill' ? 'call read_skill again with SkillOffset to page the rest' : 'use grep_search / view_file on a narrow target instead of dumping whole files'}]`;
+  }
   if (text.length <= cap) return text;
+  const nextOffset = toolName === 'read_skill' && isRecord(value) && typeof value.nextOffset === 'number'
+    ? value.nextOffset : undefined;
   return text.slice(0, cap) +
-    `\n…[truncated: ${String(text.length - cap)} more chars omitted — ${toolName === 'read_skill' ? 'call read_skill again with SkillOffset to page the rest' : 'use grep_search / view_file on a narrow target instead of dumping whole files'}]`;
+    `\n…[truncated: ${String(text.length - cap)} more chars omitted — ${toolName === 'read_skill' ? `call read_skill again with SkillOffset ${nextOffset !== undefined ? String(nextOffset) : '(see nextOffset)'} to page the rest` : 'use grep_search / view_file on a narrow target instead of dumping whole files'}]`;
 }
 
 // S4 Visual QA: screenshot the live preview via the browser worker and
@@ -8763,7 +8798,7 @@ The server will execute it immediately and send back the result so you can conti
     const finalRemainingTasks = await syncPlanTasksProgress(systemOptions.sessionId, mutatedFiles);
     if (finalRemainingTasks.length > 0) {
       sendEvent({ type: 'continuation_available', remainingTasks: finalRemainingTasks });
-      committedText += `\n\n[📋 Remaining tasks in tasks.md (${String(finalRemainingTasks.length)}): ${finalRemainingTasks.slice(0, 6).join(', ')} — Reply "Continue" / "পরের ধাপ করো" to finish them.]`;
+      committedText += `\n\n[📋 tasks.md-এ বাকি কাজ (${String(finalRemainingTasks.length)}): ${finalRemainingTasks.slice(0, 6).join(', ')} — শেষ করতে "পরের ধাপ করো" লিখুন।]`;
     }
   }
 
@@ -10123,7 +10158,7 @@ export async function runGeminiAgentLoop(
     const finalRemainingTasks = await syncPlanTasksProgress(systemOptions.sessionId, mutatedFiles);
     if (finalRemainingTasks.length > 0) {
       sendEvent({ type: 'continuation_available', remainingTasks: finalRemainingTasks });
-      committedText += `\n\n[📋 Remaining tasks in tasks.md (${String(finalRemainingTasks.length)}): ${finalRemainingTasks.slice(0, 6).join(', ')} — Reply "Continue" / "পরের ধাপ করো" to finish them.]`;
+      committedText += `\n\n[📋 tasks.md-এ বাকি কাজ (${String(finalRemainingTasks.length)}): ${finalRemainingTasks.slice(0, 6).join(', ')} — শেষ করতে "পরের ধাপ করো" লিখুন।]`;
     }
   }
 
@@ -10234,11 +10269,13 @@ async function runLocalDirectCommand(tool: string, sessionId?: string, pairingId
 
 function formatDirectResult(tool: string, result: unknown): string {
   const cap = tool === 'read_skill' || tool === 'show_skill' ? READ_SKILL_MAX_CHARS : 8000;
-  if (typeof result === 'string') return scrubKeyMaterial(result).slice(0, cap);
-  if (isRecord(result) && typeof result.content === 'string') return scrubKeyMaterial(result.content).slice(0, cap);
-  if (isRecord(result) && typeof result.message === 'string' && result.error) return scrubKeyMaterial(result.message).slice(0, 2000);
+  const capped = (t: string, c: number): string =>
+    scrubKeyMaterial(t.length > c * 4 ? t.slice(0, c * 4 - 512) : t).slice(0, c);
+  if (typeof result === 'string') return capped(result, cap);
+  if (isRecord(result) && typeof result.content === 'string') return capped(result.content, cap);
+  if (isRecord(result) && typeof result.message === 'string' && result.error) return capped(result.message, 2000);
   const text = JSON.stringify(result, null, 2) || '';
-  return scrubKeyMaterial(text).slice(0, cap);
+  return capped(text, cap);
 }
 
 // Transport/network failures (fetch failed, ECONNRESET, socket hang up,
@@ -10333,6 +10370,9 @@ export interface OrchestratedChatRequest {
   stickyKeyId?: string | null;
   imageBase64?: string;
   imageMime?: string;
+  /** B16-M6: set server-side when an attached image was dropped
+   * (bad mime/oversize/magic mismatch) so the turn can say so. */
+  imageDroppedReason?: string;
   /** STEP 13 (P1): "rebuild anyway" — skip the build-cache lookup for this turn. */
   bypassCache?: boolean;
   /** Live browser tabs the user has open in the Browser tab (max 4).
@@ -11063,8 +11103,8 @@ function repoWorkSummaryText(state: RepoWorkState): string {
   if (state.error && /cancelled by the user/i.test(state.error)
     && state.phase !== 'done' && state.phase !== 'pr-opened') {
     return state.phase === 'failed'
-      ? `⏸️ Repo-work cancelled for ${state.repo} before it started — nothing was published. Re-send the request to start again.`
-      : `⏸️ Repo-work cancelled for ${state.repo} at phase '${state.phase}' — nothing was published. Send "continue" (or চালিয়ে যাও) to resume this run.`;
+      ? `⏸️ ${state.repo}-এর রিপো-কাজ শুরুর আগেই বাতিল হয়েছে — কিছুই প্রকাশ হয়নি। আবার শুরু করতে অনুরোধটি আবার পাঠান।`
+      : `⏸️ ${state.repo}-এর রিপো-কাজ '${state.phase}' ধাপে বাতিল হয়েছে — কিছুই প্রকাশ হয়নি। চালিয়ে যেতে "চালিয়ে যাও" লিখুন।`;
   }
   if (state.phase === 'done' && state.prUrl) {
     return `✅ Repo-work done: ${state.repo} → ${state.prUrl} (branch ${state.branch}, ${state.filesChanged.length} file(s) changed). Tests: ${state.testSummary || 'no tests run'}.`;
@@ -11741,7 +11781,7 @@ async function handleOrchestratedChatInner(
       }
       // Gate 1 — owner-only (isOwnerKey on the turn's owner key).
       if (!isOwnerKey(turnOwnerKey)) {
-        throw new Error(freeTierCandidate ? 'ফ্রি সার্ভিসে GitHub repo-তে কাজ করা যাবে না — নিজের key যোগ করে owner হিসেবে চেষ্টা করুন।' : 'Repo-work mode is owner-only — this browser is not the owner browser.');
+        throw new Error(freeTierCandidate ? 'ফ্রি সার্ভিসে GitHub repo-তে কাজ করা যাবে না — নিজের key যোগ করে owner হিসেবে চেষ্টা করুন।' : 'GitHub repo-তে কাজ শুধু মালিকের ব্রাউজার থেকে করা যায় — এই ব্রাউজারটি মালিকের নয়।');
       }
       // Gate 2 — allow-list, via the SAME read path the MCP call-time
       // gate uses. No uid / empty list / unlisted repo fails CLOSED.
@@ -12356,12 +12396,16 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
   // Local check first, then the cheap gate. Casual messages get ONE direct
   // fast-model answer — no tools, no code, no agent loop.
   // Browser-work turns and restart-resumed turns are tasks by construction.
-  let isConversationalPrompt = (browserWork || req.resumeFromRestart) ? false : isCasualOrConversationalOnly(initialLastMessage);
+  // B16-M1: Image Artist mode is a task by construction — a bare
+  // description ("a cat in a garden") must reach the image tools,
+  // never the no-tools casual path.
+  const imageMode = (mode || '').toLowerCase() === 'image';
+  let isConversationalPrompt = (browserWork || req.resumeFromRestart || imageMode) ? false : isCasualOrConversationalOnly(initialLastMessage);
   const midTaskState = hasIncompleteCheckpoint ? { hasIncompleteCheckpoint: true } : undefined;
   if (isConversationalPrompt && !browserWork && isMidTaskConfirmation(initialLastMessage, history, midTaskState)) {
     isConversationalPrompt = false;
   }
-  if (!isConversationalPrompt && !browserWork && !req.resumeFromRestart && !freeTierCandidate) {
+  if (!isConversationalPrompt && !browserWork && !req.resumeFromRestart && !freeTierCandidate && !imageMode) {
     // R2 N4: thread the caller's owner key — the Decision 1 call inside
     // decideIntent must draw the caller's own keys, not the pool's.
     // 2026-12-06: also thread the Firebase uid — without it the router
@@ -12394,6 +12438,13 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
   // about the image itself ("what's in this image?", "describe this
   // image"). Direct commands already returned above, so they never pay
   // for vision either. A failure here still falls back to the user's text.
+  if (imageMode) {
+    lastMessage += '\n\n[IMAGE MODE: the user asked for an image. You MUST call generate_image (or generate_image_pollinations on a free turn / when generate_image is unavailable) with a detailed prompt based on their description, then show the result. Do not reply with text only.]';
+  }
+  if (req.imageDroppedReason) {
+    sendEvent({ type: 'action', action: `🖼️ আপনার পাঠানো ছবিটা পড়া যায়নি (${req.imageDroppedReason}) — ছবিটা ছাড়াই লেখা দিয়ে কাজ হবে। ছোট JPG/PNG ছবি আবার পাঠাতে পারেন।` });
+    lastMessage += '\n\n[IMAGE ATTACHED BUT DROPPED by the server (invalid/oversize) — you cannot see it. Say plainly the image could not be read; do not guess its contents.]';
+  }
   if (imageBase64 && freeTierCandidate) {
     sendEvent({ type: 'action', action: '🖼️ ফ্রি সার্ভিসে আপনার পাঠানো ছবিটা পড়া যায় না (ছবি বানানো আলাদা — সেটা ফ্রিতেই হয়)। ছবিটা না দেখেই শুধু লেখা দিয়ে কাজ হবে; নিজের Gemini API key থাকলে ফ্রি লেনের টগল বন্ধ করলে ছবিটা পড়া যাবে।' });
     lastMessage += '\n\n[IMAGE ATTACHED BUT NOT VIEWABLE on the free tier — you cannot see it. Do not guess or describe its contents; say plainly that the attached image could not be read on this tier and answer from the text only.]';
@@ -12569,7 +12620,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       // would re-run the full retry loop (maxAttempts = pool*2, plus the
       // 12-model studio fallback) on Hydrogen for a plain "hi". Answer
       // with a short friendly error and end instead.
-      const casualFailureMessage = '⚠️ দুঃখিত, এখন উত্তর দিতে পারছি না — প্রোভাইডার সাময়িকভাবে সাড়া দিচ্ছে না। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন। সমস্যা চলতে থাকলে Keys ট্যাবে Gemini / Groq / OpenRouter কী-র স্থিতি চেক করুন।';
+      const casualFailureMessage = '⚠️ দুঃখিত, এখন উত্তর দিতে পারছি না — প্রোভাইডার সাময়িকভাবে সাড়া দিচ্ছে না। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন। সমস্যা চলতে থাকলে Keys ট্যাবে Gemini / Groq / OpenRouter API key ঠিক আছে কি না দেখুন।';
       addSystemLog({
         level: 'error',
         category: 'execution',
@@ -12758,8 +12809,10 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
     if (matchedSkills.length > 0) {
       // Pass1 A21-H1: preload the real (budgeted) skill text, not the
       // ~600-char stub that itself says "read the file first".
+      // B21-M3: total preload budget across skills, not per skill.
+      const perSkill = Math.max(2500, Math.floor(14_000 / matchedSkills.length));
       const preloaded = await Promise.all(matchedSkills.map(async (sk) => {
-        const full = await inlineSkillFullText(sk, { maxChars: 7000 }).catch(() => sk);
+        const full = await inlineSkillFullText(sk, { maxChars: perSkill }).catch(() => sk);
         return `### ${sk.name}\n${full.instructions}`;
       }));
       systemOptions.matchedSkills = preloaded.join('\n\n');
@@ -12920,12 +12973,12 @@ When modifying or adding features to the current session app, FIRST inspect the 
     const noKeyMsg = freeTierRefusalMessage
       ? freeTierRefusalMessage
       : hasIncompleteCheckpoint && (doneFiles.length > 0 || pendingFiles.length > 0)
-      ? `⚠️ কোনো সচল প্রোভাইডার কী পাওয়া যায়নি। আগের কাজ সংরক্ষিত আছে (${String(doneFiles.length)}টি ফাইল ডিস্কে সেভড: ${doneFiles.slice(0, 8).join(', ') || 'none'})। বাকি কাজ: ${pendingFiles.slice(0, 8).join(', ') || 'none'}। Keys ট্যাবে একটি সচল API কী যোগ করে "Continue" লিখুন।`
+      ? `⚠️ কোনো সচল প্রোভাইডার কী পাওয়া যায়নি। আগের কাজ সংরক্ষিত আছে (${String(doneFiles.length)}টি ফাইল ডিস্কে সেভড: ${doneFiles.slice(0, 8).join(', ') || 'none'})। বাকি কাজ: ${pendingFiles.slice(0, 8).join(', ') || 'none'}। Keys ট্যাবে একটি সচল API কী যোগ করে "Continue" লিখুন।`
       : "⚠️ কোনো সচল API key পাওয়া যায়নি! Keys ট্যাবে Gemini / Groq / OpenRouter API key যোগ করুন।";
     addSystemLog({
       level: 'error',
       category: 'auth',
-      message: 'রিকোয়েস্ট বাতিল: কোনো সচল সিক্রেট কী পাওয়া যায়নি। প্রাইমারি ইঞ্জিন নিষ্ক্রিয় রাখা হয়েছে।'
+      message: 'রিকোয়েস্ট বাতিল: কোনো সচল API key পাওয়া যায়নি। মূল মডেল বন্ধ রাখা হয়েছে।'
     });
     sendEvent({
       type: "error",
@@ -13563,7 +13616,7 @@ When modifying or adding features to the current session app, FIRST inspect the 
                   const nextLabel = nextBackupModel || 'next available provider';
                   sendEvent({
                     type: "action",
-                    action: `⚡ ${key.name} (${candidateModel}): সব কী-তে লিমিট — ${nextLabel}-এ যাওয়া হচ্ছে...`
+                    action: `⚡ ${key.name} (${candidateModel}): সব কী-তে লিমিট — ${nextLabel}-এ যাওয়া হচ্ছে...`
                   });
                   emitActionStep(sendEvent, 'command', `Failover: ${candidateModel} → ${nextLabel}`, 'All Gemini keys hit 429 quota limit', { status: 'done' });
                   continue;
@@ -14063,7 +14116,7 @@ When modifying or adding features to the current session app, FIRST inspect the 
       addSystemLog({
         level: 'warn',
         category: 'rotation',
-        message: 'পুল থেকে আর কোনো সক্রিয় ও প্রস্তুত সিক্রেট কী পাওয়া যায়নি।'
+        message: 'পুল থেকে আর কোনো সক্রিয় ও প্রস্তুত API key পাওয়া যায়নি।'
       });
       break;
     }
@@ -14102,7 +14155,7 @@ When modifying or adding features to the current session app, FIRST inspect the 
         addSystemLog({
           level: 'info',
           category: 'rotation',
-          message: `স্বয়ংক্রিয় ব্যাকআপ হিসেবে প্রাইমারি স্টুডিও ইঞ্জিন (${fallbackModel}) চেষ্টা করা হচ্ছে...`
+          message: `স্বয়ংক্রিয় ব্যাকআপ হিসেবে মূল মডেল (${fallbackModel}) চেষ্টা করা হচ্ছে...`
         });
         sendEvent({
           type: "key_active",
@@ -14114,7 +14167,7 @@ When modifying or adding features to the current session app, FIRST inspect the 
         });
         sendEvent({
           type: "action",
-          action: `⚡ প্রাইমারি স্টুডিও ইঞ্জিন (${fallbackModel}) সক্রিয় করা হয়েছে...`
+          action: `⚡ মূল মডেল (${fallbackModel}) সক্রিয় করা হয়েছে...`
         });
 
         // A04-H3: the fallback runs with the turn's full execCtx
@@ -14283,7 +14336,7 @@ When modifying or adding features to the current session app, FIRST inspect the 
       : [];
     const failedApiSummary = summarizeFailedApis(activeTurn.record.failedApis);
 
-    let baseError = "⚠️ কোনো কাজ করা API বা মডেল এই মুহূর্তে পাওয়া যায়নি।";
+    let baseError = "⚠️ কোনো কাজ করা API বা মডেল এই মুহূর্তে পাওয়া যায়নি।";
     let finalIsAuthError = false;
 
     if (freeTierTurn) {
@@ -14298,13 +14351,13 @@ When modifying or adding features to the current session app, FIRST inspect the 
     } else if (sawEscalation) {
       baseError = "⚠️ সস্তা মডেল বারবার টুল কলে ব্যর্থ হচ্ছিল, তাই OpenRouter ফ্রি মডেলে যাওয়ার কথা ছিল — কিন্তু কোনো OpenRouter কী পাওয়া যায়নি। 🔑 API Keys মেনুতে একটি OpenRouter কী যুক্ত করুন।";
     } else if (sawDailyFreeLimit) {
-      baseError = "⚠️ সব API কী-গুলোর দৈনিক লিমিট (RPD/Quota) পূর্ণ হয়ে গেছে।";
+      baseError = "⚠️ সব API কী-গুলোর দৈনিক লিমিট (RPD/Quota) পূর্ণ হয়ে গেছে।";
     } else if (sawRateLimit && !sawAuthError) {
-      baseError = "⚠️ সব API কী-গুলোর per-minute রেট লিমিট পূর্ণ হয়েছে।";
+      baseError = "⚠️ সব API কী-গুলোর per-minute রেট লিমিট পূর্ণ হয়েছে।";
     } else if (sawProviderOverload && !sawAuthError) {
       baseError = "⚠️ সব এআই মডেল প্রোভাইডার এই মুহূর্তে ব্যস্ত/অকার্যকর (503 High Demand / Provider Error)।";
     } else if (sawAuthError) {
-      baseError = "⚠️ যুক্ত করা সিক্রেট কীগুলোতে অনুমোদন সমস্যা রয়েছে (401 Unauthorized / Invalid Key)।";
+      baseError = "⚠️ যুক্ত করা API key-গুলোতে অনুমোদন সমস্যা রয়েছে (401 Unauthorized / Invalid Key)।";
       finalIsAuthError = true;
     } else if (sawNetworkError) {
       baseError = "⚠️ নেটওয়ার্ক সমস্যায় সব কী ও মডেল ব্যর্থ হয়েছে।";
@@ -14313,8 +14366,8 @@ When modifying or adding features to the current session app, FIRST inspect the 
     }
 
     const doneLine = doneFiles.length > 0
-      ? `\n• সংরক্ষিত ফাইল (ডিস্কে রাখা হয়েছে): ${doneFiles.join(', ')}`
-      : '\n• সংরক্ষিত ফাইল: এখনো কোনো ফাইল লেখা হয়নি';
+      ? `\n• সংরক্ষিত ফাইল (ডিস্কে রাখা হয়েছে): ${doneFiles.join(', ')}`
+      : '\n• সংরক্ষিত ফাইল: এখনো কোনো ফাইল লেখা হয়নি';
     const pendingLine = pendingFiles.length > 0
       ? `\n• বাকি ফাইল/কাজ: ${pendingFiles.join(', ')}`
       : '';
@@ -14324,7 +14377,7 @@ When modifying or adding features to the current session app, FIRST inspect the 
     const apisLine = !freeTierTurn && failedApiSummary !== 'none'
       ? `\n• ব্যর্থ API/মডেলসমূহ: ${failedApiSummary}`
       : '';
-    const resumeHint = freeTierTurn ? '' : '\n• পরবর্তী ধাপ: চেকপয়েন্ট সংরক্ষিত আছে — নতুন/সক্রিয় API কী যোগ করে অথবা "Continue" লিখে বাকি কাজ শুরু করুন (সম্পন্ন ফাইলগুলো পুনরায় লেখা হবে না)।';
+    const resumeHint = freeTierTurn ? '' : '\n• পরবর্তী ধাপ: চেকপয়েন্ট সংরক্ষিত আছে — নতুন/সক্রিয় API কী যোগ করে অথবা "Continue" লিখে বাকি কাজ শুরু করুন (সম্পন্ন ফাইলগুলো পুনরায় লেখা হবে না)।';
 
     const finalUserError = `${baseError}${apisLine}${doneLine}${pendingLine}${failedFileLine}${resumeHint}`;
     finalErrorText = finalUserError;
