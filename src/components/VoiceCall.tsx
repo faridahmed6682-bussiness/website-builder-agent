@@ -178,6 +178,9 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({
   const [interimUser, setInterimUser] = useState('');
   const [interimAssistant, setInterimAssistant] = useState('');
   const clientRef = useRef<LiveCallClient | null>(null);
+  // Pass2 B08-L4: synchronous re-entry guard — callState flips only
+  // after render, so a fast double-tap started two clients/mics.
+  const startingRef = useRef(false);
 
   // Callbacks arrive over minutes; keep the latest in refs so the client
   // (created on tap) never calls a stale closure.
@@ -204,6 +207,7 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({
   };
 
   const endCall = (): void => {
+    startingRef.current = false;
     clientRef.current?.end();
     clientRef.current = null;
     resetCallUi();
@@ -227,6 +231,8 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({
   }, []);
 
   const startCall = (): void => {
+    if (startingRef.current || clientRef.current) return;
+    startingRef.current = true;
     setError('');
     setErrorFallback(false);
     // R3 voice R3-1: bind the session BEFORE constructing the client —
@@ -242,7 +248,7 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({
           state === 'connecting' || state === 'waking' ||
           state === 'listening' || state === 'speaking',
         );
-        if (state === 'idle') resetCallUi();
+        if (state === 'idle') { startingRef.current = false; resetCallUi(); }
       },
       onUserTranscript: (text, final, turnId) => {
         if (final) {
@@ -264,6 +270,7 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({
       onPreviewReady: (url, html, sessionId) => { onPreviewReadyRef.current?.(url, html, sessionId); },
       onLevel: (lv) => { setLevel(lv); },
       onError: (message, fallback) => {
+        startingRef.current = false;
         setError(message);
         setErrorFallback(fallback);
         clientRef.current = null;

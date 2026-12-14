@@ -139,7 +139,7 @@ import {
 import { saveChatTurn } from './memory.ts';
 import { newTurnUsage, addLlmStep, usageTotals, recordTurnUsage, costTierOfModel, estimateTokens } from './usage.ts';
 import { recordChatTurn } from './perChatMemory.ts';
-import { hasSessionAccessNoClaim, ownerKeyForPairing } from './sessionOwnership.ts';
+import { claimSession, getSessionOwner, hasSessionAccessNoClaim, ownerKeyForPairing } from './sessionOwnership.ts';
 import { ensurePairingRegistryReady, isPairingRevoked, isOwnerPairing, listPairings } from './pairingRegistry.ts';
 import { resolvePairingId } from '../auth.ts';
 import { getGoogleIdentity, isGoogleIdentityReadError } from './googleSignIn.ts';
@@ -226,15 +226,6 @@ export const VOICE_LIVE_MODELS: readonly string[] = [
   'gemini-3.8-live-extended-thinking',
   'gemini-3.1-flash-live-preview',
 ];
-/** Live transcription model (also a Live API / WebSocket model, NOT a
- * generateContent model). Available for a future live transcription
- * session; the existing /api/voice/transcribe keeps using Groq Whisper
- * as its default — this list never replaces it. User's AI Studio
- * rate-limits table (his account, no billing, 2026-12-03): Unlimited
- * RPM/RPD, TPM 20K — same as the Live Translate models. */
-export const VOICE_TRANSCRIBE_LIVE_MODELS: readonly string[] = [
-  'gemini-3.5-transcribe-live',
-];
 /** V1 (app fix): setup must complete in 20 s or the call fails over to
  * push-to-talk instead of hanging on "connecting" forever. */
 export const VOICE_LIVE_SETUP_WATCHDOG_MS = 20_000;
@@ -286,7 +277,13 @@ export const VOICE_LIVE_MAX_TRANSCRIPT_LINE_CHARS = 8 * 1024;
 export function appendCappedTranscript(current: string, addition: string): string {
   if (!addition) return current;
   if (current.endsWith('…[turn transcript truncated]')) return current;
-  if (addition.startsWith(current)) return capTranscriptText(addition);
+  // Pass2 B08-L3: cumulative-replace only for a substantial current
+  // text — a short first fragment ('হ্যাঁ') that the next incremental
+  // fragment happens to start with is a repeat, not a cumulative
+  // resend, and replacing dropped the spoken word.
+  if (current.trim().length >= 8 && addition.length > current.length && addition.startsWith(current)) {
+    return capTranscriptText(addition);
+  }
   return capTranscriptText(current + addition);
 }
 
@@ -373,10 +370,20 @@ export function bindVoiceConversationId(
   const id = requested.trim().slice(0, 128);
   if (id === 'default' && owner !== 'legacy') return null;
   if (id === voiceDefaultConversationId(owner)) return id;
-  // Pass1 A08-08: no first-use claim from voice — an unclaimed id is
-  // not the caller's to squat; existing ownership or own default only.
-  if (!hasSessionAccessNoClaim(id, owner)) return null;
-  return id;
+  if (hasSessionAccessNoClaim(id, owner)) return id;
+  // Pass2 B08-H1: a brand-new chat exists only in IndexedDB until
+  // its first typed turn claims it server-side, so refusing every
+  // unclaimed id made the first live call in a new chat always fail
+  // ('live call does not connect'). Claim-on-first-use ONLY for
+  // unguessable session_<32hex> ids (128-bit, minted by the client
+  // session factory) with no owner and no stored data — arbitrary
+  // ids still cannot be squatted (Pass1 A08-08), and a legacy-owned
+  // id with stored data is never claimed away (getSessionOwner
+  // returns 'legacy', not null, and claimSession refuses it too).
+  if (/^session_[0-9a-f]{32}$/.test(id) && getSessionOwner(id) === null && claimSession(id, owner)) {
+    return id;
+  }
+  return null;
 }
 export const VOICE_LIVE_INPUT_SAMPLE_RATE = 16000;
 export const VOICE_LIVE_OUTPUT_SAMPLE_RATE = 24000;
@@ -923,6 +930,16 @@ export class VoiceLiveSession {
   private audioBucketAtMs = Date.now();
   private badMessageWindow: number[] = [];
   private controlWindow: number[] = [];
+  /** Pass2 B08-M4/M6/M2: queued spoken turns, inbound frame window,
+   * mic frames buffered across a resumption reconnect, goAway timer,
+   * and per-leg usage accounting. */
+  private queuedVoiceTurns = 0;
+  private inboundFrameWindow: number[] = [];
+  private reconnectAudioBuffer: string[] = [];
+  private reconnectAudioBytes = 0;
+  private goAwayTimer: NodeJS.Timeout | null = null;
+  private usageBase = { promptTokenCount: 0, responseTokenCount: 0, cachedContentTokenCount: 0, totalTokenCount: 0 };
+  private legUsage = { promptTokenCount: 0, responseTokenCount: 0, cachedContentTokenCount: 0, totalTokenCount: 0 };
 
   constructor(
     socket: WebSocket,
@@ -1062,8 +1079,10 @@ export class VoiceLiveSession {
 
   /** WS pong from the browser socket (wired in attachVoiceLive). */
   notePong(): void {
+    // Pass2 B08-M1: pong proves liveness only — it must NOT reset
+    // the idle clock, or the 5-minute idle close can never fire on
+    // a healthy socket (server pings every 30 s).
     this.pongAlive = true;
-    this.lastActivityAtMs = Date.now();
   }
 
   /** Pass1 A08-09: transparent reconnect with the resumption handle
@@ -1082,6 +1101,11 @@ export class VoiceLiveSession {
     }
     this.reconnecting = true;
     this.resumeAttempts += 1;
+    // Pass2 B08-M2: bank this leg's usage; the resumed leg reports
+    // its own cumulative totals, added on top (the old Math.max
+    // undercounted leg 2+).
+    if (this.liveUsage) this.usageBase = { ...this.liveUsage };
+    this.legUsage = { promptTokenCount: 0, responseTokenCount: 0, cachedContentTokenCount: 0, totalTokenCount: 0 };
     this.sendToBrowser({ type: 'status', message: 'Live session is reconnecting…' });
     const stale = this.liveHandle;
     this.liveHandle = null;
@@ -1090,9 +1114,23 @@ export class VoiceLiveSession {
     const attempt = await this.attemptConnect(this.leasedKey, this.connectedModel, Date.now() + 10_000);
     this.reconnecting = false;
     if (this.isClosed()) return;
+    if (attempt.ok) this.replayReconnectAudio();
     if (!attempt.ok) {
       this.sendToBrowser({ type: 'error', code: 'live-ended', message: 'Live session ended — start a new call to continue.', fallback: 'push-to-talk' });
       void this.close(reason);
+    }
+  }
+
+  /** Pass2 B08-M2: replay mic frames buffered while reconnecting. */
+  private replayReconnectAudio(): void {
+    if (!this.liveHandle || this.reconnectAudioBuffer.length === 0) return;
+    const buffered = this.reconnectAudioBuffer;
+    this.reconnectAudioBuffer = [];
+    this.reconnectAudioBytes = 0;
+    for (const data of buffered) {
+      try {
+        this.liveHandle.sendRealtimeInput({ audio: { data, mimeType: `audio/pcm;rate=${VOICE_LIVE_INPUT_SAMPLE_RATE.toString()}` } });
+      } catch { break; }
     }
   }
 
@@ -1458,21 +1496,45 @@ export class VoiceLiveSession {
     // latest totals are the session's metered consumption.
     if (msg.usageMetadata) {
       const u = msg.usageMetadata;
-      const prev = this.liveUsage ?? { promptTokenCount: 0, responseTokenCount: 0, cachedContentTokenCount: 0, totalTokenCount: 0 };
+      this.legUsage = {
+        promptTokenCount: Math.max(this.legUsage.promptTokenCount, u.promptTokenCount ?? 0),
+        responseTokenCount: Math.max(this.legUsage.responseTokenCount, u.responseTokenCount ?? 0),
+        cachedContentTokenCount: Math.max(this.legUsage.cachedContentTokenCount, u.cachedContentTokenCount ?? 0),
+        totalTokenCount: Math.max(this.legUsage.totalTokenCount, u.totalTokenCount ?? 0),
+      };
       this.liveUsage = {
-        promptTokenCount: Math.max(prev.promptTokenCount, u.promptTokenCount ?? 0),
-        responseTokenCount: Math.max(prev.responseTokenCount, u.responseTokenCount ?? 0),
-        cachedContentTokenCount: Math.max(prev.cachedContentTokenCount, u.cachedContentTokenCount ?? 0),
-        totalTokenCount: Math.max(prev.totalTokenCount, u.totalTokenCount ?? 0),
+        promptTokenCount: this.usageBase.promptTokenCount + this.legUsage.promptTokenCount,
+        responseTokenCount: this.usageBase.responseTokenCount + this.legUsage.responseTokenCount,
+        cachedContentTokenCount: this.usageBase.cachedContentTokenCount + this.legUsage.cachedContentTokenCount,
+        totalTokenCount: this.usageBase.totalTokenCount + this.legUsage.totalTokenCount,
       };
     }
     if (this.isClosed()) return;
-    this.lastActivityAtMs = Date.now();
+    // Pass2 B08-M1: idle tracks real audio/transcript activity, not
+    // any upstream frame (resumption updates / keepalives included).
+    if (msg.serverContent || msg.setupComplete) this.lastActivityAtMs = Date.now();
     if (msg.sessionResumptionUpdate?.newHandle && msg.sessionResumptionUpdate.resumable !== false) {
       this.resumptionHandle = msg.sessionResumptionUpdate.newHandle;
     }
     if (msg.goAway && this.ready && !this.reconnecting) {
-      void this.reconnectLive('live-goaway');
+      // Pass2 B08-M2: honour timeLeft — reconnect near expiry, not
+      // immediately mid-sentence. Parse '30s' / '1m30s' shapes;
+      // reconnect 2 s before the deadline, immediately if unknown
+      // or already inside that window.
+      const raw = msg.goAway.timeLeft ?? '';
+      const mins = /(\d+)\s*m/.exec(raw);
+      const secs = /(\d+(?:\.\d+)?)\s*s/.exec(raw);
+      const leftMs = (mins ? Number(mins[1]) * 60_000 : 0) + (secs ? Number(secs[1]) * 1000 : 0);
+      const delayMs = leftMs > 2000 ? Math.min(leftMs - 2000, 10 * 60 * 1000) : 0;
+      if (delayMs > 0 && !this.goAwayTimer) {
+        this.goAwayTimer = setTimeout(() => {
+          this.goAwayTimer = null;
+          if (!this.isClosed() && this.ready && !this.reconnecting) void this.reconnectLive('live-goaway');
+        }, delayMs);
+        this.goAwayTimer.unref?.();
+      } else if (delayMs === 0) {
+        void this.reconnectLive('live-goaway');
+      }
       return;
     }
     if (!this.ready) {
@@ -1486,13 +1548,16 @@ export class VoiceLiveSession {
         this.ready = true;
         this.state = 'live';
         this.clearWatchdog();
-        if (this.leasedKey) {
+        // Pass2 B08-M2: a resumption reconnect's setupComplete must
+        // not recordSuccess again — one call consumed 2-3 daily uses.
+        if (this.leasedKey && !this.everReady) {
           // MEM-L4: consume the reservation held since connect — the
           // success is counted exactly once, not twice.
           const alreadyReserved = this.leasedKeyReserved;
           this.leasedKeyReserved = false;
           void this.deps.keyStore.recordSuccess(this.leasedKey, { alreadyReserved }).catch(() => undefined);
         }
+        this.replayReconnectAudio();
         this.startLeaseHeartbeat();
         // A resumed session is already 'ready' client-side.
         if (!this.everReady) this.sendToBrowser({ type: 'ready' });
@@ -1536,13 +1601,13 @@ export class VoiceLiveSession {
       // must appear in the UI AS they speak, not only when the turn
       // completes — emit the running turn as an interim transcript. The
       // final message (flushTurn, turnId-carrying) replaces it.
-      this.sendToBrowser({ type: 'transcript', role: 'user', text: this.pendingUser, final: false });
+      this.sendToBrowser({ type: 'transcript', role: 'user', text: this.pendingUser.slice(-2000), final: false });
     }
     if (sc.outputTranscription?.text) {
       this.pendingAssistant = appendCappedTranscript(this.pendingAssistant, sc.outputTranscription.text);
       // Same live treatment for the model's reply text (bar #3): the
       // reply appears as it is spoken, then the final replaces it.
-      this.sendToBrowser({ type: 'transcript', role: 'model', text: this.pendingAssistant, final: false });
+      this.sendToBrowser({ type: 'transcript', role: 'model', text: this.pendingAssistant.slice(-2000), final: false });
     }
     if (sc.interrupted) {
       // Barge-in: the client must stop playback; keep the partial turn.
@@ -1640,6 +1705,10 @@ export class VoiceLiveSession {
       // identical utterance is a new turn, not a replay).
       this.sendToBrowser({ type: 'transcript', role: 'user', text: user, final: true, turnId: voiceTurnId(this.id, 'user', user, this.turnSeq) });
       this.currentUserTurnParts.push({ text: user, seq: this.turnSeq });
+      // Pass2 B08-M4: bound banked fragments of one turn.
+      if (this.currentUserTurnParts.length > 20) {
+        this.currentUserTurnParts.splice(0, this.currentUserTurnParts.length - 20);
+      }
     }
     if (assistant) {
       this.turnSeq += 1;
@@ -1674,7 +1743,12 @@ export class VoiceLiveSession {
       const parts = this.currentUserTurnParts;
       this.currentUserTurnParts = [];
       const taskText = parts.map((part) => part.text).join(' ').trim();
-      if (taskText && this.deps.executeTurn && this.state === 'live' && gateSnapshot) {
+      // Pass2 B08-M4: cap queued spoken turns — speaking many tasks
+      // during one long build queued them all to run after hangup.
+      if (taskText && this.deps.executeTurn && this.state === 'live' && gateSnapshot && this.queuedVoiceTurns >= 3) {
+        this.sendToBrowser({ type: 'status', message: 'Too many spoken tasks are already queued — wait for the current one.' });
+      } else if (taskText && this.deps.executeTurn && this.state === 'live' && gateSnapshot) {
+        this.queuedVoiceTurns += 1;
         // R2-P2-S18-M2: mark the parts executed at ACCEPTANCE, not
         // after execute() resolves — ending the call mid-build is
         // the normal way to leave a long task, and the close-time
@@ -1685,7 +1759,23 @@ export class VoiceLiveSession {
         // Fire-and-forget on the serial queue: a long build must never
         // block the Live message loop, and a second task waits behind it.
         this.turnQueue = this.turnQueue
-          .then(() => this.runVoiceTurn(taskText, parts, gateSnapshot))
+          .then(async () => {
+            this.queuedVoiceTurns = Math.max(0, this.queuedVoiceTurns - 1);
+            // Pass2 B08-M4: a queued (not yet started) turn does not
+            // execute after hangup — the RUNNING turn finishing is
+            // the documented behaviour, queued ones are dropped and
+            // their user lines unmarked/late-saved like casual turns.
+            if (this.isClosed()) {
+              for (const part of parts) this.executedUserSeqs.delete(part.seq);
+              if (this.closeTranscriptComputed) {
+                const userText = parts.map((part) => part.text).join('\n');
+                await this.deps.recorder.saveTurn(gateSnapshot.conversationId, userText, '').catch(() => undefined);
+                await this.deps.recorder.recordTurn(gateSnapshot.conversationId, userText, '', this.ownerKey).catch(() => undefined);
+              }
+              return;
+            }
+            await this.runVoiceTurn(taskText, parts, gateSnapshot);
+          })
           .catch((err: unknown) => {
             console.error('[voice-live] Voice turn failed:', err);
           });
@@ -1895,14 +1985,31 @@ export class VoiceLiveSession {
       this.sendToBrowser({ type: 'error', code: 'bad-message', message: 'Expected a JSON message.' });
       return;
     }
-    this.lastActivityAtMs = Date.now();
+    // Pass2 B08-M6: one inbound frame-rate window for ALL frame
+    // types — valid-JSON floods (incl. config reflection) were
+    // unthrottled. Legit mic audio is ~10 frames/s; 300/10 s is
+    // generous headroom. Over-rate frames drop silently (no
+    // reflection), except a sustained flood closes the session.
+    {
+      const nowMs = Date.now();
+      this.inboundFrameWindow = this.inboundFrameWindow.filter((t) => nowMs - t < 10_000);
+      this.inboundFrameWindow.push(nowMs);
+      if (this.inboundFrameWindow.length > 600) {
+        void this.close('frame-flood');
+        return;
+      }
+      if (this.inboundFrameWindow.length > 300) return;
+    }
     if (!isRecord(msg)) return;
     switch (msg.type) {
       case 'config': {
         // Pass1 A08-08: config is pre-ready only — a mid-call switch
         // re-homed the transcript after turns were spoken.
         if (this.ready || this.turnSeq > 0 || this.pendingUser || this.pendingAssistant) {
-          this.sendToBrowser({ type: 'error', code: 'config-locked', message: 'The call conversation is already fixed for this call.' });
+          // Pass2 B08-M6/H1: non-fatal status, not an error — an
+          // error reply per config frame was unbounded reflection
+          // and the client treats pre-ready errors as connect failure.
+          this.sendToBrowser({ type: 'status', message: 'The call conversation is already fixed for this call.' });
           break;
         }
         if (typeof msg.conversationId === 'string' && msg.conversationId.trim()) {
@@ -1911,7 +2018,10 @@ export class VoiceLiveSession {
           // its own conversation and the client is told why.
           const bound = bindVoiceConversationId(msg.conversationId, this.ownerKey);
           if (bound === null) {
-            this.sendToBrowser({ type: 'error', code: 'forbidden-conversation', message: 'That voice conversation belongs to another browser.' });
+            // Pass2 B08-H1: never kill a call already bound to the
+            // caller's own fallback conversation over a refused
+            // config — keep recording there and say so as status.
+            this.sendToBrowser({ type: 'status', message: 'That voice conversation belongs to another browser — this call stays in its own conversation.' });
           } else {
             this.conversationId = bound;
           }
@@ -1919,15 +2029,37 @@ export class VoiceLiveSession {
         break;
       }
       case 'audio': {
-        if (this.state !== 'live' || !this.liveHandle) break; // drop pre-ready audio
         if (this.muted) break; // R1 voice M1: muted — drop, never relay
         if (typeof msg.data !== 'string' || !msg.data) break;
+        if (this.state !== 'live' || !this.liveHandle) {
+          // Pass2 B08-M2: buffer mic audio across a resumption
+          // reconnect (bounded ~5 s) instead of silently dropping it.
+          if (this.reconnecting && msg.data.length <= MAX_AUDIO_CHUNK_B64_CHARS
+            && this.reconnectAudioBytes + msg.data.length <= 256 * 1024) {
+            this.reconnectAudioBuffer.push(msg.data);
+            this.reconnectAudioBytes += msg.data.length;
+            this.lastActivityAtMs = Date.now();
+          }
+          break;
+        }
         // R2-P1-S18-L3: bound the ENCODED length before decoding — a
         // huge data string used to be fully decoded into a buffer
         // before the oversize check ran — and reject malformed base64
         // up front (Buffer.from never throws on it; it silently drops
         // bad characters, so garbage decoded to garbage audio).
         if (msg.data.length > MAX_AUDIO_CHUNK_B64_CHARS) break;
+        // Pass2 B08-M6: consult the byte-rate bucket on the ENCODED
+        // length BEFORE regex/decode — malformed/oversize floods
+        // cost full parse+regex+decode with no accounting.
+        {
+          const nowMs = Date.now();
+          const refill = ((nowMs - this.audioBucketAtMs) / 1000) * this.deps.audioBytesPerSecond;
+          this.audioBucketBytes = Math.min(128 * 1024, this.audioBucketBytes + refill);
+          this.audioBucketAtMs = nowMs;
+          const estimatedBytes = Math.floor((msg.data.length * 3) / 4);
+          if (estimatedBytes > this.audioBucketBytes) break;
+          this.audioBucketBytes -= estimatedBytes;
+        }
         if (msg.data.length % 4 !== 0 || !BASE64_SHAPE.test(msg.data)) break;
         let buf: Buffer;
         try {
@@ -1936,16 +2068,8 @@ export class VoiceLiveSession {
           break;
         }
         if (buf.length === 0 || buf.length > MAX_AUDIO_CHUNK_BYTES) break;
-        // Pass1 A08-04: inbound audio byte-rate bucket — frames were
-        // forwarded at whatever rate the client sent.
-        {
-          const nowMs = Date.now();
-          const refill = ((nowMs - this.audioBucketAtMs) / 1000) * this.deps.audioBytesPerSecond;
-          this.audioBucketBytes = Math.min(128 * 1024, this.audioBucketBytes + refill);
-          this.audioBucketAtMs = nowMs;
-          if (buf.length > this.audioBucketBytes) break;
-          this.audioBucketBytes -= buf.length;
-        }
+        // Pass2 B08-M1: accepted mic audio is real activity.
+        this.lastActivityAtMs = Date.now();
         try {
           this.liveHandle.sendRealtimeInput({
             audio: { data: buf.toString('base64'), mimeType: `audio/pcm;rate=${VOICE_LIVE_INPUT_SAMPLE_RATE.toString()}` },
@@ -1963,7 +2087,10 @@ export class VoiceLiveSession {
         // R1 voice M1: the client sends this on toggle AND on
         // re-connect while still muted — the flag gates the audio case
         // above, so a muted mic never reaches the Live session.
-        if (typeof msg.muted === 'boolean') this.muted = msg.muted;
+        if (typeof msg.muted === 'boolean') {
+          this.muted = msg.muted;
+          this.lastActivityAtMs = Date.now();
+        }
         break;
       }
       case 'end': {
@@ -2084,6 +2211,9 @@ export class VoiceLiveSession {
   async close(reason: string): Promise<void> {
     if (this.state === 'closed') return;
     this.state = 'closed';
+    if (this.goAwayTimer) { clearTimeout(this.goAwayTimer); this.goAwayTimer = null; }
+    this.reconnectAudioBuffer = [];
+    this.reconnectAudioBytes = 0;
     this.clearWatchdog();
     this.clearSessionBounds();
     this.stopLeaseHeartbeat();
@@ -2186,6 +2316,11 @@ export class VoiceLiveSession {
 const liveSessions = new Set<VoiceLiveSession>();
 /** Pass1 A08-03: per-IP voice upgrade attempts (timestamps, 60 s). */
 const voiceUpgradeHits = new Map<string, number[]>();
+/** Pass2 B07-M2/B08-M3: hard cap on throttle-map entries and on
+ * upgrades concurrently awaiting the registry/gate. */
+export const VOICE_UPGRADE_HITS_MAX_ENTRIES = 1000;
+let pendingVoiceUpgrades = 0;
+export const VOICE_UPGRADE_MAX_PENDING = 20;
 const attachedServers = new WeakMap<object, { closeAll(): Promise<void>; activeCount(): number }>();
 
 export function activeVoiceLiveCount(): number {
@@ -2247,6 +2382,14 @@ export function attachVoiceLive(
           ws.send(JSON.stringify({ type: 'error', code, message, fallback: 'push-to-talk' }));
         } catch { /* socket going away */ }
         try { ws.close(1008, code); } catch { /* already closed */ }
+        // Pass2 B08-L6: terminate deadline — a client that never
+        // answers the close handshake must not hold the socket.
+        const t = setTimeout(() => {
+          if (ws.readyState !== WebSocket.CLOSED) {
+            try { ws.terminate(); } catch { /* gone */ }
+          }
+        }, 1000);
+        t.unref?.();
       });
     };
     // Origin check (defence in depth beyond SameSite=Lax): a present
@@ -2263,23 +2406,63 @@ export function attachVoiceLive(
     // Upgrade throttle per IP — invented pairings previously reached
     // identity/pool reads at whatever rate the caller chose.
     {
+      // Pass2 B07-M2/B08-M3: key on the LAST (proxy-appended) XFF
+      // hop — the first entry is client-supplied and rotating it
+      // bypassed the cap and grew the map unbounded. Hard-cap the
+      // map with oldest-first eviction; never iterate it whole per
+      // attempt under flood.
       const forwarded = req.headers['x-forwarded-for'];
-      const ip = (typeof forwarded === 'string' && forwarded.split(',')[0]?.trim())
-        || req.socket.remoteAddress || 'unknown';
+      const hops = typeof forwarded === 'string' ? forwarded.split(',').map((h) => h.trim()).filter(Boolean) : [];
+      const ip = hops[hops.length - 1] || req.socket.remoteAddress || 'unknown';
       const nowMs = Date.now();
       const hits = (voiceUpgradeHits.get(ip) ?? []).filter((t) => nowMs - t < 60_000);
       hits.push(nowMs);
-      voiceUpgradeHits.set(ip, hits);
-      if (voiceUpgradeHits.size > 1000) {
+      if (!voiceUpgradeHits.has(ip) && voiceUpgradeHits.size >= VOICE_UPGRADE_HITS_MAX_ENTRIES) {
+        // Evict expired first (bounded scan), then oldest entries.
+        let scanned = 0;
         for (const [key, times] of voiceUpgradeHits) {
+          if (voiceUpgradeHits.size < VOICE_UPGRADE_HITS_MAX_ENTRIES) break;
           if (times.every((t) => nowMs - t >= 60_000)) voiceUpgradeHits.delete(key);
+          if (++scanned > 200) break;
+        }
+        while (voiceUpgradeHits.size >= VOICE_UPGRADE_HITS_MAX_ENTRIES) {
+          const oldest = voiceUpgradeHits.keys().next().value as string | undefined;
+          if (oldest === undefined) break;
+          voiceUpgradeHits.delete(oldest);
         }
       }
+      voiceUpgradeHits.set(ip, hits);
       if (hits.length > 60) {
         rejectCoded('upgrade-throttled', 'Too many live-call attempts — wait a minute and retry.');
         return;
       }
     }
+    // Pass2 B07-M2: bound upgrades pending on registry/gate awaits.
+    if (pendingVoiceUpgrades >= VOICE_UPGRADE_MAX_PENDING) {
+      rejectCoded('upgrade-throttled', 'Too many live-call attempts — wait a minute and retry.');
+      return;
+    }
+    pendingVoiceUpgrades += 1;
+    // Pending-upgrade timeout: a hung registry/gate must not hold
+    // the raw socket (and a pending slot) forever.
+    const pendingTimer = setTimeout(() => {
+      try { socket.destroy(); } catch { /* gone */ }
+    }, 20_000);
+    pendingTimer.unref?.();
+    try {
+      await handleVoiceUpgradeGated(req, socket, head, conversationId, rejectCoded);
+    } finally {
+      clearTimeout(pendingTimer);
+      pendingVoiceUpgrades -= 1;
+    }
+  };
+  const handleVoiceUpgradeGated = async (
+    req: http.IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+    conversationId: string | undefined,
+    rejectCoded: (code: string, message: string) => void,
+  ): Promise<void> => {
     // R2-P3-S07-M5: hydrate the pairing registry before the
     // revocation read — a WS-only client never triggers the /api
     // middleware ensure, so after a degraded boot hydrate the sync
@@ -2368,6 +2551,12 @@ export function attachVoiceLive(
         } catch {
           /* already closed */
         }
+        const t = setTimeout(() => {
+          if (ws.readyState !== WebSocket.CLOSED) {
+            try { ws.terminate(); } catch { /* gone */ }
+          }
+        }, 1000);
+        t.unref?.();
       });
       return;
     }
@@ -2401,7 +2590,13 @@ export function attachVoiceLive(
     });
   };
   httpServer.on('upgrade', (req, socket, head) => {
-    void handleVoiceUpgrade(req, socket, head);
+    // Pass2 B07-M2: an unexpected throw must not become an
+    // unhandled rejection (server.ts exits(1) on those) — mirror
+    // the screencast proxy: log + destroy the socket.
+    void handleVoiceUpgrade(req, socket, head).catch((err: unknown) => {
+      console.error('[voice-live] upgrade failed:', err instanceof Error ? err.message : String(err));
+      try { socket.destroy(); } catch { /* already destroyed */ }
+    });
   });
   const handle = { closeAll: closeAllVoiceLiveSessions, activeCount: activeVoiceLiveCount };
   attachedServers.set(httpServer, handle);

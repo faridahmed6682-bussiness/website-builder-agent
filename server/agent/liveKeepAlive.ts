@@ -141,13 +141,21 @@ export function registerLiveTabs(
   let ownerCount = 0;
   for (const entry of entries.values()) {
     if (entry.ownerKey === ownerKey) ownerCount++;
-  }  const startTouch = (id: string, entry: KeepAliveEntry): void => {
-    entry.dead = false;
-    entry.stop = touch(id, intervalMs, () => {
-      // Only the CURRENT entry for this id may be marked dead — a
-      // stale touch's death must not kill its replacement.
-      if (entries.get(id) === entry) entry.dead = true;
-    });
+  }  const startTouch = (id: string, entry: KeepAliveEntry): boolean => {
+    try {
+      entry.stop = touch(id, intervalMs, () => {
+        // Only the CURRENT entry for this id may be marked dead — a
+        // stale touch's death must not kill its replacement.
+        if (entries.get(id) === entry) entry.dead = true;
+      });
+      entry.dead = false;
+      return true;
+    } catch {
+      // Pass2 B07-L5: a throwing starter must not wedge a registered
+      // entry with no touch running while reports count it accepted.
+      entry.dead = true;
+      return false;
+    }
   };
   for (const id of valid) {
     const existing = entries.get(id);
@@ -168,7 +176,7 @@ export function registerLiveTabs(
         } catch {
           /* already stopped */
         }
-        startTouch(id, existing);
+        if (!startTouch(id, existing)) { dropped++; continue; }
       }
       accepted++;
       continue;
@@ -180,9 +188,13 @@ export function registerLiveTabs(
       dropped++;
       continue;
     }
-    const entry: KeepAliveEntry = { stop: () => undefined, firstSeenMs: now, lastSeenMs: now, ownerKey, dead: false };
+    const entry: KeepAliveEntry = { stop: () => undefined, firstSeenMs: now, lastSeenMs: now, ownerKey, dead: true };
     entries.set(id, entry);
-    startTouch(id, entry);
+    if (!startTouch(id, entry)) {
+      entries.delete(id);
+      dropped++;
+      continue;
+    }
     ownerCount++;
     accepted++;
   }

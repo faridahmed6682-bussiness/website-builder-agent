@@ -321,7 +321,7 @@ await check('L-4 static: the clear/import routes surface secondaryMirrorFailed +
   assert.ok(siteDelete.includes('secondaryMirrorFailed'), 'the site DELETE must surface a failed secondary mirror');
   // BRW-M5: startLiveSession is now a thin serialiser wrapper; the
   // pending-mirror retry lives in startLiveSessionInner — slice that.
-  const startFn = workerSrc.slice(workerSrc.indexOf('async function startLiveSessionInner('), workerSrc.indexOf('async function startLiveSessionInner(') + 6000);
+  const startFn = workerSrc.slice(workerSrc.indexOf('async function startLiveSessionInner('), workerSrc.indexOf('async function startLiveSessionInner(') + 12000);
   assert.ok(startFn.includes('retryPendingCookieStoreMirrors()'), 'a secondary-created session must retry pending mirrors');
   assert.ok(cookieImportSrc.includes('secondaryMirrorFailed'), 'the cookie-import UI must read the mirror flag');
   assert.ok(cookieImportSrc.includes('ব্যাকআপ worker-এ পৌঁছায়নি'), 'the UI must tell the user the backup worker was not reached');

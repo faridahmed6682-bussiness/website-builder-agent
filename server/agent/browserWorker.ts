@@ -296,6 +296,8 @@ async function workerFetch(
   try {
     const res = await fetch(`${baseUrl}${path}`, {
       ...fetchOpts,
+      // Pass2 B07-L8: never follow a redirect with the worker key header.
+      redirect: 'error',
       headers: { 'x-api-key': cfg.apiKey, 'Content-Type': 'application/json', ...toHeaderRecord(opts.headers) },
       signal: controller.signal,
     });
@@ -528,6 +530,8 @@ async function workerFetchBinary(
   try {
     const res = await fetch(`${baseUrl}${path}`, {
       headers: { 'x-api-key': cfg.apiKey },
+      // Pass2 B07-L8: never follow a redirect with the worker key header.
+      redirect: 'error',
       signal: controller.signal,
     });
     if (!res.ok) {
@@ -742,33 +746,43 @@ export function extractTaskNavigationTargets(task: string): string[] {
     out.push(token);
   };
   const tail = String.raw`[^\s<>"'()\[\]{}]*`;
-  for (const m of task.matchAll(new RegExp(String.raw`\b(?:https?|file|ftp|wss?):\/\/${tail}`, 'gi'))) push(m[0]);
-  for (const m of task.matchAll(new RegExp(String.raw`\b(?:javascript|data|vbscript|about|blob|chrome|view-source):${tail}`, 'gi'))) push(m[0]);
-  for (const m of task.matchAll(new RegExp(String.raw`(?:^|[\s("'])\/\/${tail}`, 'g'))) {
+  // Pass2 B07-H1: normalise unicode/spaced dots FIRST and run EVERY
+  // pattern (IP spellings included) on the normalised text — the old
+  // code normalised only for domains, so `127. 0. 0. 1` / `127\u30020\u30020\u30021`
+  // extracted nothing. Digit-dot-digit collapsing repeats for chains.
+  let normalised = task.replace(/[\u3002\uFF0E\uFF61]/g, '.');
+  for (let i = 0; i < 4; i += 1) {
+    normalised = normalised
+      .replace(/(\d)\s*\.\s*(?=\d)/g, '$1.')
+      .replace(/([a-z0-9-])\s+\.\s+([a-z0-9-])/gi, '$1.$2');
+  }
+  for (const m of normalised.matchAll(new RegExp(String.raw`\b(?:https?|file|ftp|wss?):\/\/${tail}`, 'gi'))) push(m[0]);
+  for (const m of normalised.matchAll(new RegExp(String.raw`\b(?:javascript|data|vbscript|about|blob|chrome|view-source):${tail}`, 'gi'))) push(m[0]);
+  for (const m of normalised.matchAll(new RegExp(String.raw`(?:^|[\s("'])\/\/${tail}`, 'g'))) {
     push(`https:${m[0].trim().replace(/^[("']/, '')}`);
   }
-  for (const m of task.matchAll(new RegExp(String.raw`\[[0-9a-fA-F:]+\](?::\d+)?(?:\/${tail})?`, 'g'))) {
+  for (const m of normalised.matchAll(new RegExp(String.raw`\[[0-9a-fA-F:]+\](?::\d+)?(?:\/${tail})?`, 'g'))) {
     push(`http://${m[0]}`);
   }
-  const bareHost = String.raw`(?:[a-z0-9-]+\.)*localhost|\d{1,3}(?:\.\d{1,3}){3}|0x[0-9a-fA-F]+|\d{7,}`;
+  const bareHost = String.raw`(?:[a-z0-9-]+\.)*localhost|\d{1,3}(?:\.\d{1,3}){3}|0x[0-9a-fA-F]+|0o[0-7]+|\d{7,}`;
   const withPortOrPath = new RegExp(String.raw`\b(?:${bareHost})(?::\d+(?:\/${tail})?|\/${tail})`, 'gi');
-  for (const m of task.matchAll(withPortOrPath)) push(`http://${m[0]}`);
+  for (const m of normalised.matchAll(withPortOrPath)) push(`http://${m[0]}`);
   const navVerb = /(?:open|visit|go to|navigate(?: to)?|browse(?: to)?|fetch|load|read|check|goto)\s+(?:the\s+|this\s+)?$/i;
-  const bare = new RegExp(String.raw`\b(?:(?:[a-z0-9-]+\.)*localhost|\d{1,3}(?:\.\d{1,3}){3})\b`, 'gi');
-  for (const m of task.matchAll(bare)) {
-    const before = task.slice(Math.max(0, (m.index ?? 0) - 40), m.index ?? 0);
+  // Pass2 B07-H1: bare decimal/hex/octal loopback after a nav verb
+  // (`open 2130706433`, `open 0x7f000001`) — Chromium resolves both
+  // to 127.0.0.1, and the old bare pattern covered only
+  // localhost/dotted-quad, so they extracted nothing.
+  const bare = new RegExp(String.raw`\b(?:${bareHost})\b`, 'gi');
+  for (const m of normalised.matchAll(bare)) {
+    const before = normalised.slice(Math.max(0, (m.index ?? 0) - 40), m.index ?? 0);
     if (navVerb.test(before)) push(`http://${m[0]}`);
   }
   // Pass1 A07-H3: bare DOMAINS are navigation targets too — a domain
   // whose A record is private (127.0.0.1.nip.io, lvh.me, any attacker
   // domain) used to sail through unchecked while its scheme-URL
-  // spelling was gated. Normalise unicode dots and spaced dots first
-  // so spelling cannot dodge the extraction, then check: (a) known
-  // private-resolving suffixes anywhere, (b) domain with port/path
-  // anywhere, (c) bare domain right after a navigation verb.
-  const normalised = task
-    .replace(/[\u3002\uFF0E\uFF61]/g, '.')
-    .replace(/([a-z0-9-])\s+\.\s+([a-z0-9-])/gi, '$1.$2');
+  // spelling was gated. Check: (a) known private-resolving suffixes
+  // anywhere, (b) domain with port/path anywhere, (c) bare domain
+  // right after a navigation verb.
   const domainCore = String.raw`(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}`;
   const fileExt = /\.(?:pdf|png|jpe?g|gif|svg|webp|json|txt|md|csv|zip|mp3|mp4|docx?|xlsx?)$/i;
   const privateSuffix = new RegExp(String.raw`\b${domainCore}(?::\d+)?(?:\/${tail})?`, 'gi');
@@ -788,8 +802,28 @@ export function extractTaskNavigationTargets(task: string): string[] {
     const before = normalised.slice(Math.max(0, (m.index ?? 0) - 40), m.index ?? 0);
     if (navVerb.test(before)) push(`http://${m[0]}`);
   }
-  // Bound the DNS work one task text can cause.
-  return out.slice(0, 20);
+  // Pass2 B07-H1: the old `out.slice(0, 20)` let 20 benign targets
+  // crowd a private target out of the gate while the full text was
+  // forwarded. Suspicious targets (dangerous scheme, localhost,
+  // IP-literal / decimal / hex / octal host, private suffix) are
+  // checked FIRST and uncapped; only ordinary public-looking
+  // targets share the 20-target DNS bound. A task naming more than
+  // 20 ordinary targets still forwards only after every suspicious
+  // one passed — the residual is a public domain resolving private,
+  // which the worker-side interception requirement already covers.
+  const suspicious = (t: string): boolean => {
+    if (/^(?:file|ftp|wss?|javascript|data|vbscript|about|blob|chrome|view-source):/i.test(t) && !/^https?:/i.test(t)) return true;
+    let host = '';
+    try { host = new URL(t).hostname.toLowerCase(); } catch { return true; }
+    if (host === 'localhost' || host.endsWith('.localhost')) return true;
+    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return true;
+    if (/^(?:0x[0-9a-f]+|0o[0-7]+|\d{7,})$/.test(host)) return true;
+    if (host.includes(':')) return true; // IPv6 literal
+    return /(?:^|\.)(?:nip\.io|sslip\.io|lvh\.me|localtest\.me|local|internal|home\.arpa|lan|intranet)$/.test(host);
+  };
+  const risky = out.filter(suspicious);
+  const ordinary = out.filter((t) => !suspicious(t));
+  return [...risky, ...ordinary.slice(0, 20)];
 }
 
 /** POST /api/browse {task, url?} — returns the worker's summary/result text.
@@ -1029,7 +1063,7 @@ export async function getScreenshot(url: string, selector?: string, viewport?: {
  * (2026-12-05): the token is null, so the pairing cookie rides on its
  * own, without the auth cookie. Exported for tests
  * (SEC-H1 close: the pairing cookie must ride along). */
-export function screenshotAuthCookies(url: string, pairingId?: string | null): Array<{ name: string; value: string; domain: string; path: string }> | undefined {
+export function screenshotAuthCookies(url: string, pairingId?: string | null): Array<{ name: string; value: string; domain: string; path: string; httpOnly: boolean; secure: boolean; sameSite: 'Lax' }> | undefined {
   const token = getServerAuthToken();
   let parsedUrl: URL;
   try {
@@ -1056,12 +1090,19 @@ export function screenshotAuthCookies(url: string, pairingId?: string | null): A
   // cookie is attached only when a token exists — the pairing cookie
   // rides on its own. Without it a screenshot of the site's own
   // /projects preview would 403 at the pairing gate.
-  const cookies: Array<{ name: string; value: string; domain: string; path: string }> = [];
+  // Pass2 B07-H2: explicit flags — Playwright addCookies defaults
+  // httpOnly/secure to false, which would let agent-generated
+  // preview JS read the pairing cookie via document.cookie.
+  // secure only on https (a secure cookie on an http self-origin
+  // would never be sent and the screenshot would 403).
+  const secure = parsedUrl.protocol === 'https:';
+  const flags = { httpOnly: true, secure, sameSite: 'Lax' as const };
+  const cookies: Array<{ name: string; value: string; domain: string; path: string; httpOnly: boolean; secure: boolean; sameSite: 'Lax' }> = [];
   if (token) {
-    cookies.push({ name: SERVER_AUTH_COOKIE, value: token, domain: host, path: '/' });
+    cookies.push({ name: SERVER_AUTH_COOKIE, value: token, domain: host, path: '/', ...flags });
   }
   if (pairingId && /^[0-9a-f]{32}$/.test(pairingId)) {
-    cookies.push({ name: PAIRING_COOKIE, value: pairingId, domain: host, path: '/' });
+    cookies.push({ name: PAIRING_COOKIE, value: pairingId, domain: host, path: '/', ...flags });
   }
   return cookies.length > 0 ? cookies : undefined;
 }
@@ -1070,7 +1111,7 @@ export function screenshotAuthCookies(url: string, pairingId?: string | null): A
  * R-LOW-7: accepts the worker URL the job actually runs on — a job
  * started on the secondary worker used to be resumed on the primary,
  * where the job id does not exist. Defaults to the primary URL. */
-export async function resumeBrowseJob(jobId: string, cookies: Array<{ name: string; value: string; domain?: string }>, workerUrl?: string): Promise<boolean> {
+export async function resumeBrowseJob(jobId: string, cookies: LiveSessionCookie[], workerUrl?: string): Promise<boolean> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   // R3 L-3: an empty jobId used to reach the worker as
@@ -1850,9 +1891,26 @@ async function liveSessionCountFor(owner: string): Promise<number> {
  * (the stored promise swallows errors) so a failed start cannot wedge
  * later starts for that owner. */
 const liveCapChains = new Map<string, Promise<void>>();
-function runSerializedByOwner<T>(owner: string, fn: () => Promise<T>): Promise<T> {
+/** Pass2 B07-M4: queued (not yet running) starts per owner. The
+ * queue was unbounded and a start queued behind wake/probe/create
+ * executed minutes later after the client disconnected. */
+const liveCapQueueDepth = new Map<string, number>();
+export const MAX_QUEUED_LIVE_STARTS_PER_OWNER = 2;
+function runSerializedByOwner<T>(owner: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  const depth = liveCapQueueDepth.get(owner) ?? 0;
+  if (depth >= MAX_QUEUED_LIVE_STARTS_PER_OWNER) {
+    return Promise.reject(httpError('Too many live browser starts queued for this browser — wait for the current one.', 429));
+  }
+  liveCapQueueDepth.set(owner, depth + 1);
   const prev = liveCapChains.get(owner) ?? Promise.resolve();
-  const next = prev.then(fn, fn);
+  const run = async (): Promise<T> => {
+    liveCapQueueDepth.set(owner, Math.max(0, (liveCapQueueDepth.get(owner) ?? 1) - 1));
+    // Pass2 B07-M4: a caller that disconnected while queued never
+    // creates its tab (and never holds a pool context).
+    if (signal?.aborted) throw httpError('Live browser start cancelled — the requesting client disconnected.', 499);
+    return fn();
+  };
+  const next = prev.then(run, run);
   const stored = next.then(() => undefined, () => undefined);
   liveCapChains.set(owner, stored);
   // RAM S10 (R05 U4): self-delete on settle like the sibling queue
@@ -1875,8 +1933,9 @@ export const runSerializedByOwnerForTests = runSerializedByOwner;
 async function startLiveSessionInner(
   url?: string,
   ownerKey?: string,
-  opts?: { width?: number; height?: number },
+  opts?: { width?: number; height?: number; signal?: AbortSignal },
 ): Promise<LiveSessionInfo> {
+  if (opts?.signal?.aborted) throw httpError('Live browser start cancelled — the requesting client disconnected.', 499);
   // S18-H8: per-pairing tab cap (2 per second pairing, 4 for legacy) —
   // the worker pool holds 4 contexts total, so one pairing can never
   // starve the owner (or another pairing) of every tab.
@@ -1955,11 +2014,13 @@ async function startLiveSessionInner(
   // an immediate no-op. A still-down secondary just leaves the
   // mirror pending (the secondary start below fails the same way it
   // would have without the flush).
+  if (opts?.signal?.aborted) throw httpError('Live browser start cancelled — the requesting client disconnected.', 499);
+  const idempotencyKey = newIdempotencyKey();
   const startPayload = JSON.stringify({
     ...(url ? { url } : {}),
     ...(opts?.width ? { width: opts.width } : {}),
     ...(opts?.height ? { height: opts.height } : {}),
-    idempotencyKey: newIdempotencyKey(),
+    idempotencyKey,
   });
   let body: unknown;
   let createdOn = cfg.primaryUrl;
@@ -1967,6 +2028,24 @@ async function startLiveSessionInner(
     body = await workerFetch(cfg, cfg.primaryUrl, '/api/live/start', { method: 'POST', body: startPayload }, 30000);
   } catch (primaryErr: unknown) {
     if (!cfg.secondaryUrl || !isRetryableWorkerError(primaryErr)) throw withPoolFullHint(primaryErr);
+    // Pass2 B07-M4: an AMBIGUOUS primary failure (5xx / abort after
+    // the create may have landed) can orphan a signed-in tab on the
+    // primary while the secondary create succeeds. Best in-repo
+    // mitigation: ask the primary to close by idempotency key
+    // before failing over (best-effort, short timeout; a worker
+    // without the endpoint 404s harmlessly). RESIDUAL (worker repo):
+    // the worker must implement close-by-idempotency-key (or dedupe
+    // creates by it across workers) for this to actually reclaim
+    // the context; until then the orphan lives until idle-sweep.
+    const primaryStatus = errorStatus(primaryErr);
+    const ambiguous = (typeof primaryStatus === 'number' && primaryStatus >= 500)
+      || (primaryErr instanceof Error && primaryErr.name === 'AbortError');
+    if (ambiguous) {
+      await workerFetch(cfg, cfg.primaryUrl, '/api/live/close-by-idempotency', {
+        method: 'POST',
+        body: JSON.stringify({ idempotencyKey }),
+      }, 5000).catch(() => undefined);
+    }
     await retryPendingCookieStoreMirrors();
     try {
       body = await workerFetch(cfg, cfg.secondaryUrl, '/api/live/start', { method: 'POST', body: startPayload }, 30000);
@@ -2004,9 +2083,9 @@ async function startLiveSessionInner(
 export async function startLiveSession(
   url?: string,
   ownerKey?: string,
-  opts?: { width?: number; height?: number },
+  opts?: { width?: number; height?: number; signal?: AbortSignal },
 ): Promise<LiveSessionInfo> {
-  return runSerializedByOwner(ownerKey || 'legacy', () => startLiveSessionInner(url, ownerKey, opts));
+  return runSerializedByOwner(ownerKey || 'legacy', () => startLiveSessionInner(url, ownerKey, opts), opts?.signal);
 }
 
 /** Browser-accuracy Item 1: an aria-snapshot element id is `e` + a
@@ -2128,7 +2207,9 @@ export function validateLiveAction(
   action: string,
   body: Record<string, unknown>,
 ): { payload: Record<string, unknown> } | { error: string } {
-  const allowed = LIVE_ACTION_ALLOWLIST[action];
+  // Pass2 B07-L1: prototype keys ('constructor', '__proto__') must
+  // read as unknown, not as inherited truthy non-iterables (500).
+  const allowed = Object.hasOwn(LIVE_ACTION_ALLOWLIST, action) ? LIVE_ACTION_ALLOWLIST[action] : undefined;
   if (!allowed) return { error: `Unknown live browser action: ${action}` };
   const isNonEmptyString = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0;
   const isFiniteNumber = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
@@ -2252,7 +2333,7 @@ export function validateLiveInput(
 ): { event: Record<string, unknown> } | { error: string } {
   const type = event.type;
   if (typeof type !== 'string' || !type) return { error: 'input event type is required' };
-  const allowed = LIVE_INPUT_ALLOWLIST[type];
+  const allowed = Object.hasOwn(LIVE_INPUT_ALLOWLIST, type) ? LIVE_INPUT_ALLOWLIST[type] : undefined;
   if (!allowed) return { error: `Unknown live browser input event type: ${type}` };
   const isFiniteNumber = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
   const isNonEmptyString = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0;
@@ -2641,7 +2722,10 @@ export async function livePageText(sessionId: string): Promise<LivePageText> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!sessionId) throw new Error('livePageText needs a session id.');
-  const expression = `(() => { const t = document.body ? (document.body.innerText || '') : ''; return t.slice(0, ${String(MAX_LIVE_PAGE_TEXT_CHARS + 1)}); })()`;
+  // Pass2 B07-M8: capped visible-text walk — the old expression
+  // materialised full body innerText (layout + hidden text) before
+  // slicing, freezing large/hostile pages.
+  const expression = `(() => { if (!document.body) return ''; const cap = ${String(MAX_LIVE_PAGE_TEXT_CHARS + 1)}; const skip = new Set(['SCRIPT','STYLE','NOSCRIPT','IFRAME','SVG']); const parts = []; let total = 0; const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT); let node; while ((node = walker.nextNode())) { const p = node.parentElement; if (!p || skip.has(p.tagName)) continue; if (p.closest && p.closest('[hidden],[aria-hidden="true"]')) continue; const t = (node.nodeValue || '').trim(); if (!t) continue; parts.push(t); total += t.length + 1; if (total > cap) break; } return parts.join('\\n').slice(0, cap); })()`;
   const result = await liveAction(sessionId, 'evaluate', { expression });
   const text = isRecord(result) && typeof result.result === 'string' ? result.result : '';
   const truncated = text.length > MAX_LIVE_PAGE_TEXT_CHARS;
@@ -2807,6 +2891,11 @@ export interface LiveSessionCookie {
   domain?: string;
   path?: string;
   expires?: number;
+  /** Pass2 B07-H2: flags round-trip harvest -> re-inject; dropping
+   * them downgraded HttpOnly/Secure sign-in cookies to JS-readable. */
+  httpOnly?: boolean;
+  secure?: boolean;
+  sameSite?: 'Strict' | 'Lax' | 'None';
 }
 
 /** Shape one harvested cookie: name+value required, everything else
@@ -2814,8 +2903,11 @@ export interface LiveSessionCookie {
 function normalizeLiveCookie(c: unknown): LiveSessionCookie | null {
   if (!isRecord(c)) return null;
   const name = strField(c, 'name');
-  const value = strField(c, 'value');
-  if (!name || !value) return null;
+  // Pass2 B07-H2: empty-value deletion cookies round-trip too
+  // (value may be '' when expires marks deletion); a missing value
+  // still drops the entry.
+  const value = typeof c.value === 'string' ? c.value : null;
+  if (!name || value === null) return null;
   const cookie: LiveSessionCookie = { name, value };
   const domain = strField(c, 'domain');
   if (domain) cookie.domain = domain;
@@ -2823,6 +2915,9 @@ function normalizeLiveCookie(c: unknown): LiveSessionCookie | null {
   if (path) cookie.path = path;
   const expires = numField(c, 'expires');
   if (expires !== undefined) cookie.expires = expires;
+  if (typeof c.httpOnly === 'boolean') cookie.httpOnly = c.httpOnly;
+  if (typeof c.secure === 'boolean') cookie.secure = c.secure;
+  if (c.sameSite === 'Strict' || c.sameSite === 'Lax' || c.sameSite === 'None') cookie.sameSite = c.sameSite;
   return cookie;
 }
 
@@ -2849,7 +2944,10 @@ export function validateLiveSessionCookies(cookies: unknown): string | null {
     // bounded domain/path, finite expires — entries used to forward
     // verbatim (extra fields included) to the worker cookie API.
     if (typeof name !== 'string' || !COOKIE_NAME_RE.test(name)) return `Cookie ${String(i + 1)} has an invalid name — each cookie needs a token-shaped string name and value.`;
-    if (typeof value !== 'string' || !value) return `Cookie ${String(i + 1)} ("${name}") has no value — each cookie needs a string name and value.`;
+    // Pass2 B07-H2: an empty value is a deletion cookie only when
+    // expires marks it expired; otherwise it is still refused.
+    const isDeletion = value === '' && typeof entry.expires === 'number' && entry.expires <= 0;
+    if (typeof value !== 'string' || (!value && !isDeletion)) return `Cookie ${String(i + 1)} ("${name}") has no value — each cookie needs a string name and value.`;
     if (/[;\u0000-\u001f\u007f]/.test(value)) return `Cookie ${String(i + 1)} ("${name}") has an invalid value.`;
     if (value.length > MAX_LIVE_COOKIE_VALUE_CHARS) return `Cookie ${String(i + 1)} ("${name}") is too large — at most ${String(MAX_LIVE_COOKIE_VALUE_CHARS)} characters per value.`;
     if (entry.domain !== undefined && (typeof entry.domain !== 'string' || entry.domain.length > 253 || !COOKIE_DOMAIN_RE.test(entry.domain))) {
@@ -2860,6 +2958,19 @@ export function validateLiveSessionCookies(cookies: unknown): string | null {
     }
     if (entry.expires !== undefined && (typeof entry.expires !== 'number' || !Number.isFinite(entry.expires) || entry.expires < -1 || entry.expires > 4102444800)) {
       return `Cookie ${String(i + 1)} ("${name}") has an invalid expires.`;
+    }
+    // Pass2 B07-H2: flags are validated, not stripped.
+    if (entry.httpOnly !== undefined && typeof entry.httpOnly !== 'boolean') {
+      return `Cookie ${String(i + 1)} ("${name}") has an invalid httpOnly.`;
+    }
+    if (entry.secure !== undefined && typeof entry.secure !== 'boolean') {
+      return `Cookie ${String(i + 1)} ("${name}") has an invalid secure.`;
+    }
+    if (entry.sameSite !== undefined && entry.sameSite !== 'Strict' && entry.sameSite !== 'Lax' && entry.sameSite !== 'None') {
+      return `Cookie ${String(i + 1)} ("${name}") has an invalid sameSite.`;
+    }
+    if (entry.sameSite === 'None' && entry.secure !== true) {
+      return `Cookie ${String(i + 1)} ("${name}") has sameSite None without secure.`;
     }
   }
   return null;
@@ -2877,6 +2988,10 @@ export function cleanLiveSessionCookies(cookies: unknown): LiveSessionCookie[] {
     if (typeof entry.domain === 'string') cookie.domain = entry.domain;
     if (typeof entry.path === 'string') cookie.path = entry.path;
     if (typeof entry.expires === 'number') cookie.expires = entry.expires;
+    // Pass2 B07-H2: preserve validated flags (see validate above).
+    if (typeof entry.httpOnly === 'boolean') cookie.httpOnly = entry.httpOnly;
+    if (typeof entry.secure === 'boolean') cookie.secure = entry.secure;
+    if (entry.sameSite === 'Strict' || entry.sameSite === 'Lax' || entry.sameSite === 'None') cookie.sameSite = entry.sameSite;
     out.push(cookie);
   }
   return out;
@@ -2898,7 +3013,7 @@ export async function getLiveSessionCookies(sessionId: string): Promise<LiveSess
  * Returns { applied, skipped } from the worker. */
 export async function setLiveSessionCookies(
   sessionId: string,
-  cookies: Array<{ name: string; value: string; domain?: string; path?: string }>,
+  cookies: LiveSessionCookie[],
 ): Promise<{ applied: number; skipped: number }> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
@@ -3925,8 +4040,12 @@ interface PendingCookieStoreMirror {
   seq: number;
   /** Pass1 A07-M4: payload retention bound — the full cookies.txt
    * must not live in heap for the process lifetime. Landed writes
-   * expire after the repair window; pending writes after a day. */
+   * expire after the repair window; pending POST payloads after a
+   * day (Pass2 B07-M7: DELETEs never expire; an expired POST keeps
+   * a payload-free `expired` marker so status keeps flagging the
+   * divergence until a fresh write supersedes it). */
   expiresAtMs?: number;
+  expired?: boolean;
 }
 
 const LANDED_MIRROR_RETENTION_MS = 10 * 60 * 1000;
@@ -3934,8 +4053,14 @@ const PENDING_MIRROR_RETENTION_MS = 24 * 60 * 60 * 1000;
 
 function pruneExpiredCookieStoreMirrors(now = Date.now()): void {
   for (const [key, mirror] of [...pendingCookieStoreMirrors.entries()]) {
+    // Pass2 B07-M7: DELETE mirrors carry no payload and never
+    // expire — expiring one silently left a deleted sign-in alive
+    // on the secondary with status reporting clean. POST payloads
+    // still expire (heap bound), but the divergence stays flagged:
+    // an expired POST is converted to a payload-free marker below.
+    if (mirror.method === 'DELETE') continue;
     if (mirror.expiresAtMs !== undefined && mirror.expiresAtMs <= now) {
-      pendingCookieStoreMirrors.delete(key);
+      pendingCookieStoreMirrors.set(key, { ...mirror, cookiesText: undefined, expired: true, expiresAtMs: undefined });
     }
   }
   for (const [store, mirror] of [...lastLandedCookieStoreMirror.entries()]) {
@@ -3975,7 +4100,9 @@ const lastLandedCookieStoreMirror = new Map<'google' | 'site', PendingCookieStor
  * the one the secondary must eventually receive. */
 function recordPendingCookieStoreMirror(mirror: PendingCookieStoreMirror): void {
   pruneExpiredCookieStoreMirrors();
-  if (mirror.expiresAtMs === undefined) mirror.expiresAtMs = Date.now() + PENDING_MIRROR_RETENTION_MS;
+  if (mirror.method !== 'DELETE' && mirror.expiresAtMs === undefined && !mirror.expired) {
+    mirror.expiresAtMs = Date.now() + PENDING_MIRROR_RETENTION_MS;
+  }
   const key = pendingCookieStoreMirrorKey(mirror.store, mirror.method);
   const existing = pendingCookieStoreMirrors.get(key);
   if (!existing || existing.seq < mirror.seq) {
@@ -4057,6 +4184,11 @@ export async function retryPendingCookieStoreMirrors(): Promise<{ retried: numbe
       // then would move the secondary BACKWARDS past that write.
       const current = pendingCookieStoreMirrors.get(key);
       if (!current || current.seq !== mirror.seq) continue;
+      // Pass2 B07-M7: an expired POST marker has no payload to
+      // replay — sending empty cookiesText could clear the store.
+      // It stays pending so status keeps surfacing the divergence;
+      // only a fresh import/clear supersedes it.
+      if (mirror.expired) { failed += 1; continue; }
       retried += 1;
       try {
         await workerFetch(cfg, cfg.secondaryUrl, mirror.storePath, {
@@ -4345,12 +4477,17 @@ export function buildReaderExpression(): string {
   const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'NAV', 'HEADER', 'FOOTER', 'ASIDE', 'FORM', 'BUTTON', 'IFRAME', 'SVG', 'SELECT', 'TEXTAREA']);
   let root = document.querySelector('article') || document.querySelector('main') || document.querySelector('[role="main"]');
   if (!root) {
-    let best = null, bestScore = 0;
+    // Pass2 B07-M8: score by textContent length (no layout thrash
+    // from innerText on every nested div/section — that was O(n^2)
+    // and froze the tab on large DOMs), with an element-count cap.
+    let best = null, bestScore = 0, scanned = 0;
     for (const el of document.querySelectorAll('div,section')) {
+      if (++scanned > 2000) break;
       const ps = el.querySelectorAll('p').length;
-      const len = (el.innerText || '').length;
+      if (ps < 2) continue;
+      const len = (el.textContent || '').length;
       const score = ps * 100 + Math.min(len, 5000);
-      if (ps >= 2 && score > bestScore) { best = el; bestScore = score; }
+      if (score > bestScore) { best = el; bestScore = score; }
     }
     root = best || document.body;
   }
@@ -4362,8 +4499,16 @@ export function buildReaderExpression(): string {
     while (a && a !== root) { if (skip.has(a.tagName)) return NodeFilter.FILTER_REJECT; a = a.parentElement; }
     return NodeFilter.FILTER_ACCEPT;
   } });
-  let node;
-  while ((node = walker.nextNode())) { const t = (node.nodeValue || '').trim(); if (t) parts.push(t); }
+  let node, collected = 0;
+  while ((node = walker.nextNode())) {
+    // Pass2 B07-M8: skip hidden text (invisible prompt-injection
+    // surface) and stop collecting once past the cap instead of
+    // materialising the whole page first.
+    const p = node.parentElement;
+    if (p && p.closest && p.closest('[hidden],[aria-hidden="true"]')) continue;
+    const t = (node.nodeValue || '').trim();
+    if (t) { parts.push(t); collected += t.length + 1; if (collected > ${'${String(MAX_LIVE_READER_CHARS + 1)}'}) break; }
+  }
   const text = parts.join('\\n').replace(/\\n{3,}/g, '\\n\\n').slice(0, ${String(MAX_LIVE_READER_CHARS + 1)});
   return { title, text };
 })()`;

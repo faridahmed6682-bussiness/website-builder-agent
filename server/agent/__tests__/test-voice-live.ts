@@ -46,7 +46,6 @@ import {
   appendCappedTranscript,
   voiceTurnId,
   VOICE_LIVE_MODELS,
-  VOICE_TRANSCRIBE_LIVE_MODELS,
   type LiveConnectCallbacks,
   type LiveConnectFn,
   type LiveKeyStore,
@@ -311,11 +310,7 @@ async function main(): Promise<void> {
     assert.strictEqual(VOICE_LIVE_MODELS[0], 'gemini-4-live');
     assert.strictEqual(VOICE_LIVE_MODELS.at(-1), 'gemini-3.1-flash-live-preview');
   });
-  // 0b. Live transcription list: the 3.5 transcribe-live model only —
-  //     Groq Whisper stays the /api/voice/transcribe default.
-  check('VOICE_TRANSCRIBE_LIVE_MODELS lists only gemini-3.5-transcribe-live', () => {
-    assert.deepStrictEqual([...VOICE_TRANSCRIBE_LIVE_MODELS], ['gemini-3.5-transcribe-live']);
-  });
+  // 0b. (Pass2 B08-L9: dead VOICE_TRANSCRIBE_LIVE_MODELS export removed.)
 
   // 1. Watchdog fires: Live connect never resolves -> setup-timeout error,
   //    fallback to push-to-talk, lease released, nothing recorded.

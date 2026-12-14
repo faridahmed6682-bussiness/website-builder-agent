@@ -154,8 +154,10 @@ const LIVE_WAKING_MESSAGE = 'সার্ভার এখন জেগে উঠ
  * HTML body yields json === null (never {}), so poll callers keep
  * their prior state and one-shot readers show the waking message
  * instead of applying a false empty state. */
-async function getLiveJson(url: string): Promise<{ res: Response; json: LiveApiResponse | null }> {
-  const res = await fetch(url);
+async function getLiveJson(url: string, timeoutMs = 20_000): Promise<{ res: Response; json: LiveApiResponse | null }> {
+  // Pass2 B07-M6: every panel fetch is time-bounded — a hung
+  // request used to overlap polls and stick busy flags forever.
+  const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
   const ct = res.headers.get('content-type') || '';
   const parsed: unknown = ct.includes('application/json')
     ? await res.json().catch(() => null)
@@ -167,10 +169,16 @@ async function getLiveJson(url: string): Promise<{ res: Response; json: LiveApiR
 }
 
 async function postLive(path: string, body: Record<string, unknown>): Promise<LiveApiResponse> {
+  // Pass2 B07-M6: time-bounded (start/translate/upload legitimately
+  // run long while the worker wakes / the model answers).
+  const timeoutMs = path === 'start' ? 150_000
+    : path === 'translate' || path === 'upload' ? 90_000
+      : 35_000;
   const res = await fetch(`/api/browser/live/${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   // R2-P2-S25-M5: 2xx wake-up HTML is NOT success — take-over/type/
   // goto/upload must not claim effects that never happened.
@@ -466,6 +474,20 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   // instead of silent taps that do nothing.
   const inputFailCountRef = useRef(0);
   const inputFailNoticedRef = useRef(false);
+  // Pass2 B07-M6: per-poller in-flight guard + serial input queue.
+  const pollInFlightRef = useRef<Set<string>>(new Set());
+  const beginPoll = (key: string): boolean => {
+    if (pollInFlightRef.current.has(key)) return false;
+    pollInFlightRef.current.add(key);
+    return true;
+  };
+  const endPoll = (key: string): void => { pollInFlightRef.current.delete(key); };
+  const inputQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const enqueueInput = <T,>(fn: () => Promise<T>): Promise<T> => {
+    const run = inputQueueRef.current.then(fn, fn);
+    inputQueueRef.current = run.then(() => undefined, () => undefined);
+    return run;
+  };
 
   // R2 S05 L-A: the single-row toolbar hides ~half its controls at 360px
   // with no scroll cue (scrollbar hidden, no fade). Track whether the
@@ -548,6 +570,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   // A gone session (502 + sessionGone) shows Restore — but only if the
   // tab is still the active one when the answer lands.
   const fetchHistory = useCallback(async (tabId: string): Promise<void> => {
+    if (!beginPoll(`history:${tabId}`)) return;
     try {
       const { res, json } = await getLiveJson(`/api/browser/live/history?sessionId=${encodeURIComponent(tabId)}`);
       if (!res.ok) {
@@ -574,6 +597,8 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       });
     } catch {
       /* history is best-effort — the buttons keep their last state */
+    } finally {
+      endPoll(`history:${tabId}`);
     }
   }, []);
 
@@ -582,6 +607,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   // NOT pause-gated, so it answers while the user drives too. Polled
   // with the history refresh (30 s); a failed fetch keeps the last list.
   const fetchDownloads = useCallback(async (tabId: string): Promise<void> => {
+    if (!beginPoll(`downloads:${tabId}`)) return;
     try {
       const { res, json } = await getLiveJson(`/api/browser/live/downloads?sessionId=${encodeURIComponent(tabId)}`);
       if (!res.ok) return;
@@ -603,6 +629,8 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       setDownloads((prev) => (sameDownloadList(prev, next) ? prev : next));
     } catch {
       /* downloads are best-effort — the list keeps its last state */
+    } finally {
+      endPoll(`downloads:${tabId}`);
     }
   }, []);
 
@@ -650,6 +678,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   // user watched another tab. Dismissed popups are never re-offered;
   // ones already open as tabs are never offered either.
   const fetchPopups = useCallback(async (tabId: string): Promise<void> => {
+    if (!beginPoll(`popups:${tabId}`)) return;
     try {
       const { res, json } = await getLiveJson(`/api/browser/live/popups?sessionId=${encodeURIComponent(tabId)}`);
       if (!res.ok) return;
@@ -685,6 +714,8 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       });
     } catch {
       /* popups are best-effort — the list keeps its last state */
+    } finally {
+      endPoll(`popups:${tabId}`);
     }
   }, []);
 
@@ -693,6 +724,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   // answering one (Allow/Deny) removes it server-side, so the next
   // poll drops it from the banner.
   const fetchPermissions = useCallback(async (tabId: string): Promise<void> => {
+    if (!beginPoll(`permissions:${tabId}`)) return;
     try {
       const { res, json } = await getLiveJson(`/api/browser/live/permissions?sessionId=${encodeURIComponent(tabId)}`);
       if (!res.ok) return;
@@ -712,6 +744,8 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       setPendingPermissions((prev) => (samePermissionList(prev, next) ? prev : next));
     } catch {
       /* permissions are best-effort — the list keeps its last state */
+    } finally {
+      endPoll(`permissions:${tabId}`);
     }
   }, []);
 
@@ -947,6 +981,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     let es: EventSource | null = null;
     let ws: WebSocket | null = null;
     let wsOpenTimer: ReturnType<typeof setTimeout> | null = null;
+    let wsPingTimer: ReturnType<typeof setInterval> | null = null;
     let fellBack = false;
     // Phase 2: the session is gone (set by onFrameData below). The
     // wake-retry / stalled paths must not fight it — a dead session
@@ -955,6 +990,12 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
 
     // Shared frame handling for both transports.
     const onFrameData = (data: LiveStreamMessage): void => {
+      // Pass2 B07-M3: heartbeat/hello/pong are liveness — a static
+      // page sends no new frames and must not read as stalled.
+      if (data.type === 'heartbeat' || data.type === 'hello' || data.type === 'pong') {
+        lastFrameAtRef.current = Date.now();
+        return;
+      }
       if (data.type === 'frame' && data.image) {
         hadFrameRef.current = true;
         lastFrameAtRef.current = Date.now();
@@ -1057,6 +1098,13 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       ws = socket;
       // WS never opened (worker down, proxy unreachable): fall back to
       // SSE instead of hanging — the wake-retry budget owns the error.
+      // Pass2 B07-M3: ping every 5 s so a static page's pong keeps
+      // the watchdog honest (change-driven frames alone stall it).
+      wsPingTimer = setInterval(() => {
+        if (socket.readyState === WebSocket.OPEN) {
+          try { socket.send(JSON.stringify({ type: 'ping' })); } catch { /* close path handles */ }
+        }
+      }, 5000);
       wsOpenTimer = setTimeout(() => {
         if (!hadFrameRef.current && !fellBack) {
           fellBack = true;
@@ -1071,10 +1119,13 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       socket.onmessage = (ev) => {
         try {
           const msg = JSON.parse(String(ev.data)) as LiveWsMessage;
+          // Pass2 B07-M3: any WS control message proves liveness.
+          lastFrameAtRef.current = Date.now();
           if (msg.type === 'hello') {
             if (msg.width && msg.height) setFrameSize({ w: msg.width, h: msg.height });
             return;
           }
+          if (msg.type === 'pong' || msg.type === 'heartbeat') return;
           if (msg.type === 'frame' && msg.data) {
             onFrameData({ type: 'frame', image: `data:image/jpeg;base64,${msg.data}`, width: msg.width, height: msg.height });
           }
@@ -1144,6 +1195,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     return () => {
       closed = true;
       if (wsOpenTimer) clearTimeout(wsOpenTimer);
+      if (wsPingTimer) clearInterval(wsPingTimer);
       if (wakeRetryTimerRef.current) {
         clearTimeout(wakeRetryTimerRef.current);
         wakeRetryTimerRef.current = null;
@@ -1162,9 +1214,9 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   useEffect(() => {
     if (status !== 'live') return;
     const t = setInterval(() => {
-      if (Date.now() - lastFrameAtRef.current > 10000) {
+      if (Date.now() - lastFrameAtRef.current > 20000) {
         setStatus('stalled');
-        setErrorMsg('Stream stalled — no new frames for 10s. Restart to reconnect.');
+        setErrorMsg('Stream stalled — no frames or heartbeat for 20s. Restart to reconnect.');
         // Phase 2: a stall can mean the session died (60-min cap while
         // watching) — probe history; a gone session shows Restore in
         // the stalled overlay instead of Restart.
@@ -1192,16 +1244,21 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   // it. Fire-and-forget callers ignore the boolean as before.
   const sendInput = useCallback(async (event: LiveInputEvent): Promise<boolean> => {
     if (!activeTabId) return false;
-    try {
-      await postLive('input', { sessionId: activeTabId, ...event });
-      inputFailCountRef.current = 0;
-      inputFailNoticedRef.current = false;
-      return true;
-    } catch (err) {
-      console.warn('Live browser input failed:', err);
-      noteInputFailure();
-      return false;
-    }
+    const tabId = activeTabId;
+    // Pass2 B07-M6: serial per-panel input queue — rapid click/key/
+    // scroll POSTs used to arrive at the worker out of order.
+    return enqueueInput(async (): Promise<boolean> => {
+      try {
+        await postLive('input', { sessionId: tabId, ...event });
+        inputFailCountRef.current = 0;
+        inputFailNoticedRef.current = false;
+        return true;
+      } catch (err) {
+        console.warn('Live browser input failed:', err);
+        noteInputFailure();
+        return false;
+      }
+    });
   }, [activeTabId, noteInputFailure]);
 
   // Map a pointer event on the displayed frame to page-viewport coords.
@@ -1264,7 +1321,8 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         lastHoverAtRef.current = now;
         const pt = pageCoordsFromEvent(e);
         if (pt) {
-          void postLive('action', { sessionId: activeTabId, action: 'hover', x: pt.x, y: pt.y })
+          // Pass2 B07-M6: hover rides the same serial input queue.
+          void enqueueInput(() => postLive('action', { sessionId: activeTabId, action: 'hover', x: pt.x, y: pt.y }))
             .then(() => { inputFailCountRef.current = 0; inputFailNoticedRef.current = false; })
             .catch(() => { noteInputFailure(); /* hover is best-effort — a paused session rejects it */ });
         }
@@ -1596,7 +1654,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   const handleCopyText = useCallback(async (): Promise<void> => {
     if (!activeTab) return;
     try {
-      const { res, json } = await getLiveJson(`/api/browser/live/text?sessionId=${encodeURIComponent(activeTab.id)}`);
+      const { res, json } = await getLiveJson(`/api/browser/live/text?sessionId=${encodeURIComponent(activeTab.id)}`, 45_000);
       if (!res.ok) {
         const msg = typeof json?.error === 'string' ? json.error : 'Could not read the page text.';
         if (/session is gone/i.test(msg)) setSessionGone(true);
@@ -1692,7 +1750,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     setReaderError(null);
     setReaderBusy(true);
     try {
-      const { res, json } = await getLiveJson(`/api/browser/live/reader?sessionId=${encodeURIComponent(activeTab.id)}`);
+      const { res, json } = await getLiveJson(`/api/browser/live/reader?sessionId=${encodeURIComponent(activeTab.id)}`, 45_000);
       if (!res.ok) {
         const msg = typeof json?.error === 'string' ? json.error : 'Could not read the page as an article.';
         if (/session is gone/i.test(msg)) setSessionGone(true);
@@ -1765,7 +1823,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     if (!activeTab) return null;
     setPdfBusy(true);
     try {
-      const { res, json } = await getLiveJson(`/api/browser/live/pdf?sessionId=${encodeURIComponent(activeTab.id)}`);
+      const { res, json } = await getLiveJson(`/api/browser/live/pdf?sessionId=${encodeURIComponent(activeTab.id)}`, 90_000);
       if (!res.ok) {
         const msg = typeof json?.error === 'string' ? json.error : 'Could not make a PDF of this page.';
         if (/session is gone/i.test(msg)) setSessionGone(true);
