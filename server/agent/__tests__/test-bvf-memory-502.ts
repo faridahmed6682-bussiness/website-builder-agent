@@ -295,7 +295,7 @@ await check('5. 502 then 502: error surfaces honestly, no infinite retry', async
   assert.ok(caught instanceof Error, 'second 502 must reject');
   assert.strictEqual(chatCalls, 2, 'exactly two chat POSTs — retry budget is one, not infinite');
   // The `Server error …` message format itself is unchanged (plan §5 step 7).
-  assert.match((caught as Error).message, /^Server error 502:/);
+  assert.match((caught as Error).message, /সার্ভার এখন সাড়া দিচ্ছে না/);
 });
 
 await check('6. 200 first try: no retry, no retrying message', async () => {

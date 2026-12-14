@@ -117,7 +117,7 @@ await check('M1: vision chain failover never fetches Hydrogen', async () => {
   clearHealth();
   seen.length = 0;
   handler = async (s) => {
-    if (s.model === 'gemini-3.1-flash-lite') return okJson('cheap-vision-answer');
+    if (s.model === 'gemini-3.5-flash-lite') return okJson('cheap-vision-answer');
     if (s.model === 'gemini-4-hydrogen') return okJson('hydrogen-answer');
     return errJson(404, 'model not found');
   };

@@ -175,7 +175,7 @@ check('dashboard: Keys tab shows the account line and the signed-out prompt', ()
   mustContain(dashboardSrc, 'googleAuth?: GoogleAuthState', 'dashboard takes the shared auth state');
   mustContain(dashboardSrc, '<GoogleSignInButton auth={googleAuth} variant="inline" />', 'account line in the Keys tab');
   mustContain(dashboardSrc, 'Google দিয়ে সাইন ইন করুন — আপনার key pool দেখতে', 'signed-out prompt');
-  mustContain(dashboardSrc, 'saved under your signed-in Google account', 'signed-in intro names the account pool');
+  mustContain(dashboardSrc, 'আপনার অ্যাকাউন্টের key pool', 'signed-in intro names the account pool');
 });
 
 if (failures.length > 0) {

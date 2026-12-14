@@ -271,9 +271,11 @@ async function main(): Promise<void> {
     });
     // R2P2-S22-L3: pairing AND ip buckets — B from the same ip stays
     // throttled after A's burst; B from a different ip is not.
-    await check('m2: same-ip pairing rotation stays throttled; different ip isolated', async () => {
+    await check('m2: same-ip pairing rotation uses the 6x ip cap; different ip isolated', async () => {
+      // Pass1 A28: the IP half is max*6 (CGNAT neighbours must not
+      // spend each other's budget), so B is not throttled by A's 20.
       const sameIp = await post('/api/tools/web-fetch', OWNER_B, { url: 'http://127.0.0.1:9/x' });
-      assert.equal(sameIp.status, 429, `owner B same-ip web-fetch got ${String(sameIp.status)} instead of 429`);
+      assert.equal(sameIp.status, 400, `owner B same-ip web-fetch got ${String(sameIp.status)} instead of 400`);
       const r = await post('/api/tools/web-fetch', OWNER_B, { url: 'http://127.0.0.1:9/x' }, '198.51.100.79');
       assert.equal(r.status, 400, `owner B different-ip web-fetch got ${String(r.status)} instead of 400`);
     });

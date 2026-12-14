@@ -160,10 +160,10 @@ async function main(): Promise<void> {
       });
 
       // --- L3: pairing rotation from same IP does not reset --------
-      await check('l3: fresh pairing from same IP is still 429; different IP is not', async () => {
-        // OWNER_A @ .3 exhausted the fetch bucket above.
-        assert.equal((await post('/api/tools/web-fetch', OWNER_B, '198.51.100.3', { url: 'http://127.0.0.1:9/x' })).status, 429,
-          'rotating the pairing reset the ip bucket');
+      await check('l3: fresh pairing from same IP uses the 6x ip cap; different IP is not throttled', async () => {
+        // Pass1 A28: IP half is max*6 (CGNAT), pairing half stays 20.
+        assert.equal((await post('/api/tools/web-fetch', OWNER_B, '198.51.100.3', { url: 'http://127.0.0.1:9/x' })).status, 400,
+          'same-IP neighbour must not be throttled by one pairing burst');
         assert.equal((await post('/api/tools/web-fetch', OWNER_B, '198.51.100.4', { url: 'http://127.0.0.1:9/x' })).status, 400,
           'a different IP must not be throttled by another IP burst');
       });
@@ -171,13 +171,13 @@ async function main(): Promise<void> {
       // --- M2: voice throttle (shared speak+transcribe) -------------
       await check('m2: voice speak loop 429s at 21 and transcribe shares the bucket', async () => {
         for (let i = 0; i < 20; i += 1) {
-          const r = await post('/api/voice/speak', NON_OWNER_C, '198.51.100.5', {});
+          const r = await post('/api/voice/speak', OWNER_A, '198.51.100.5', {});
           assert.equal(r.status, 400, `speak probe ${String(i + 1)} got ${String(r.status)}`);
         }
-        assert.equal((await post('/api/voice/speak', NON_OWNER_C, '198.51.100.5', {})).status, 429);
+        assert.equal((await post('/api/voice/speak', OWNER_A, '198.51.100.5', {})).status, 429);
         const res = await fetch(`${base}/api/voice/transcribe`, {
           method: 'POST',
-          headers: { 'Content-Type': 'audio/webm', Cookie: `nexus_pair_id=${NON_OWNER_C}`, 'X-Forwarded-For': '198.51.100.5' },
+          headers: { 'Content-Type': 'audio/webm', Cookie: `nexus_pair_id=${OWNER_A}`, 'X-Forwarded-For': '198.51.100.5' },
           body: Buffer.from('fake-audio'),
         });
         await res.text().catch(() => undefined);

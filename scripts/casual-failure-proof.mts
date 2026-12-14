@@ -75,6 +75,8 @@ globalThis.fetch = (input: string | URL | Request, init?: RequestInit): Promise<
 };
 
 const { handleOrchestratedChat } = await import('../server/agent/apiOrchestrator.ts');
+const { registerPairing } = await import('../server/agent/pairingRegistry.ts');
+registerPairing('casual-proof-owner');
 
 const fakeKey: KeyConfig = {
   id: 'fake-gemini-1',
@@ -104,6 +106,7 @@ function runTurn(sessionId: string, text: string): Promise<Captured> {
       {
         messages: [{ role: 'user', parts: [{ text }] }],
         userKeys: [fakeKey],
+        pairingId: 'casual-proof-owner',
         sessionId,
       },
       sink.res,

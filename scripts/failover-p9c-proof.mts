@@ -180,6 +180,8 @@ const { routeChatCompletion } = await import('../server/router/index.ts');
 const { listRouterKeys } = await import('../server/router/keys.ts');
 const { assignDistinctKeys, parallelBuildLeaseHolder } = await import('../server/agent/parallelBuild.ts');
 const { leaseKey, releaseKey, getKeyLease } = await import('../server/agent/keyState.ts');
+const { registerPairing } = await import('../server/agent/pairingRegistry.ts');
+registerPairing('p9c-proof-owner');
 
 await refreshCatalog();
 
@@ -242,7 +244,7 @@ try {
   // the assertions — otherwise it stays leased under the default holder
   // and the later holder-less route calls would read as keyless.
   await check('assignDistinctKeys never assigns the leased key', async () => {
-    const assigned = await assignDistinctKeys(2);
+    const assigned = await assignDistinctKeys(2, parallelBuildLeaseHolder(), 'p9c-proof-owner');
     assert.ok(!assigned.some((k) => k.id === leasedId), `leased key id must not be assigned, got [${assigned.map((k) => k.id).join(', ')}]`);
     assert.ok(assigned.some((k) => k.id === spareId), 'spare key must still be assignable');
     for (const k of assigned) {
@@ -276,7 +278,7 @@ try {
     assert.equal(await getKeyLease('gemini', LEASED_KEY), null, 'expected no live lease after release');
     const keys = await listRouterKeys('gemini', { unfiltered: true });
     assert.ok(keys.some((k) => k.key === LEASED_KEY), 'leased key must be listed again after release');
-    const assigned = await assignDistinctKeys(2);
+    const assigned = await assignDistinctKeys(2, parallelBuildLeaseHolder(), 'p9c-proof-owner');
     assert.ok(assigned.some((k) => k.id === leasedId), 'leased key must be assignable again after release');
     // Same release as check 4: assignDistinctKeys leases what it assigns.
     for (const k of assigned) {

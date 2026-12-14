@@ -223,7 +223,7 @@ const { startServer } = await import('../server.ts');
 const { initServerAuth } = await import('../server/auth.ts');
 await initServerAuth();
 await startServer();
-const authHeaders = { Authorization: `Bearer ${TEST_TOKEN}`, 'Content-Type': 'application/json' };
+const authHeaders: Record<string, string> = { Authorization: `Bearer ${TEST_TOKEN}`, 'Content-Type': 'application/json' };
 
 async function waitForHealth(): Promise<void> {
   for (let i = 0; i < 60; i++) {
@@ -239,6 +239,13 @@ await waitForHealth();
 console.log('[e2e] server healthy on', BASE);
 const pair = await realFetch(`${BASE}/api/auth/pair`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: TEST_TOKEN }) });
 assert.ok(pair.ok, `pairing with the test token must succeed, got ${String(pair.status)}`);
+// Carry the minted owner pairing cookie on every later call: env keys
+// and session ownership are owner-scoped, a cookie-less turn is a
+// visitor and its parallel coders cannot write the session files.
+const pairBody = asRecord(await pair.json(), 'pair response');
+assert.ok(asString(pairBody.pairingId), 'pair must return the pairing id');
+assert.equal(pairBody.isOwner, true, 'first pairing must claim owner');
+authHeaders.Cookie = `nexus_pair_id=${asString(pairBody.pairingId)}`;
 console.log('[e2e] paired with test token');
 
 // --- Helpers ------------------------------------------------------------------

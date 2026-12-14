@@ -54,7 +54,7 @@ delete process.env.FREE_LLM_API_KEY;
 // old .slice(0, 25) silently dropped. Names are synthetic (gemini-test-N)
 // so nothing here can be mistaken for a real model id.
 const stubModels = Array.from({ length: 30 }, (_, i) => ({
-  name: `models/gemini-test-${String(i + 1).padStart(2, '0')}`,
+  name: `models/gemini-test-${String(i + 1).padStart(2, '0')}-flash`,
   supportedGenerationMethods: ['generateContent'],
 }));
 // One paid + one retired entry mixed in: they must be dropped by the
@@ -91,8 +91,8 @@ ok('(a) fetchGeminiModels returns all 31 generateContent models (no slice)', () 
   // exclude (exclusion happens at ingestion in refreshCatalog); the
   // retired 1.5 entry is dropped by the generation filter.
   assert.equal(fetched.length, 31, `expected 31, got ${String(fetched.length)}`);
-  assert.ok(fetched.includes('gemini-test-26'), 'position 26 must survive');
-  assert.ok(fetched.includes('gemini-test-30'), 'position 30 must survive');
+  assert.ok(fetched.includes('gemini-test-26-flash'), 'position 26 must survive');
+  assert.ok(fetched.includes('gemini-test-30-flash'), 'position 30 must survive');
   assert.ok(!fetched.some((m) => m.includes('1.5')), 'retired 1.5 dropped by the generation filter');
 });
 
@@ -102,7 +102,7 @@ ok('(a) fetchLiveProviderModels returns all 30 stubbed models (argon excluded at
   // at ingestion); the proof's own refreshCatalog block below asserts
   // the same 30. R3 L5: the old 31 pin contradicted that block.
   assert.equal(live.length, 30, `expected 30, got ${String(live.length)}`);
-  assert.ok(live.some((m) => m.id === 'gemini-test-30'), 'position 30 must survive');
+  assert.ok(live.some((m) => m.id === 'gemini-test-30-flash'), 'position 30 must survive');
 });
 
 const counts = await refreshCatalog();

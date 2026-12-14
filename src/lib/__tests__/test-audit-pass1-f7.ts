@@ -41,10 +41,10 @@ check('trimMessagesToWindow caps model-only lists', () => {
 });
 
 // A13-L6/M7
-check('free tier status ignores limit fields', () => {
+check('free tier status parses limit fields', () => {
   assert.deepStrictEqual(
     parseFreeTierStatus({ freeTierAvailable: true, dailyLimit: 5 }),
-    { available: true },
+    { available: true, dailyLimit: 5 },
   );
 });
 check('setUseFreeLanes reports persistence failure', () => {

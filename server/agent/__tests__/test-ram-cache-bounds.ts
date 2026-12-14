@@ -248,11 +248,15 @@ await check('W4 picker fetch body capped, normal live list still served', async 
 });
 
 await check('W4 oauthStates count-capped on load + mint', async () => {
-  const state = await githubAuth.newOAuthState(null);
+  // Load capped the 1500 seeded states at the max; minting at the
+  // global cap refuses instead of evicting another flow (A28-M5).
+  await assert.rejects(githubAuth.newOAuthState('a'.repeat(32)), /busy|Too many/);
   assert.ok(
     githubAuth.oauthStateCountForTests() <= githubAuth.OAUTH_STATES_MAX_ENTRIES,
     `oauth states ${String(githubAuth.oauthStateCountForTests())} over cap`,
   );
+  assert.equal(await githubAuth.consumeOAuthState('seeded-state-0'), true, 'seeded state consumable');
+  const state = await githubAuth.newOAuthState('a'.repeat(32));
   assert.equal(await githubAuth.consumeOAuthState(state), true, 'freshly minted state still consumable');
 });
 
@@ -265,9 +269,10 @@ await check('W2/W4 legacy-adoption + throttle hard caps wired in server.ts', () 
     serverText.includes('legacyAdoptionAttemptedPairings.size > LEGACY_ADOPTION_ATTEMPTED_MAX_ENTRIES'),
     'legacy adoption set evicts past the cap',
   );
-  assert.ok(serverText.includes('THROTTLE_MAX_ENTRIES = 5000'), 'throttle hard-cap constant');
-  assert.ok(serverText.includes('capThrottleMap(pairThrottle,'), 'pair throttle hard-capped');
-  assert.ok(serverText.includes('capThrottleMap(map, new Set(keys))'), 'dual throttle maps hard-capped');
+  const guardsText = fs.readFileSync(path.join(repoRoot, 'server', 'agent', 'auditPass1Guards.ts'), 'utf-8');
+  assert.ok(guardsText.includes('constructor(maxEntries: number = 5000)'), 'throttle hard-cap constant');
+  assert.ok(serverText.includes('new SlidingWindowBuckets()'), 'throttles use bounded sliding-window buckets');
+  assert.ok(serverText.includes('buckets.check([`pair:${pairingId}`, ipKey], [max, max * 6]'), 'dual pairing+ip throttle wired');
 });
 
 if (failures.length) {
