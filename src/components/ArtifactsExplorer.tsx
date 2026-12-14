@@ -34,6 +34,7 @@ import { cn } from '../lib/utils';
 import { getFileExtension, renderHighlightedLine } from '../lib/codeSyntax';
 import type { CheckpointHistoryEntry } from '../lib/db';
 import { parseJsonSafe } from './SecretsModal';
+import { shouldRetrySynthesizedDir } from '../lib/previewOpen';
 
 export interface ExplorerProjectVersion {
   id: string;
@@ -247,7 +248,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
       return;
     }
     const contentToCopy = currentExportContent();
-    if (contentToCopy === null) { setExportNotice('This file has not loaded yet — wait for it to load before copying.'); return; }
+    if (contentToCopy === null) { setExportNotice('ফাইলটি এখনো লোড হয়নি — লোড হলে কপি করুন।'); return; }
     if (!navigator.clipboard?.writeText) { setExportNotice('ক্লিপবোর্ড পাওয়া যায়নি — ফাইল ডাউনলোড করে নিন।'); return; }
     try {
       await navigator.clipboard.writeText(contentToCopy);
@@ -269,6 +270,10 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
   const [wordWrap, setWordWrap] = useState(false);
 
   const [dirCache, setDirCache] = useState<Record<string, DirItem[] | undefined>>({});
+  const dirCacheRef = useRef(dirCache);
+  dirCacheRef.current = dirCache;
+  // Pass3 C26-H1: synthesized listing timestamps (retry throttle).
+  const synthesizedAtRef = useRef<Map<string, number>>(new Map());
   const [loadingDirs, setLoadingDirs] = useState<Record<string, boolean | undefined>>({});
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean | undefined>>({ [EXPLORER_PROJECTS_ROOT]: true });
   const [treeError, setTreeError] = useState<string | null>(null);
@@ -326,13 +331,14 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
     fetchGenRef.current += 1;
     setDirErrors({});
     setShowAllLines(false);
-    const defaultTab = normalizeRelPath(
-      currentSessionId ? `projects/${projectDirStem(currentSessionId)}/index.html` : 'projects/index.html'
-    );
-    setOpenTabs([defaultTab]);
+    const defaultTab = currentSessionId
+      ? normalizeRelPath(`projects/${projectDirStem(currentSessionId)}/index.html`)
+      : '';
+    setOpenTabs(defaultTab ? [defaultTab] : []);
     setExplorerScope('session');
     setDirCache({});
-    setExpandedDirs(currentSessionId ? { [`projects/${projectDirStem(currentSessionId)}`]: true } : { [EXPLORER_PROJECTS_ROOT]: true });
+    synthesizedAtRef.current.clear();
+    setExpandedDirs(currentSessionId ? { [`projects/${projectDirStem(currentSessionId)}`]: true } : {});
     setGlobMatches(null);
     setSearchQuery('');
     setTreeError(null);
@@ -364,12 +370,14 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
     });
   }, [selectedArtifact, explorerScope, currentSessionId]);
 
-  const synthesizedDirsRef = useRef<Set<string>>(new Set());
   const fetchDir = useCallback(async (dirPath: string, force = false) => {
     const key = dirPath === '' ? EXPLORER_PROJECTS_ROOT : normalizeRelPath(dirPath) || EXPLORER_PROJECTS_ROOT;
-    // Pass2 B26-L3: a synthesized (fallback) listing is not a
-    // confirmed cache — retry the server on revisit.
-    if (!force && key in dirCache && !synthesizedDirsRef.current.has(key)) return;
+    // Pass3 C26-H1: synthesized listings satisfy the cache until an
+    // explicit refresh / 30s retry interval — the old retry-on-revisit
+    // plus dirCache-in-deps was an unbounded request loop.
+    if (!force && key in dirCacheRef.current
+      && !shouldRetrySynthesizedDir(synthesizedAtRef.current.get(key), Date.now(), force)) return;
+    if (!currentSessionId) return; // Pass3 C26-M4
     const gen = fetchGenRef.current;
     const seq = (dirSeqRef.current[key] = (dirSeqRef.current[key] ?? 0) + 1);
     const isCurrent = (): boolean => fetchGenRef.current === gen && dirSeqRef.current[key] === seq;
@@ -392,7 +400,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
         }
       }
       if (synthesizedMap.size === 0) return false;
-      synthesizedDirsRef.current.add(key);
+      synthesizedAtRef.current.set(key, Date.now());
       setDirCache((prev) => ({ ...prev, [key]: sortDirItems(Array.from(synthesizedMap.values())) }));
       return true;
     };
@@ -401,6 +409,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ dirPath: key, explorer: true }),
+        signal: AbortSignal.timeout(20_000),
       });
       const data: unknown = await parseJsonSafe(res);
       if (!isCurrent()) return;
@@ -423,7 +432,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
           parsed.push({ name: rawItem.name, type: rawItem.type, path: normalizeRelPath(rawItem.path) });
         }
       }
-      synthesizedDirsRef.current.delete(key);
+      synthesizedAtRef.current.delete(key);
       setDirErrors((prev) => ({ ...prev, [key]: undefined }));
       setDirCache((prev) => ({ ...prev, [key]: sortDirItems(parsed) }));
     } catch {
@@ -435,7 +444,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
     } finally {
       if (isCurrent()) setLoadingDirs((prev) => ({ ...prev, [key]: false }));
     }
-  }, [dirCache, sessionDirPrefix, sessionFiles]);
+  }, [currentSessionId, sessionDirPrefix, sessionFiles]);
 
   // Load either only the active session folder (default) or the projects/
   // root when toggled — never the server working directory, so the site's
@@ -476,11 +485,19 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
       setSearchLoading(false);
       return;
     }
+    // Pass3 C26-L8: a query of only stripped chars must not become
+    // pattern '**' matching everything.
+    if (!q.replace(/[*?\\[\]{}/]/g, '').trim()) {
+      setGlobMatches([]);
+      setSearchLoading(false);
+      setSearchError('খুঁজতে অক্ষর লিখুন।');
+      return;
+    }
     let cancelled = false;
     const controller = new AbortController();
+    const searchTimeout = setTimeout(() => { controller.abort(); }, 20_000);
     setSearchLoading(true);
     const timer = setTimeout(() => {
-      // Pass2 B26-L2: filename substring only — no path/glob syntax.
       const safePattern = `*${q.slice(0, 100).replace(/[*?\\[\]{}/]/g, '')}*`;
       fetch('/api/tools/glob', {
         method: 'POST',
@@ -537,6 +554,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
       cancelled = true;
       controller.abort();
       clearTimeout(timer);
+      clearTimeout(searchTimeout);
     };
   }, [searchOpen, searchQuery, sessionFiles, explorerScope, sessionDirPrefix]);
 
@@ -549,6 +567,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
   };
 
   const handleOpenFile = (filePath: string) => {
+    if (!currentSessionId) return; // Pass3 C26-M4
     const normalized = normalizeRelPath(filePath);
     // Explorer scope: only the user's project files may be opened. The
     // tree/search can only yield projects/ paths, but a stale tab or a
@@ -574,6 +593,19 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
       }
       const nextTarget = nextTabs[Math.max(0, idx - 1)] || nextTabs[0];
       if (nextTarget) onSelectArtifact(nextTarget, { skipDirtyConfirm: true });
+      // Pass3 C26-L8: focus follows to the next tab, not body.
+      if (nextTarget) {
+        requestAnimationFrame(() => {
+          document.querySelector<HTMLElement>(`[data-tab-path="${CSS.escape(nextTarget)}"]`)?.focus();
+        });
+      }
+    } else {
+      const focusTarget = nextTabs[Math.min(idx, nextTabs.length - 1)];
+      if (focusTarget) {
+        requestAnimationFrame(() => {
+          document.querySelector<HTMLElement>(`[data-tab-path="${CSS.escape(focusTarget)}"]`)?.focus();
+        });
+      }
     }
     setOpenTabs(nextTabs);
   };
@@ -597,12 +629,14 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
   // the session index, and '' is a legitimately empty file.
   const currentExportContent = (): string | null => {
     if (isEditingArtifact) return editedArtifactContent;
-    if (artifactContent !== null) return artifactContent;
+    // Pass3 C26-M5: placeholders/errors are not the file.
+    if (artifactContent !== null) return artifactLoaded ? artifactContent : null;
     const sel = normalizeRelPath(selectedArtifact);
     const isSessionIndex = sessionDirPrefix !== null && sel === `${sessionDirPrefix}/index.html`;
     return isSessionIndex ? currentSessionHtml : null;
   };
   const handleDownloadCurrentFile = () => {
+    if (!currentSessionId) { setExportNotice('আগে একটি চ্যাট শুরু করুন।'); return; }
     // A26-H4: binary downloads come from disk, never decoded text.
     if (artifactBinary || isBinaryFileName(selectedArtifact)) {
       const a = document.createElement('a');
@@ -616,7 +650,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
     }
     const content = currentExportContent();
     if (content === null) {
-      setExportNotice('This file has not loaded yet — wait for it to load before downloading.');
+      setExportNotice('ফাইলটি এখনো লোড হয়নি — লোড হলে ডাউনলোড করুন।');
       return;
     }
     setExportNotice(null);
@@ -664,8 +698,12 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
     return count;
   }, [editedArtifactContent]);
 
-  const renderTreeNodes = (dirPath: string, depth: number): React.ReactNode => {
-    const items = dirCache[dirPath];
+  const renderTreeNodes = (dirPath: string, depth: number, visited: ReadonlySet<string> = new Set()): React.ReactNode => {
+    // Pass3 C26-L8: depth cap + cycle guard on server-supplied paths.
+    if (depth > 12 || visited.has(dirPath)) {
+      return <div className="py-1 text-[11px] text-slate-500" style={{ paddingLeft: `${String(depth * 14 + 24)}px` }}>…</div>;
+    }
+    const items = dirCache[dirPath]?.slice(0, 500);
     const isLoading = loadingDirs[dirPath] === true;
 
     if (isLoading && !items) {
@@ -720,7 +758,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
               )}
               <span className="truncate font-normal">{item.name}</span>
             </button>
-            {isOpen && <div>{renderTreeNodes(item.path, depth + 1)}</div>}
+            {isOpen && <div>{renderTreeNodes(item.path, depth + 1, new Set([...visited, dirPath]))}</div>}
           </div>
         );
       }
@@ -757,17 +795,30 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
     });
   };
 
+  // Pass3 C26-M4: no session = empty state only (no scope toggle,
+  // search, export, or other projects' filenames).
+  if (!currentSessionId) {
+    return (
+      <div className="flex-1 flex flex-col items-center justify-center h-full bg-[#18191b] text-slate-300 px-6 text-center gap-2">
+        <p className="text-sm font-semibold">এখনো কোনো সেশন নেই</p>
+        <p className="text-xs text-slate-400 leading-relaxed">চ্যাটে ওয়েবসাইট বা অ্যাপ বানাতে বলুন — তারপর এখানে শুধু এই সেশনের ফাইল দেখা যাবে।</p>
+      </div>
+    );
+  }
+
   return (
     <div className="flex-1 flex flex-col h-full bg-[#18191b] overflow-hidden text-slate-200">
       {/* Top IDE Bar matching Google AI Studio Code View */}
       <div className="h-11 border-b border-[#2a2b30] px-3 sm:px-4 bg-[#18191b] flex items-center justify-between gap-2 flex-shrink-0">
         <div className="flex items-center gap-1.5 min-w-0">
-          <div className="flex items-center bg-[#111214] p-0.5 rounded-lg border border-[#2a2b30]">
+          <div role="tablist" aria-label="Artifacts view" className="flex items-center bg-[#111214] p-0.5 rounded-lg border border-[#2a2b30]">
             <button
               type="button"
+              role="tab"
+              aria-selected={subView === 'code'}
               onClick={() => { setSubView('code'); }}
               className={cn(
-                'flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0',
+                'flex items-center gap-1.5 px-2.5 min-h-10 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0',
                 subView === 'code'
                   ? 'bg-[#2b2d33] text-white'
                   : 'text-slate-400 hover:text-slate-200'
@@ -778,9 +829,11 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={subView === 'history'}
               onClick={() => { setSubView('history'); }}
               className={cn(
-                'flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0',
+                'flex items-center gap-1.5 px-2.5 min-h-10 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0',
                 subView === 'history'
                   ? 'bg-[#2b2d33] text-white'
                   : 'text-slate-400 hover:text-slate-200'
@@ -929,7 +982,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                     setExplorerScope('session');
                   }}
                   className={cn(
-                    'flex-1 py-1 px-2 rounded-md text-[11px] font-medium transition-colors cursor-pointer truncate',
+                    'flex-1 min-h-10 px-2 rounded-md text-[11px] font-medium transition-colors cursor-pointer truncate',
                     explorerScope === 'session'
                       ? 'bg-[#2b2d33] text-white'
                       : 'text-slate-400 hover:text-slate-200 hover:bg-[#23252a]'
@@ -941,7 +994,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                   type="button"
                   onClick={() => { setExplorerScope('workspace'); }}
                   className={cn(
-                    'flex-1 py-1 px-2 rounded-md text-[11px] font-medium transition-colors cursor-pointer truncate',
+                    'flex-1 min-h-10 px-2 rounded-md text-[11px] font-medium transition-colors cursor-pointer truncate',
                     explorerScope === 'workspace'
                       ? 'bg-[#2b2d33] text-white'
                       : 'text-slate-400 hover:text-slate-200 hover:bg-[#23252a]'
@@ -1133,7 +1186,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                         id={`artifact-tab-${tabIdx}`}
                         aria-controls="artifact-panel"
                         aria-selected={isActive}
-                        tabIndex={isActive ? 0 : -1}
+                        tabIndex={isActive || (tabIdx === 0 && !openTabs.includes(normalizedSelected)) ? 0 : -1}
                         data-tab-path={tabPath}
                         onClick={() => { onSelectArtifact(tabPath); }}
                         onKeyDown={(e) => {
@@ -1364,7 +1417,8 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                     // A26-M8/L4: no wrap in edit mode (gutter alignment),
                     // visible focus ring.
                     'flex-1 py-3 px-3 bg-[#18191b] text-slate-200 font-mono text-xs leading-6 focus:outline-none focus:ring-1 focus:ring-indigo-500/60 resize-none overflow-auto',
-                    wordWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
+                    // Pass3 C26-L4: no wrap in edit (gutter alignment).
+                    'whitespace-pre'
                   )}
                 />
               </div>

@@ -206,6 +206,11 @@ export interface ChatAIOptions {
   onCancelled?: () => void;
   /** Pass2 B12-M2: stream_gap notice on the primary stream. */
   onStreamGap?: (reason: string) => void;
+  /** Pass3 C12-M4: turn id acked for this stream (attach path) — the
+   * snapshot resync may only adopt this turn, never any turn. */
+  expectedTurnId?: string;
+  /** Pass3 C12-M2: queued-wait ceiling override (tests). */
+  queuedWaitMaxMs?: number;
 }
 
 export interface TurnStreamCallbacks {
@@ -464,7 +469,7 @@ async function consumeTurnSseResponse(
       case 'image':
         if (typeof event.imageUrl === 'string') {
           latestImageUrl = event.imageUrl;
-          if (!imageUrls.includes(event.imageUrl)) imageUrls.push(event.imageUrl);
+          if (!imageUrls.includes(event.imageUrl) && imageUrls.length < 12) imageUrls.push(event.imageUrl);
         }
         callbacks.onUpdateText(accumulatedText, latestImageUrl, [...imageUrls]);
         break;
@@ -633,7 +638,9 @@ async function consumeTurnSseResponse(
         // cancelled-at-entry and direct paths send it with NO
         // preceding text event, and it was discarded (cancelled
         // turns vanished / settled as success, stale text shown).
-        if (typeof event.fullText === 'string' && event.fullText
+        // Pass3 C12-L6: '' is authoritative too (cleared/cancelled
+        // turn) — ignoring it left stale partial text on screen.
+        if (typeof event.fullText === 'string'
           && event.fullText !== accumulatedText) {
           accumulatedText = event.fullText;
           callbacks.onUpdateText(accumulatedText, latestImageUrl, [...imageUrls]);
@@ -663,13 +670,24 @@ async function consumeTurnSseResponse(
     if (done) break;
 
     buffer += decoder.decode(value, { stream: true });
+    // Pass3 C12-M5: cap the unparsed buffer — one malformed/huge
+    // event must not grow memory unboundedly on the phone.
+    if (buffer.length > 4_000_000) {
+      const capErr = new Error('সার্ভারের উত্তর অনেক বড় হয়ে গেছে — আবার যুক্ত হচ্ছি।') as TurnError;
+      capErr.isStreamBreak = true;
+      throw capErr;
+    }
     const parts = buffer.split('\n\n');
     buffer = parts.pop() || '';
 
     for (const part of parts) {
-      const line = part.trim();
-      if (!line.startsWith('data:')) continue;
-      const jsonStr = line.replace(/^data:\s*/, '');
+      // Pass3 C12-L6: multi-line data: events join every data: line
+      // (SSE spec) instead of dropping continuations.
+      const jsonStr = part.split('\n')
+        .filter((l) => l.startsWith('data:'))
+        .map((l) => l.replace(/^data:\s?/, ''))
+        .join('\n')
+        .trim();
       if (!jsonStr) continue;
 
       let event: SseEvent | null = null;
@@ -704,7 +722,10 @@ async function consumeTurnSseResponse(
   const tail = buffer.trim();
   if (!sawDone && tail.startsWith('data:')) {
     try {
-      const parsed: unknown = JSON.parse(tail.replace(/^data:\s*/, ''));
+      const parsed: unknown = JSON.parse(tail.split('\n')
+        .filter((l) => l.startsWith('data:'))
+        .map((l) => l.replace(/^data:\s?/, ''))
+        .join('\n'));
       if (isRecord(parsed)) {
         processEvent(parsed);
       }
@@ -718,25 +739,32 @@ async function consumeTurnSseResponse(
       // Pass2 B12-M8: Stop reaches the resync fetch too.
       const { snapshot } = await fetchTurnStatusDetailed(sessionId, options?.signal);
       if (!snapshot) return false;
-      // Pass2 B12-M7: only THIS turn's snapshot may resync this
-      // bubble — another tab's newer turn must not overwrite it.
-      if (streamTurnId && snapshot.turnId !== streamTurnId) return false;
+      // Pass2 B12-M7 + Pass3 C12-M4: only THIS turn's snapshot may
+      // resync this bubble. With no captured/acked turnId the
+      // snapshot's identity is unproven — adopt nothing (another
+      // tab's newer settled turn used to be adopted wholesale).
+      const knownTurnId = streamTurnId ?? options?.expectedTurnId ?? null;
+      if (!knownTurnId || snapshot.turnId !== knownTurnId) return false;
       const settled = snapshot.status !== 'running';
       // Adopt final text/preview only from a settled snapshot; a
       // still-running (stale) snapshot must not regress the text.
       if (settled && snapshot.committedText && snapshot.committedText !== accumulatedText) {
         accumulatedText = snapshot.committedText;
-        for (const u of snapshot.imageUrls ?? []) if (!imageUrls.includes(u)) imageUrls.push(u);
+        for (const u of snapshot.imageUrls ?? []) if (!imageUrls.includes(u) && imageUrls.length < 12) imageUrls.push(u);
         callbacks.onUpdateText(accumulatedText, snapshot.latestImageUrl ?? latestImageUrl, [...imageUrls]);
       } else if (settled && snapshot.latestImageUrl && snapshot.latestImageUrl !== latestImageUrl) {
         latestImageUrl = snapshot.latestImageUrl;
         callbacks.onUpdateText(accumulatedText, latestImageUrl, [...imageUrls]);
       }
-      for (const step of snapshot.actionSteps ?? []) callbacks.onActionStep?.(step);
-      for (const filePath of snapshot.modifiedFiles ?? []) {
-        callbacks.onFileModified?.({ filePath });
+      // Pass3 C12-M4: steps/files/key are settled-gated like
+      // text/preview — a still-running snapshot must not replay them.
+      if (settled) {
+        for (const step of snapshot.actionSteps ?? []) callbacks.onActionStep?.(step);
+        for (const filePath of snapshot.modifiedFiles ?? []) {
+          callbacks.onFileModified?.({ filePath });
+        }
+        if (snapshot.keyInfo) callbacks.onKeyInfo?.(snapshot.keyInfo);
       }
-      if (snapshot.keyInfo) callbacks.onKeyInfo?.(snapshot.keyInfo);
       if (settled && snapshot.previewUrl) {
         callbacks.onPreviewReady(snapshot.previewUrl, undefined, sessionId);
       }
@@ -762,8 +790,8 @@ async function consumeTurnSseResponse(
   }
 }
 
-export async function fetchTurnStatus(sessionId: string): Promise<TurnStatusSnapshot | null> {
-  return (await fetchTurnStatusDetailed(sessionId)).snapshot;
+export async function fetchTurnStatus(sessionId: string, signal?: AbortSignal): Promise<TurnStatusSnapshot | null> {
+  return (await fetchTurnStatusDetailed(sessionId, signal)).snapshot;
 }
 
 /**
@@ -835,7 +863,10 @@ export function parseTurnStatusSnapshot(value: unknown): TurnStatusSnapshot | nu
     if (typeof value.keyInfo.model === 'string') keyInfo.model = value.keyInfo.model;
     if (typeof value.keyInfo.provider === 'string') keyInfo.provider = value.keyInfo.provider;
     if (typeof value.keyInfo.isCustomKey === 'boolean') keyInfo.isCustomKey = value.keyInfo.isCustomKey;
-    snapshot.keyInfo = keyInfo;
+    // Pass3 C12-L1: an empty key object stamps a blank badge (live
+    // arm already drops it — mirror here).
+    if ([keyInfo.keyId, keyInfo.keyName, keyInfo.model, keyInfo.provider]
+      .some((v) => typeof v === 'string' && v)) snapshot.keyInfo = keyInfo;
   }
   if (Array.isArray(value.teamStatuses)) {
     snapshot.teamStatuses = value.teamStatuses
@@ -862,7 +893,11 @@ export function parseTurnStatusSnapshot(value: unknown): TurnStatusSnapshot | nu
         ...(typeof row.is_multi_select === 'boolean' ? { is_multi_select: row.is_multi_select } : {}),
       });
     }
-    snapshot.pendingQuestion = { questionId: value.pendingQuestion.questionId, questions };
+    // Pass3 C12-L1: no surviving questions = no modal with nothing
+    // to pick.
+    if (questions.length > 0) {
+      snapshot.pendingQuestion = { questionId: value.pendingQuestion.questionId, questions };
+    }
   }
   if ('usage' in value) snapshot.usage = value.usage;
   const doneFiles = asStringArray(value.doneFiles);
@@ -932,7 +967,18 @@ export async function attachToRunningTurn(
   // B04-H3: a queued turn answers 202 — poll status until it registers
   // or settles (the server queue deadline settles it eventually), then
   // attach to the stream for replay/live events.
+  // Pass3 C12-M2: hard client ceiling (15 min) + hidden-tab backoff —
+  // a stuck queue used to poll every 2s forever, keeping Render awake
+  // from a forgotten tab and never settling isLoading.
+  const queuedDeadline = Date.now() + (options?.queuedWaitMaxMs ?? 15 * 60_000);
+  const queuedWaitExpired = (): boolean => Date.now() > queuedDeadline;
+  const throwQueuedTimeout = (): never => {
+    const err = new Error('কাজটি অনেকক্ষণ সারিতে আটকে আছে — আবার চেষ্টা করুন।') as TurnError;
+    err.isStreamBreak = true;
+    throw err;
+  };
   for (;;) {
+    if (queuedWaitExpired()) throwQueuedTimeout();
     const idToken = await getFreshGoogleIdToken();
     // A12-M7: bound time-to-headers (the body watchdog only covers
     // reads once headers arrive).
@@ -950,8 +996,11 @@ export async function attachToRunningTurn(
     // Poll until no longer queued (registered or settled), then loop
     // to attach. AbortSignal breaks the sleep promptly on Stop.
     for (;;) {
-      await sleepWithSignal(2000, options?.signal);
-      const snap = await fetchTurnStatus(sessionId).catch(() => null);
+      if (queuedWaitExpired()) throwQueuedTimeout();
+      const hidden = typeof document !== 'undefined' && document.hidden;
+      await sleepWithSignal(hidden ? 30_000 : 2000, options?.signal);
+      // Pass3 C12-M2: Stop reaches the status fetch too (was a 20s wait).
+      const snap = await fetchTurnStatus(sessionId, options?.signal).catch(() => null);
       const detached = snap?.detachedJob;
       if (!snap || snap.status !== 'running' || !detached?.queued) break;
     }

@@ -56,6 +56,7 @@ import {
   turnStatusPollDelayMs,
   type SettledTurnOutcome,
   type TurnProgressEvent,
+  shouldApplyPendingText,
 } from './lib/streamReattach';
 import { speakReply, stopSpeaking, useSpeaking, sanitizeForSpeech } from './components/voiceTtsPlayer';
 
@@ -205,7 +206,7 @@ import {
   parseProjectFiles,
   isSafeSessionId,
 } from './lib/cloudSessionSync';
-import { openPreviewInNewTab, isSafeSessionPreviewUrl, withCacheBuster } from './lib/previewOpen';
+import { openPreviewInNewTab, isSafeSessionPreviewUrl, withCacheBuster, appendCacheBuster } from './lib/previewOpen';
 
 const STARTER_PROMPTS = [
   {
@@ -598,8 +599,24 @@ return (
 });
 
 export default function App() {
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [messages, setMessagesState] = useState<ChatMessage[]>([]);
+  // Pass3 C12-L7: mirror so flush/finalize compute outside setMessages
+  // updaters (side effects inside updaters double-fire in StrictMode).
+  // The wrapper keeps the mirror exact even for batched functional
+  // updates that have not rendered yet (error bubble + finalize).
+  const messagesRef = useRef<ChatMessage[]>([]);
+  const setMessages: React.Dispatch<React.SetStateAction<ChatMessage[]>> = (updater) => {
+    const next = typeof updater === 'function'
+      ? (updater as (prev: ChatMessage[]) => ChatMessage[])(messagesRef.current)
+      : updater;
+    messagesRef.current = next;
+    setMessagesState(next);
+  };
   const [input, setInput] = useState<string>(() => loadDraftFor(null));
+  const inputRef = useRef(input);
+  inputRef.current = input;
+  // Pass3 C12-M3: one draft-write suppression for account-scope reloads.
+  const suppressDraftWriteRef = useRef(false);
   // Voice calling Slice A — spoken replies.
   // `speaking` is the shared player's live state (useSpeaking subscribes
   // to the module store). `speakingMessageIndex` marks which bubble's
@@ -890,6 +907,23 @@ export default function App() {
   // resolves after a newer switch (or a New Chat) must not apply its
   // stale session's messages/HTML to the now-current session.
   const sessionSelectSeqRef = useRef(0);
+  // Pass3 C12-L7: expanding history in one chat must not make every
+  // later long chat render 300 rows.
+  useEffect(() => { setVisibleMessageCount(60); }, [currentSessionId]);
+  // Pass3 C12-M3: account change reloads the composer draft under the
+  // NEW account scope — the previous account's draft must neither stay
+  // visible nor be adopted by the next keystroke's write.
+  const draftScopeUidRef = useRef<string | null | undefined>(undefined);
+  useEffect(() => {
+    const uid = googleAuth.user?.uid ?? null;
+    const prev = draftScopeUidRef.current;
+    draftScopeUidRef.current = uid;
+    if (prev === uid) return;
+    if (prev === undefined && uid === null) return; // initial anon load
+    const loaded = loadDraftFor(currentSessionIdRef.current);
+    if (loaded !== inputRef.current) suppressDraftWriteRef.current = true;
+    setInput(loaded);
+  }, [googleAuth.user?.uid]);
   // Persisted project files snapshot for the active session (code files,
   // packages, entry point). Cached per session so switching chats
   // retains complete project source and disk rehydration is immediate.
@@ -1223,6 +1257,8 @@ export default function App() {
   const modifiedFilesRef = useRef<string[]>([]);
   const executionDurationRef = useRef<number>(0);
   const [pendingQuestion, setPendingQuestion] = useState<PendingQuestionPrompt | null>(null);
+  const pendingQuestionRef = useRef<PendingQuestionPrompt | null>(null);
+  pendingQuestionRef.current = pendingQuestion;
   const [isSubmittingAnswer, setIsSubmittingAnswer] = useState(false);
   // C-LOW-19: submit/skip failure message — the modal stays OPEN with
   // this error instead of closing and losing the user's answers.
@@ -1230,6 +1266,7 @@ export default function App() {
 
   const handleSubmitQuestionAnswers = async (answers: Record<string, string[]>, notes: string) => {
     if (!pendingQuestion) return;
+    const questionId = pendingQuestion.questionId;
     setIsSubmittingAnswer(true);
     setQuestionSubmitError(null);
     try {
@@ -1248,10 +1285,12 @@ export default function App() {
       // Success only: the modal closes. On failure the modal stays open
       // (C-LOW-19) with the error below — never clear pendingQuestion in
       // finally on failure.
-      setPendingQuestion(null);
+      // Pass3 C12-L4: only clear THIS question — a newer session's
+      // question must survive this submit landing late.
+      setPendingQuestion((cur) => (cur?.questionId === questionId ? null : cur));
     } catch (err) {
       console.warn('Failed to submit answer-question response:', err);
-      setQuestionSubmitError('উত্তর পাঠানো যায়নি — আবার চেষ্টা করুন। (Could not send your answers — please try again.)');
+      if (pendingQuestionRef.current?.questionId === questionId) setQuestionSubmitError('উত্তর পাঠানো যায়নি — আবার চেষ্টা করুন। (Could not send your answers — please try again.)');
     } finally {
       setIsSubmittingAnswer(false);
     }
@@ -1259,6 +1298,7 @@ export default function App() {
 
   const handleSkipQuestion = async () => {
     if (!pendingQuestion) return;
+    const questionId = pendingQuestion.questionId;
     setIsSubmittingAnswer(true);
     setQuestionSubmitError(null);
     try {
@@ -1273,10 +1313,12 @@ export default function App() {
         }),
       });
       if (!res.ok) throw new Error(`Server returned HTTP ${String(res.status)}`);
-      setPendingQuestion(null);
+      // Pass3 C12-L4: only clear THIS question — a newer session's
+      // question must survive this submit landing late.
+      setPendingQuestion((cur) => (cur?.questionId === questionId ? null : cur));
     } catch (err) {
       console.warn('Failed to skip question:', err);
-      setQuestionSubmitError('Skip করা যায়নি — আবার চেষ্টা করুন। (Could not skip — please try again.)');
+      if (pendingQuestionRef.current?.questionId === questionId) setQuestionSubmitError('Skip করা যায়নি — আবার চেষ্টা করুন। (Could not skip — please try again.)');
     } finally {
       setIsSubmittingAnswer(false);
     }
@@ -1295,6 +1337,8 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    // Pass3 C12-M3: the account-scope reload is not a user edit.
+    if (suppressDraftWriteRef.current) { suppressDraftWriteRef.current = false; return; }
     if (pendingAckDraftRef.current !== null && !input) return;
     try {
       const key = draftKeyFor(currentSessionIdRef.current);
@@ -1525,17 +1569,17 @@ export default function App() {
         // browser's local keys POST into the signed-in account's pool.
         const signedInNow = (): boolean => googleAuthUserRef.current !== null;
         try {
-          const meRes = await fetch('/api/auth/me', { credentials: 'include' });
+          const meRes = await fetch('/api/auth/me', { credentials: 'include', signal: AbortSignal.timeout(15_000) });
           if (signedInNow()) return;
           const me = meRes.ok ? ((await meRes.json()) as { pairingId?: string | null }) : null;
           if (signedInNow()) return;
           if (!me?.pairingId) {
-            const cfgRes = await fetch('/api/google/config', { credentials: 'include' });
+            const cfgRes = await fetch('/api/google/config', { credentials: 'include', signal: AbortSignal.timeout(15_000) });
             if (signedInNow()) return;
             const cfg = cfgRes.ok ? ((await cfgRes.json()) as { configured?: boolean }) : null;
             if (signedInNow()) return;
             if (cfg && cfg.configured === false) {
-              await fetch('/api/auth/local-session', { method: 'POST', credentials: 'include' });
+              await fetch('/api/auth/local-session', { method: 'POST', credentials: 'include', signal: AbortSignal.timeout(15_000) });
               if (signedInNow()) return;
             }
           }
@@ -1857,6 +1901,7 @@ export default function App() {
     // CLI-M2: Stop settles the strip immediately (the turn's finally
     // settles it again on the same values — idempotent).
     settleTeamStatuses(true);
+    const stopSessionId = currentSessionId;
     if (currentSessionId) {
       void fetch('/api/gemini/cancel', {
         method: 'POST',
@@ -1869,14 +1914,14 @@ export default function App() {
       }).then((res) => {
         if (!res.ok) setError('সার্ভারে কাজ থামানো নিশ্চিত করা যায়নি — কাজটি চলতে পারে।');
       }).catch(() => {
-        setError('সার্ভারে কাজ থামানো নিশ্চিত করা যায়নি — কাজটি চলতে পারে।');
+        if (currentSessionIdRef.current === stopSessionId) setError('সার্ভারে কাজ থামানো নিশ্চিত করা যায়নি — কাজটি চলতে পারে।');
       });
     }
     const job = runningJobRef.current;
     if (job) {
       void fetch(`/api/jobs/${job.id}/cancel`, { method: 'POST', signal: AbortSignal.timeout(15_000) })
-        .then((res) => { if (!res.ok) setError('ব্যাকগ্রাউন্ড জব থামানো নিশ্চিত করা যায়নি।'); })
-        .catch(() => { setError('ব্যাকগ্রাউন্ড জব থামানো নিশ্চিত করা যায়নি।'); });
+        .then((res) => { if (!res.ok && currentSessionIdRef.current === job.sessionId) setError('ব্যাকগ্রাউন্ড জব থামানো নিশ্চিত করা যায়নি।'); })
+        .catch(() => { if (currentSessionIdRef.current === job.sessionId) setError('ব্যাকগ্রাউন্ড জব থামানো নিশ্চিত করা যায়নি।'); });
       // Do NOT clear runningJob here: the poll clears it only once the
       // server reports the job done/failed, so the Stop button stays a
       // Stop button (and no new turn starts) until the work has actually
@@ -2081,46 +2126,51 @@ export default function App() {
   // and voice turns (VoiceCall's onPreviewReady): a spoken build must
   // open its preview exactly like the same typed build.
   const handlePreviewReady = (url: string, html?: string, sessId?: string) => {
-    if (html) {
-      setCurrentSessionHtml(html);
-    }
-    const targetUrl = url.startsWith('/') ? url : `/${url}`;
-    setPreviewUrl(withCacheBuster(`${window.location.origin}${targetUrl}`, Date.now()));
-    // Same record as handleSend's recordModifiedFile: track the preview
-    // file in the modified-files list.
-    const clean = targetUrl.replace(/^\/+/, '').trim();
-    if (clean && !modifiedFilesRef.current.includes(clean)) {
-      const next = [...modifiedFilesRef.current, clean];
-      modifiedFilesRef.current = next;
-      setModifiedFiles(next);
-    }
-    setShowCodePreview(true);
-    setPreviewKey(k => k + 1);
-
+    // Pass3 C12-M1: validate like stored records do — a cross-session
+    // or arbitrary same-origin path must never render/persist as this
+    // session's preview, and a detached turn's late event must not
+    // hijack the switched-to chat's preview UI.
     const sid = sessId || currentSessionIdRef.current;
-    if (sid) {
-      // R2-P2-S24-L1: ordered — fires during a running turn and must
-      // not regress the stored turn by landing after finalize.
-      void saveSessionOrdered(sid, async () => {
-        const sess = await getSession(sid);
-        if (sess) {
-          await saveSession({
-            ...sess,
-            generatedHtml: html || sess.generatedHtml,
-            previewUrl: targetUrl,
-            updatedAt: Date.now()
-          });
-        }
-      });
+    if (!sid) return;
+    const candidate = /^https?:\/\//i.test(url) ? url : `/${url.replace(/^\/+/, '')}`;
+    const targetUrl = isSafeSessionPreviewUrl(candidate, sid, window.location.origin)
+      ? new URL(candidate, window.location.origin).pathname
+      : `/projects/${projectDirStem(sid)}/index.html`; // Pass3 merge: stem path (C22-M9)
+    const isCurrent = sid === currentSessionIdRef.current;
+    if (isCurrent) {
+      if (html) setCurrentSessionHtml(html);
+      // Pass3 C12-L3: cache-buster respects existing query/fragment.
+      setPreviewUrl(appendCacheBuster(`${window.location.origin}${targetUrl}`, 't', Date.now()));
+      const clean = targetUrl.replace(/^\/+/, '').trim();
+      if (clean && !modifiedFilesRef.current.includes(clean)) {
+        const next = [...modifiedFilesRef.current.slice(-119), clean];
+        modifiedFilesRef.current = next;
+        setModifiedFiles(next);
+      }
+      setShowCodePreview(true);
+      setPreviewKey(k => k + 1);
     }
+    // Persist under the OWNING session (detached turns included),
+    // only the validated path.
+    void saveSessionOrdered(sid, async () => {
+      const sess = await getSession(sid);
+      if (sess) {
+        await saveSession({
+          ...sess,
+          generatedHtml: html || sess.generatedHtml,
+          previewUrl: targetUrl,
+          updatedAt: Date.now()
+        });
+      }
+    });
   };
-
   const upsertActionStep = (step: ActionStep) => {
     const current = actionStepsRef.current;
     const idx = current.findIndex(s => s.id === step.id);
-    const next = idx >= 0
+    // Pass3 C12-M5: cap live lists like activityLogs (120).
+    const next = (idx >= 0
       ? current.map((s, i) => (i === idx ? { ...s, ...step } : s))
-      : [...current, step];
+      : [...current, step]).slice(-120);
     actionStepsRef.current = next;
     setActionSteps(next);
   };
@@ -2129,7 +2179,7 @@ export default function App() {
     const clean = filePath.replace(/^\/+/, '').trim();
     if (!clean) return;
     if (!modifiedFilesRef.current.includes(clean)) {
-      const next = [...modifiedFilesRef.current, clean];
+      const next = [...modifiedFilesRef.current.slice(-119), clean];
       modifiedFilesRef.current = next;
       setModifiedFiles(next);
     }
@@ -2149,56 +2199,61 @@ export default function App() {
   // flushed before finalize/error handling reads the messages.
   const pendingTextRef = useRef<{ sessionId: string; text: string; imageUrl?: string; imageUrls?: string[] } | null>(null);
   const pendingTextTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearPendingText = (): void => {
+    pendingTextRef.current = null;
+    if (pendingTextTimerRef.current) {
+      clearTimeout(pendingTextTimerRef.current);
+      pendingTextTimerRef.current = null;
+    }
+  };
   const flushPendingText = (): void => {
-  const pending = pendingTextRef.current;
+    const pending = pendingTextRef.current;
     if (!pending) return;
     pendingTextRef.current = null;
     const { text, imageUrl, imageUrls } = pending;
     const sessionId = pending.sessionId;
-    setMessages(prev => {
-      const last = prev.at(-1);
-      let updated: ChatMessage[];
-      if (last?.role === 'model' && !last.isFinished) {
-        updated = [...prev.slice(0, -1), {
-          ...last,
-          parts: [{ text }],
-          imageUrl: imageUrl || last.imageUrl,
-          imageUrls: imageUrls?.length ? imageUrls : last.imageUrls,
-          actionSteps: actionStepsRef.current,
-          modifiedFiles: modifiedFilesRef.current,
-        }];
-      } else {
-        updated = [...prev, {
-          role: 'model',
-          parts: [{ text }],
-          imageUrl,
-          imageUrls,
-          // A12-M11: stamp key info that arrived before the bubble.
-          keyInfo: pendingKeyInfoRef.current ?? undefined,
-          actionSteps: actionStepsRef.current,
-          modifiedFiles: modifiedFilesRef.current,
-          isFinished: false,
-        }];
-      }
-      // A12-M9: throttle chunk persistence (coalescing queue already
-      // dedupes; this bounds enqueue churn on a 4GB phone).
-      const nowMs = Date.now();
-      if (sessionId && nowMs - lastChunkSaveAtRef.current >= 400) {
-        lastChunkSaveAtRef.current = nowMs;
-        // R2-P1-S24-L3: ordered — a slow chunk save must never land
-        // after the turn-end save and regress the stored turn.
-        // R2-P2-S24-M5: coalesced — only the newest pending chunk
-        // snapshot is kept, so the queue cannot grow unboundedly
-        // behind a slow IndexedDB on a low-end phone.
-        void saveSessionOrdered(sessionId, async () => {
-          const sess = await getSession(sessionId);
-          if (sess) {
-            await saveSession({ ...sess, messages: updated, updatedAt: Date.now() });
-          }
-        }, { coalesceKey: 'chunk' });
-      }
-      return updated;
-    });
+    // Pass3 C12-H1: detached turn (switch/New Chat mid-stream) — its
+    // buffered text must not land in the now-visible chat, and that
+    // chat's messages must never chunk-save into the old session.
+    if (!shouldApplyPendingText(sessionId, currentSessionIdRef.current)) return;
+    // Pass3 C12-L7: compute outside the updater; save side effect
+    // runs once, not per StrictMode updater invocation.
+    const prev = messagesRef.current;
+    const last = prev.at(-1);
+    let updated: ChatMessage[];
+    if (last?.role === 'model' && !last.isFinished) {
+      updated = [...prev.slice(0, -1), {
+        ...last,
+        parts: [{ text }],
+        imageUrl: imageUrl || last.imageUrl,
+        imageUrls: imageUrls?.length ? imageUrls.slice(-12) : last.imageUrls,
+        actionSteps: actionStepsRef.current,
+        modifiedFiles: modifiedFilesRef.current,
+      }];
+    } else {
+      updated = [...prev, {
+        role: 'model',
+        parts: [{ text }],
+        imageUrl,
+        imageUrls: imageUrls?.slice(-12),
+        keyInfo: pendingKeyInfoRef.current ?? undefined,
+        actionSteps: actionStepsRef.current,
+        modifiedFiles: modifiedFilesRef.current,
+        isFinished: false,
+      }];
+    }
+    messagesRef.current = updated;
+    setMessages(updated);
+    const nowMs = Date.now();
+    if (sessionId && nowMs - lastChunkSaveAtRef.current >= 400) {
+      lastChunkSaveAtRef.current = nowMs;
+      void saveSessionOrdered(sessionId, async () => {
+        const sess = await getSession(sessionId);
+        if (sess) {
+          await saveSession({ ...sess, messages: updated, updatedAt: Date.now() });
+        }
+      }, { coalesceKey: 'chunk' });
+    }
   };
   const createTurnStreamHandlers = (sessionId: string) => ({
     onCancelled: () => {
@@ -2402,7 +2457,11 @@ export default function App() {
         if (userStoppedRef.current || isPageUnloadingRef.current) return;
         attempt += 1;
         await new Promise<void>((resolve) => {
-          setTimeout(resolve, turnStatusPollDelayMs(attempt));
+          // Pass3 C12-M2: hidden tabs poll at most once a minute.
+          const delay = document.hidden
+            ? Math.max(60_000, turnStatusPollDelayMs(attempt))
+            : turnStatusPollDelayMs(attempt);
+          setTimeout(resolve, delay);
         });
         if (gen !== statusPollGenRef.current) return;
         if (sessionId !== currentSessionIdRef.current) return;
@@ -2742,11 +2801,17 @@ export default function App() {
     // it unfinished while a re-attach is pending; the re-attached
     // stream's own turn end finalizes it. No timer => normal finish.
     const reattachPending = streamBreakReattachTimerRef.current !== null;
-    setMessages(prev => {
-      const last = prev.at(-1);
+    // Pass3 C12-L7: compute final messages outside updaters; the
+    // save/merge side effects run exactly once. A detached/foreign
+    // session's finalize must not rewrite the visible chat either
+    // (C12-H1 family) — storage merge still runs for it below.
+    const isCurrentSession = Boolean(sessionId) && sessionId === currentSessionIdRef.current;
+    let finalMsgs = messagesRef.current;
+    if (isCurrentSession) {
+      const last = finalMsgs.at(-1);
       if (last && last.role === 'model') {
-        return [
-          ...prev.slice(0, -1),
+        finalMsgs = [
+          ...finalMsgs.slice(0, -1),
           {
             ...last,
             keyInfo: last.keyInfo ?? pendingKeyInfoRef.current ?? undefined,
@@ -2756,49 +2821,33 @@ export default function App() {
             isFinished: reattachPending ? last.isFinished : true,
           },
         ];
+        messagesRef.current = finalMsgs;
+        setMessages(finalMsgs);
       }
-      return prev;
-    });
-    if (sessionId && sessionId === currentSessionIdRef.current) {
-      setMessages(finalMsgs => {
-        const extractedHtml = extractHtmlFromChatMessages(finalMsgs);
-        if (extractedHtml) {
-          setCurrentSessionHtml(extractedHtml);
+    }
+    if (sessionId && isCurrentSession) {
+      const extractedHtml = extractHtmlFromChatMessages(finalMsgs);
+      if (extractedHtml) {
+        setCurrentSessionHtml(extractedHtml);
+      }
+      void saveSessionOrdered(sessionId, async () => {
+        const sess = await getSession(sessionId);
+        if (sess) {
+          await saveSession({
+            ...sess,
+            messages: finalMsgs,
+            generatedHtml: extractedHtml || sess.generatedHtml,
+            modifiedFiles: finalFiles,
+            actionSteps: settledSteps,
+            updatedAt: Date.now(),
+          });
         }
-        // R2-P1-S24-L3: ordered — the turn-end save runs after every
-        // in-flight chunk save for this session. R2-P2-S24-M5: it
-        // supersedes still-queued chunk saves (their snapshots are
-        // subsets of the final state) instead of waiting behind them.
-        void saveSessionOrdered(sessionId, async () => {
-          const sess = await getSession(sessionId);
-          if (sess) {
-            await saveSession({
-              ...sess,
-              messages: finalMsgs,
-              generatedHtml: extractedHtml || sess.generatedHtml,
-              // Slice-24 M4: persist the session-level lists too, so a
-              // reload keeps them (plain-HTML builds never fire
-              // handleProjectFilesChange, the only previous writer).
-              modifiedFiles: finalFiles,
-              actionSteps: settledSteps,
-              updatedAt: Date.now(),
-            });
-          }
-        }, { supersedeCoalesced: true });
-        // R2-P1-S24-L1 + R2-P2-S24-M1: a cloud pull deferred
-        // mid-turn merges now, enqueued in the same updater AFTER
-        // the turn-end save above so it reads the just-saved local
-        // history (enqueuing it outside the updater could jump ahead
-        // of this save: updaters run at re-render).
-        enqueueDeferredCloudPullMerge(sessionId, { consume: true });
-        return finalMsgs;
-      });
+      }, { supersedeCoalesced: true });
+      enqueueDeferredCloudPullMerge(sessionId, { consume: true });
     } else if (sessionId) {
-      // Turn ended for a non-current session: merge into storage.
       enqueueDeferredCloudPullMerge(sessionId, { consume: true });
     }
   };
-
   // R2-P1-S24-M1: reload-time / select-time re-attach with retry. The
   // initial load and handleSelectSession used to fire one fetchTurnStatus
   // and give up on a null — Render waking from sleep or a transient drop
@@ -3087,6 +3136,7 @@ export default function App() {
         progressCallbacks,
         {
           signal: attachController.signal,
+          expectedTurnId: snapshot.turnId,
           onTurnStarted: (info) => {
             currentTurnIdRef.current = info.turnId;
           },
@@ -3581,10 +3631,15 @@ export default function App() {
           const deployedHtml = asString(body.deployedHtml);
           if (deployedHtml) html = deployedHtml;
           const previewUrlValue = asString(body.previewUrl);
+          // Pass3 C12-L3: same session-path validation as everywhere
+          // else — any http... string used to become the iframe src.
           if (previewUrlValue) {
-            previewTarget = previewUrlValue.startsWith('http')
+            const candidate = /^https?:\/\//i.test(previewUrlValue)
               ? previewUrlValue
-              : `${window.location.origin}${previewUrlValue.startsWith('/') ? '' : '/'}${previewUrlValue}`;
+              : `/${previewUrlValue.replace(/^\/+/, '')}`;
+            if (isSafeSessionPreviewUrl(candidate, sessionId, window.location.origin)) {
+              previewTarget = `${window.location.origin}${new URL(candidate, window.location.origin).pathname}`;
+            }
           }
         }
       }
@@ -3642,7 +3697,7 @@ export default function App() {
     // Cache-bust http(s) previews only — a blob: URL must stay untouched.
     setPreviewUrl(previewTarget.startsWith('blob:')
       ? previewTarget
-      : `${previewTarget}${previewTarget.includes('?') ? '&' : '?'}t=${String(Date.now())}`);
+      : appendCacheBuster(previewTarget, 't', Date.now()));
     // Slice-24 M1: keep the ref in sync with the state — the old
     // state-only update was silently dropped by the next
     // recordModifiedFile, which rebuilds from the stale ref.
@@ -3756,6 +3811,7 @@ export default function App() {
     }
     reattachPendingRef.current = false;
     turnSettledRef.current = null;
+    clearPendingText(); // Pass3 C12-H1
     // CLI-M6: hide the preview in the fallback branch too — a new chat
     // starts with no site, and the fallback iframe used to render the
     // shared /projects/index.html build in an empty chat.
@@ -3863,6 +3919,7 @@ export default function App() {
     }
     reattachPendingRef.current = false;
     turnSettledRef.current = null;
+    clearPendingText(); // Pass3 C12-H1
     // R2-P1-S24-L5: the previous session's template fallback blob URL
     // must not outlive the switch.
     revokeTemplateBlobUrl();
@@ -5249,7 +5306,7 @@ export default function App() {
               </div>
 
               {/* Viewport & Action Controls — scrollable, Close pinned after */}
-              <div className="flex items-center gap-1 sm:gap-1.5 min-w-0 overflow-x-auto [scrollbar-width:thin] [mask-image:linear-gradient(to_right,black_calc(100%-24px),transparent)]">
+              <div className="flex items-center gap-1 sm:gap-1.5 min-w-0 overflow-x-auto [scrollbar-width:thin] [&>*]:shrink-0">
                 {/* STEP 13 (P1): cached-build label + "rebuild anyway" — shown
                     only when the last build was served from the build cache
                     (zero model calls). */}
@@ -5385,14 +5442,14 @@ export default function App() {
                     // same-origin blob / raw disk URL — it would run
                     // with full app-origin access. The wrapper embeds
                     // it in an opaque-origin sandboxed iframe.
-                    if (currentSessionHtml) {
-                      openPreviewInNewTab({ html: currentSessionHtml });
-                    } else if (currentSessionId) {
-                      const target = isSafeSessionPreviewUrl(previewUrl, currentSessionId, window.location.origin)
-                        ? previewUrl
-                        : `/projects/${projectDirStem(currentSessionId)}/index.html`;
-                      openPreviewInNewTab({ url: target });
-                    }
+                    const opened = currentSessionHtml
+                      ? openPreviewInNewTab({ html: currentSessionHtml })
+                      : currentSessionId
+                        ? openPreviewInNewTab({ url: isSafeSessionPreviewUrl(previewUrl, currentSessionId, window.location.origin)
+                            ? previewUrl
+                            : `/projects/${projectDirStem(currentSessionId)}/index.html` })
+                        : false;
+                    if (!opened) setError('নতুন ট্যাব খোলা যায়নি — ব্রাউজার পপআপ আটকে দিয়েছে, অনুমতি দিয়ে আবার চেষ্টা করুন।');
                   }}
                   className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-all"
                   title="Open Website in New Tab (নতুন ট্যাবে খুলুন)"
@@ -5486,7 +5543,7 @@ export default function App() {
                   </pre>
                 </div>
               ) : previewDevice === 'mobile' && !isSplitPreviewFullscreen ? (
-                <div className="w-[375px] max-w-full m-auto h-[720px] rounded-[38px] border-[8px] border-slate-700 bg-white shadow-2xl flex flex-col overflow-hidden relative shrink-0">
+                <div className="w-[375px] max-w-full m-auto h-[min(720px,calc(100dvh-8rem))] rounded-[38px] border-[8px] border-slate-700 bg-white shadow-2xl flex flex-col overflow-hidden relative shrink-0">
                   {/* Phone Speaker Notch */}
                   <div className="absolute top-0 left-1/2 -translate-x-1/2 w-32 h-5 bg-slate-700 rounded-b-xl z-30 flex items-center justify-center">
                     <div className="w-12 h-1 bg-slate-600 rounded-full" />

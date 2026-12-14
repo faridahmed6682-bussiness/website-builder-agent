@@ -346,7 +346,8 @@ await check('client: session scope still roots at the session folder', () => {
     'session scope must still fetch the session folder',
   );
   assert.ok(
-    explorerText.includes("currentSessionId ? `projects/${currentSessionId}/index.html` : 'projects/index.html'"),
+    explorerText.includes("normalizeRelPath(`projects/${currentSessionId}/index.html`)")
+      && !explorerText.includes(": 'projects/index.html'"),
     'default tab must still be the session index.html under projects/',
   );
 });

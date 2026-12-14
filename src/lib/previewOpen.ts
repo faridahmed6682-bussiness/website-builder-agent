@@ -39,14 +39,109 @@ export function buildPreviewWrapperHtml(target: PreviewTarget): string {
     + '</body></html>';
 }
 
+/** Pass3 C12-L2: the helper itself validates {url} — only a
+ * same-origin http(s) URL (absolute or root-relative) may ride in the
+ * trusted wrapper; javascript:/data:/external URLs are refused even
+ * if a future caller forgets to check. Pure — unit-tested. */
+export function isSafePreviewOpenUrl(value: unknown, origin: string): value is string {
+  if (typeof value !== 'string' || !value || /[\u0000-\u0020\u007f\\]/.test(value)) return false;
+  if (value.startsWith('//')) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(value, origin);
+  } catch {
+    return false;
+  }
+  return parsed.origin === origin
+    && (parsed.protocol === 'http:' || parsed.protocol === 'https:')
+    && !parsed.username && !parsed.password;
+}
+
 /** Open the preview in a new tab through the sandboxed wrapper.
- * Returns false when the popup was blocked. */
+ * Returns false when the popup was blocked or the URL is unsafe.
+ * Pass3 C12-L2: the blob lives 10 minutes (was 60s — reload/back in
+ * the wrapper tab went blank after a minute). */
 export function openPreviewInNewTab(target: PreviewTarget): boolean {
+  if ('url' in target && !isSafePreviewOpenUrl(target.url, window.location.origin)) return false;
   const blob = new Blob([buildPreviewWrapperHtml(target)], { type: 'text/html;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const win = window.open(url, '_blank', 'noopener');
-  setTimeout(() => { URL.revokeObjectURL(url); }, 60_000);
-  return win !== null;
+  if (!win) {
+    URL.revokeObjectURL(url);
+    return false;
+  }
+  setTimeout(() => { URL.revokeObjectURL(url); }, 600_000);
+  return true;
+}
+
+/** Pass3 C12-L3/C26-L9: append a cache-buster respecting an existing
+ * query string and keeping it before any #fragment. Pure. */
+export function appendCacheBuster(url: string, param: string, value: string | number): string {
+  const hashAt = url.indexOf('#');
+  const base = hashAt >= 0 ? url.slice(0, hashAt) : url;
+  const fragment = hashAt >= 0 ? url.slice(hashAt) : '';
+  const sep = base.includes('?') ? '&' : '?';
+  return `${base}${sep}${param}=${encodeURIComponent(String(value))}${fragment}`;
+}
+
+export interface SanitizedPreviewError {
+  message: string;
+  source?: string;
+  line?: number;
+  col?: number;
+}
+
+/** Pass3 C26-H3: a generated preview posts this payload — every field
+ * is untrusted. line/col copied verbatim into React children crashed
+ * the coder view when they were objects. Coerce to finite
+ * non-negative integers or drop them; cap strings. Pure — tested. */
+export function sanitizePreviewErrorPayload(value: unknown): SanitizedPreviewError | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  if (typeof record.message !== 'string' || !record.message) return null;
+  const coord = (v: unknown): number | undefined => (
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : undefined
+  );
+  const line = coord(record.line);
+  const col = coord(record.col);
+  return {
+    message: record.message.slice(0, 500),
+    ...(typeof record.source === 'string' ? { source: record.source.slice(0, 300) } : {}),
+    ...(line !== undefined ? { line } : {}),
+    ...(col !== undefined ? { col } : {}),
+  };
+}
+
+/** Pass3 C26-H1: a synthesized (fallback) directory listing satisfies
+ * the explorer cache until an explicit refresh or the min retry
+ * interval passes — retrying on every render was an unbounded
+ * request loop against a down/waking server. Pure — tested. */
+export const SYNTHESIZED_DIR_RETRY_MS = 30_000;
+export function shouldRetrySynthesizedDir(
+  synthesizedAt: number | undefined,
+  now: number,
+  force: boolean,
+): boolean {
+  if (force) return true;
+  if (synthesizedAt === undefined) return true;
+  return now - synthesizedAt >= SYNTHESIZED_DIR_RETRY_MS;
+}
+
+/** Pass3 C26-L5: model prefs store provider:id so the same model id
+ * from two providers is two distinct selections. A legacy bare id
+ * matches only the first provider offering it (migration). Pure. */
+export function modelPrefValue(provider: string, id: string): string {
+  return `${provider}:${id}`;
+}
+export function modelPrefMatches(
+  pref: string | undefined,
+  provider: string,
+  id: string,
+  isFirstProviderForId: boolean,
+): boolean {
+  if (!pref) return false;
+  if (pref === modelPrefValue(provider, id)) return true;
+  return pref === id && isFirstProviderForId;
 }
 
 /** B26-M8: a preview URL is trusted only when it is same-origin and

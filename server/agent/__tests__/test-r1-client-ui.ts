@@ -101,11 +101,11 @@ for (const [name, src] of [
 
 // --- S05 H1: mobile preview frame fits 360px ---
 check('S05 H1: CoderView mobile frame is capped + safe-centred', () => {
-  assertPresent(CODER, 'w-[375px] max-w-full m-auto h-[700px]', 'CoderView mobile frame');
+  assertPresent(CODER, 'w-[375px] max-w-full m-auto h-[min(700px,calc(100dvh-10rem))]', 'CoderView mobile frame');
   assertAbsent(CODER, '"flex-1 overflow-auto flex items-center justify-center"', 'CoderView frame container must not justify-center');
 });
 check('S05 H1: fallback mobile frame is capped + safe-centred', () => {
-  assertPresent(APP, 'w-[375px] max-w-full m-auto h-[720px]', 'fallback mobile frame');
+  assertPresent(APP, 'w-[375px] max-w-full m-auto h-[min(720px,calc(100dvh-8rem))]', 'fallback mobile frame');
 });
 
 // --- S05 H2: live voice call in the main UI ---

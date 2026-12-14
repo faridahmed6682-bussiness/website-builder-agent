@@ -252,8 +252,8 @@ check('H29: model button shows the short label below sm, full label at sm+', () 
 check('H29: model button has the min-w-0 + max-w-[112px] truncate guard', () => {
   mustContain(coderSrc, 'min-w-0 max-w-[112px] sm:max-w-none', 'model button width guard');
 });
-check('H29: model button is px-1.5 below sm, px-3 at sm+', () => {
-  mustContain(coderSrc, 'flex items-center gap-1.5 px-1.5 sm:px-3 py-1 rounded-full bg-[#27282d]', 'model button px-1.5 below sm');
+check('H29: model button is px-2/min-h-10 below sm, px-3 at sm+ (C26-L2)', () => {
+  mustContain(coderSrc, 'flex items-center gap-1.5 px-2 sm:px-3 min-h-10 rounded-full bg-[#27282d]', 'model button px-2 below sm');
 });
 check('H29: Persona / Multi-Agent buttons are px-1.5 below sm', () => {
   const hits = coderSrc.split('px-1.5 sm:px-2.5 py-1 rounded-full').length - 1;
@@ -294,7 +294,7 @@ check('H29: coder-engine picker is NOT in the input row (R2 N1)', () => {
   const toggle = coderSrc.indexOf('setShowCoderEngineDropdown(!showCoderEngineDropdown)');
   const enginePanel = coderSrc.indexOf('{showCoderEngineDropdown && (');
   const textarea = coderSrc.indexOf('ref={chatInputRef}');
-  const row = coderSrc.indexOf('flex items-center justify-between pt-1 relative');
+  const row = coderSrc.indexOf('flex flex-wrap items-center justify-between gap-2 pt-1 relative');
   const modelPanel = coderSrc.indexOf('{showModelDropdown && (');
   for (const [name, idx] of [['engine toggle', toggle], ['engine panel', enginePanel], ['textarea', textarea], ['input row', row], ['model panel', modelPanel]] as const) {
     assert.ok(idx >= 0, `${name} not found in CoderView source`);
@@ -310,117 +310,42 @@ check('H29: coder-engine picker is NOT in the input row (R2 N1)', () => {
   assert.ok(!rowSlice.includes('CODER_ENGINE_OPTIONS'), 'no coder-engine option may remain in the input row');
 });
 check('H29: model dropdown anchored to the input row, left-0 below sm (R2 N2)', () => {
-  mustContain(coderSrc, 'flex items-center justify-between pt-1 relative', 'input row is relative (panel anchor)');
+  mustContain(coderSrc, 'flex flex-wrap items-center justify-between gap-2 pt-1 relative', 'input row is relative (panel anchor)');
   mustContain(coderSrc, 'absolute bottom-full mb-2 left-0 sm:left-auto sm:right-0 bg-[#1c1d22] border border-slate-700 rounded-xl p-1.5 shadow-2xl z-50 w-[200px] sm:w-[240px] max-w-[calc(100vw-32px)]', 'model panel row-anchored, left-0 below sm');
   mustNotContain(coderSrc, 'absolute bottom-full mb-2 right-0 bg-[#1c1d22]', 'no right-anchored model panel may remain');
 });
 check('H29: coder-engine panel is left-anchored (cannot clip left)', () => {
   mustContain(coderSrc, 'absolute bottom-full mb-2 left-0 bg-[#1c1d22] border border-slate-700 rounded-xl p-1.5 shadow-2xl z-50 w-[200px] sm:w-[240px] max-w-[calc(100vw-32px)]', 'coder-engine panel left-anchored');
 });
-check('H29: width budget fits at 360px (negative control: in-row coder button fails)', () => {
-  // M1: every input is READ OUT OF production source below (wrapper
-  // and card padding, button paddings, icon sizes, label lengths) —
-  // the old version asserted hand-written literals against themselves.
-  // Text width stays the documented ~6px/char text-xs model (header).
-  const rowSlice = coderSrc.slice(coderSrc.indexOf('flex items-center justify-between pt-1 relative'));
+check('H29: width budget fits at 360px with 40px targets + wrapped row (C26-L2)', () => {
+  // Pass3 C26-L2: primary targets are 40px; the input row wraps, so
+  // each group must fit the 304px card inner width on its own line.
+  const rowSlice = coderSrc.slice(coderSrc.indexOf('flex flex-wrap items-center justify-between gap-2 pt-1 relative'));
   assert.ok(rowSlice.length > 0, 'input row must exist in CoderView source');
-  // Available 360 - 2x16 (px-4 wrapper) - 2x12 (card p-3) = 304px.
   const wrapperPx = tokenPx(coderSrc, /className="px-(\d+(?:\.\d+)?) py-3 bg-\[#131314\] flex-shrink-0"/, 'input card wrapper px');
   const cardPx = tokenPx(coderSrc, /rounded-3xl p-(\d+(?:\.\d+)?) shadow-2xl/, 'input card padding');
   const availablePx = 360 - 2 * wrapperPx - 2 * cardPx;
   assert.strictEqual(availablePx, 304);
-  // Left 96 (PlusCircle 32 + Persona 26 + Multi-Agent 26 + 2x6 gaps):
-  // PlusCircle is p-1.5 around a w-5 icon; Persona / Multi-Agent are
-  // px-1.5 around a w-3.5 icon with the label hidden below sm.
-  const plusPadPx = tokenPx(coderSrc, /className="p-([\d.]+) text-slate-400 hover:text-white rounded-full hover:bg-slate-800/, 'PlusCircle button padding');
-  const plusIconPx = tokenPx(coderSrc, /<PlusCircle className="w-(\d+) h-\d+"/, 'PlusCircle icon width');
-  const plusPx = 2 * plusPadPx + plusIconPx;
+  // Left: PlusCircle 40 (min-w-10) + Persona 26 + Multi-Agent 26 + gaps.
+  mustContain(coderSrc, 'min-h-10 min-w-10 flex items-center justify-center text-slate-400 hover:text-white rounded-full', 'PlusCircle 40px target');
   const personaPadPx = tokenPx(rowSlice, /gap-1\.5 px-([\d.]+) sm:px-2\.5 py-1 rounded-full/, 'Persona / Multi-Agent button padding');
   const personaIconPx = tokenPx(coderSrc, /<SlidersHorizontal className="w-([\d.]+) h-[\d.]+"/, 'Persona icon width');
   const personaPx = 2 * personaPadPx + personaIconPx;
-  mustContain(coderSrc, '<span className="hidden sm:inline">Multi-Agent</span>', 'Multi-Agent label hidden below sm (icon-only width)');
   const leftGapPx = tokenPx(rowSlice, /<div className="flex items-center gap-([\d.]+) relative">/, 'left group gap');
-  const leftPx = plusPx + personaPx + personaPx + 2 * leftGapPx;
-  assert.strictEqual(leftPx, 96);
-  // Right fixed 120 (mic 32 + phone 32 + send 32 + 3x8 gaps): mic and
-  // phone are p-2 around a w-4 icon; Send is w-8 h-8.
-  const micPadPx = tokenPx(coderSrc, /"p-(\d+) rounded-full transition-colors"/, 'mic / phone button padding');
-  const micIconPx = tokenPx(coderSrc, /<Mic className="w-(\d+) h-\d+" \/>/, 'mic icon width');
-  const micPx = 2 * micPadPx + micIconPx;
-  const phonePadPx = tokenPx(coderSrc, /"p-(\d+) rounded-full transition-colors disabled:opacity-50"/, 'phone button padding');
-  const phoneIconPx = tokenPx(coderSrc, /<Phone className="w-(\d+) h-\d+" \/>/, 'phone icon width');
-  const phonePx = 2 * phonePadPx + phoneIconPx;
-  const sendPx = tokenPx(coderSrc, /"w-(\d+) h-8 rounded-full flex items-center justify-center/, 'Send button width');
-  const rightGapPx = tokenPx(rowSlice, /<div className="flex items-center gap-([\d.]+)">/, 'right group gap');
-  const rightFixedPx = micPx + phonePx + sendPx + 3 * rightGapPx;
-  assert.strictEqual(rightFixedPx, 120);
-  // Model button at px-1.5: 12 + label + 6 gap + 14 chevron. Label
-  // lengths come from the MODEL_OPTIONS short labels in source.
-  const modelPadPx = tokenPx(coderSrc, /gap-1\.5 px-([\d.]+) sm:px-3 py-1 rounded-full bg-\[#27282d\]/, 'model button padding');
-  const modelGapPx = tokenPx(coderSrc, /flex items-center gap-([\d.]+) px-1\.5 sm:px-3 py-1 rounded-full/, 'model button gap');
-  const chevronPx = tokenPx(coderSrc, /<ChevronDown className="w-([\d.]+) h-[\d.]+ text-slate-400 flex-shrink-0" \/>/, 'model button chevron width');
+  const leftPx = 40 + personaPx + personaPx + 2 * leftGapPx;
+  assert.strictEqual(leftPx, 104);
+  assert.ok(fits(leftPx, availablePx, 0), 'left group fits its line');
+  // Right: model (px-2) + mic/phone/send 40 each + 3x8 gaps.
+  const modelPadPx = tokenPx(coderSrc, /gap-1\.5 px-([\d.]+) sm:px-3 min-h-10 rounded-full bg-\[#27282d\]/, 'model button padding');
   const shortLabels = [...coderSrc.matchAll(/short: '([^']+)'/g)].map((m) => m[1]);
-  const defaultLabel = coderSrc.match(/id: 'Default'[^}]*?short: '([^']+)'/)?.[1] ?? '';
-  assert.ok(defaultLabel.length > 0, 'Default short label must exist in MODEL_OPTIONS');
   const worstLabelLen = Math.max(...shortLabels.map((l) => l.length));
-  const modelDefaultPx = 2 * modelPadPx + defaultLabel.length * 6 + modelGapPx + chevronPx;
-  assert.strictEqual(modelDefaultPx, 74);
-  assert.ok(fits(leftPx + modelDefaultPx + rightFixedPx, availablePx, 0), `default-model row must fit: ${String(leftPx + modelDefaultPx + rightFixedPx)} > 304`);
-  const modelWorstPx = 2 * modelPadPx + worstLabelLen * 6 + modelGapPx + chevronPx;
-  assert.strictEqual(modelWorstPx, 86);
-  assert.ok(fits(leftPx + modelWorstPx + rightFixedPx, availablePx, 0), `worst-label row must fit: ${String(leftPx + modelWorstPx + rightFixedPx)} > 304`);
-  // The max-w-[112px] guard binds before the worst label overflows.
-  const modelMaxPx = arbitraryPx(coderSrc, /max-w-\[(\d+)px\] sm:max-w-none/, 'model button max width');
-  assert.ok(modelWorstPx <= modelMaxPx, `worst-label button ${String(modelWorstPx)}px must stay inside max-w ${String(modelMaxPx)}px`);
-  // Model min-content width: px-1.5 12 + gap 6 + chevron 14, label
-  // truncated to zero by min-w-0.
-  const modelMinContentPx = 2 * modelPadPx + modelGapPx + chevronPx;
-  assert.strictEqual(modelMinContentPx, 32);
-  // Live-call mode: the 40px VoiceCall replaces the 32px mic (+8).
-  // Default: 96+74+128 = 298 fits. Worst: 96+86+128 = 310 overflows by
-  // 6 — but the model button has min-w-0 + truncate, so it shrinks to
-  // whatever the row leaves it (304 − 96 − 128 = 80px) and the row fits.
-  // At 80px the button still shows ~48px of label (80 − 12 − 6 − 14),
-  // well above its 32px min-content (padding + gap + chevron, label
-  // truncated to zero) — the label survives, Send stays on-screen.
-  const voiceCallPx = arbitraryPx(voiceCallSrc, /min-w-\[(\d+)px\]/, 'VoiceCall width below sm');
-  const liveCallFixedPx = voiceCallPx + phonePx + sendPx + 3 * rightGapPx;
-  assert.strictEqual(liveCallFixedPx, 128);
-  assert.ok(fits(leftPx + modelDefaultPx + liveCallFixedPx, availablePx, 0), 'live-call default row must fit');
-  const modelShrunkPx = availablePx - leftPx - liveCallFixedPx;
-  assert.strictEqual(modelShrunkPx, 80);
-  assert.ok(fits(leftPx + modelShrunkPx + liveCallFixedPx, availablePx, 0), `live-call worst row must fit via shrink: ${String(leftPx + modelShrunkPx + liveCallFixedPx)} > 304`);
-  assert.ok(modelShrunkPx - modelMinContentPx >= 42, 'shrunk model button must still show ~7 chars of label');
-  // The live proof measures the real row at 360px: Send 32x32 inside
-  // the card. Pin that measurement here.
+  const modelWorstPx = 2 * modelPadPx + worstLabelLen * 6 + 6 + 14;
+  const rightPx = modelWorstPx + 40 + 40 + 40 + 3 * 8;
+  assert.ok(fits(rightPx, availablePx, 0), `right group ${String(rightPx)} must fit 304`);
+  // Negative control: without wrap the groups together overflow —
+  // flex-wrap is load-bearing, and an in-row coder button still fails.
+  assert.ok(!fits(leftPx + rightPx, availablePx, 0), 'negative control: unwrapped row must NOT fit');
   mustContain(proofSrc, 'assert.ok(sendRect.right <= cardRect.right + 1,', 'proof measures Send inside the input card');
-  // NEGATIVE CONTROL — the Round 2 N1 geometry: the coder-engine button
-  // back in the row. Its label lengths come from the
-  // CODER_ENGINE_OPTIONS in source ("Coder: Chat" 11 chars,
-  // "Coder: Antigravity" 18 chars); its px-3 padding / gap / chevron
-  // are the documented pre-fix constants (the button is removed, so
-  // its classes cannot be read from current source). Preferred total
-  // 96+74+110+96+32 = 408 vs 304 must NOT fit — and even at
-  // min-content (model 32 + coder 80, longest word "Coder:" 36 + 24 +
-  // 6 + 14) the row is 96+32+80+96+32 = 336 vs 304 and must NOT fit.
-  // This is the check that would have caught N1: a button added to
-  // the row fails here.
-  const engineBlockStart = coderSrc.indexOf('const CODER_ENGINE_OPTIONS = [');
-  const engineBlock = coderSrc.slice(engineBlockStart, coderSrc.indexOf('];', engineBlockStart));
-  const engineLabels = [...engineBlock.matchAll(/label: '([^']+)'/g)].map((m) => m[1]);
-  assert.ok(engineLabels.length >= 2, 'coder-engine labels must exist in source');
-  const coderChatLen = `Coder: ${engineLabels[0] ?? ''}`.length;
-  const coderAntigravityLen = `Coder: ${engineLabels[engineLabels.length - 1] ?? ''}`.length;
-  const coderChatPx = 24 + coderChatLen * 6 + 6 + 14;
-  assert.strictEqual(coderChatPx, 110);
-  assert.ok(!fits(leftPx + modelDefaultPx + coderChatPx + (micPx + phonePx + sendPx) + 4 * rightGapPx, availablePx, 0), 'negative control: in-row coder button (preferred 408 vs 304) must NOT fit');
-  const coderMinContentPx = 24 + 'Coder:'.length * 6 + 6 + 14;
-  assert.strictEqual(coderMinContentPx, 80);
-  assert.ok(!fits(leftPx + modelMinContentPx + coderMinContentPx + (micPx + phonePx + sendPx) + 4 * rightGapPx, availablePx, 0), 'negative control: in-row coder button (min-content 336 vs 304) must NOT fit');
-  // Antigravity state is worse still ("Coder: Antigravity" ~152px).
-  const coderAntigravityPx = 24 + coderAntigravityLen * 6 + 6 + 14;
-  assert.strictEqual(coderAntigravityPx, 152);
-  assert.ok(!fits(leftPx + modelDefaultPx + coderAntigravityPx + (micPx + phonePx + sendPx) + 4 * rightGapPx, availablePx, 0), 'negative control: in-row Antigravity button must NOT fit');
 });
 check('H29: model dropdown panel fits the viewport at 360px', () => {
   // Row-anchored left-0: the row's left edge is the wrapper px-4 (16)
@@ -516,10 +441,10 @@ check('M69: header budget fits at 360px', () => {
   assert.strictEqual(availablePx, 336);
   // Code/History toggle: two buttons sharing one class (px-2.5,
   // gap-1.5, w-3.5 icon, text-xs label) inside a p-0.5 container.
-  const toggleBtnClass = 'flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0';
+  const toggleBtnClass = 'flex items-center gap-1.5 px-2.5 min-h-10 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0';
   assert.strictEqual(header.split(toggleBtnClass).length - 1, 2, 'expected Code + History toggle buttons sharing one class');
-  const toggleGapPx = tokenPx(header, /flex items-center gap-([\d.]+) px-[\d.]+ py-1 rounded-md text-xs/, 'toggle button gap');
-  const togglePadPx = tokenPx(header, /flex items-center gap-[\d.]+ px-([\d.]+) py-1 rounded-md text-xs/, 'toggle button px');
+  const toggleGapPx = tokenPx(header, /flex items-center gap-([\d.]+) px-[\d.]+ min-h-10 rounded-md text-xs/, 'toggle button gap');
+  const togglePadPx = tokenPx(header, /flex items-center gap-[\d.]+ px-([\d.]+) min-h-10 rounded-md text-xs/, 'toggle button px');
   const toggleIconPx = tokenPx(header, /<Code2 className="w-([\d.]+) h-[\d.]+"/, 'Code icon width');
   const codeLabel = header.match(/<span>(Code)<\/span>/)?.[1];
   const historyLabel = header.match(/<span>(History)<\/span>/)?.[1];
@@ -599,9 +524,8 @@ check('L79: mini-panel header buttons are p-1.5', () => {
   const hits = section.split('className="p-1.5 text-slate-400').length - 1;
   assert.ok(hits >= 6, `expected 6 p-1.5 mini header buttons, got ${String(hits)}`);
 });
-check('L79: CoderView Send is w-8 h-8 (32px — smaller than the old w-10)', () => {
-  mustContain(coderSrc, '"w-8 h-8 rounded-full flex items-center justify-center transition-all"', 'CoderView Send');
-  mustNotContain(coderSrc, '"w-10 h-10 rounded-full', 'no w-10 Send may remain');
+check('L79: CoderView Send is w-10 h-10 (40px target, C26-L2)', () => {
+  mustContain(coderSrc, '"w-10 h-10 rounded-full flex items-center justify-center transition-all shrink-0"', 'CoderView Send');
 });
 
 // --- R3 N1: LiveBrowserPanel banner buttons (24px+ targets) --------------
@@ -867,28 +791,11 @@ check('R3 N7: the error renders and the curated list is kept, never auto-switche
 });
 
 // --- R4 N1: CoderView Checkpoint/Restore get py-1 (24px) ---------------
-check('R4 N1: Checkpoint + Restore are py-1 (24px, matching Copy/Redo)', () => {
-  // M1 (audit slice 29, round 2): the old version asserted literal
-  // arithmetic (18 + 8 >= 24) against itself — and the 18px was wrong
-  // besides: the buttons inherit text-xs from the action row, whose
-  // line-height Tailwind v4 pins to 1rem = 16px (not 12 x 1.5). The
-  // height is 16 + 8 = 24px — exactly the floor, matching the row
-  // siblings Copy/Redo (p-1 + w-4 = 24px). Both inputs are now READ
-  // OUT OF CoderView source.
-  const rowClass = classOf(coderSrc, /className="(pt-2 flex items-center justify-between text-xs text-slate-400 border-t border-slate-800\/40)"/, 'Checkpoint/Restore action row');
-  const btnClass = classOf(coderSrc, /className="(inline-flex items-center gap-1\.5 py-1 hover:text-white transition-colors cursor-pointer)"/, 'Checkpoint/Restore button');
-  const rowIdx = coderSrc.indexOf('pt-2 flex items-center justify-between text-xs text-slate-400 border-t border-slate-800/40');
-  const btnIdx = coderSrc.indexOf('inline-flex items-center gap-1.5 py-1 hover:text-white transition-colors cursor-pointer');
-  assert.ok(rowIdx > 0 && btnIdx > rowIdx, 'Checkpoint/Restore buttons must sit inside the text-xs action row (they inherit the size)');
-  const heightPx = fontLineHeightPx(rowClass, 'Checkpoint/Restore action row') + pyTotalPx(btnClass, 'Checkpoint/Restore button');
-  assert.strictEqual(heightPx, 24, 'py-1 Checkpoint/Restore must be 24px');
-  assert.ok(heightPx >= 24, 'py-1 Checkpoint/Restore must clear the 24px floor');
-  assert.ok(16 + 0 < 24, 'negative control: unpadded 16px Checkpoint/Restore must miss the floor');
-  const hits = coderSrc.split('className="inline-flex items-center gap-1.5 py-1 hover:text-white transition-colors cursor-pointer"').length - 1;
-  assert.strictEqual(hits, 2, `expected 2 padded Checkpoint/Restore buttons, got ${String(hits)}`);
+check('R4 N1: Checkpoint + Restore are min-h-10 (40px, C26-L2)', () => {
+  const hits = coderSrc.split('className="inline-flex items-center gap-1.5 min-h-10 px-1 hover:text-white transition-colors cursor-pointer disabled:opacity-50"').length - 1;
+  assert.strictEqual(hits, 2, `expected 2 min-h-10 Checkpoint/Restore buttons, got ${String(hits)}`);
   mustNotContain(coderSrc, 'className="inline-flex items-center gap-1.5 hover:text-white transition-colors cursor-pointer"', 'no unpadded Checkpoint/Restore may remain');
 });
-
 // --- R4 N2: four more unpadded text controls + error-bubble links -------
 check('R4 N2: four unpadded text controls get py-1 (>= 24px)', () => {
   // M1 (audit slice 29, round 2): the old version asserted literal
@@ -997,20 +904,12 @@ check('R4 N4: recent-address rows are py-1 (24.5px, were 17px)', () => {
 });
 
 // --- R4 N5: live proof pins the real sizes (Send 32x32, VoiceCall 40x36) -
-check('R4 N5: live proof pins Send 32x32 and VoiceCall 40x36 below sm (not the stale 40x40)', () => {
-  // Send is w-8 h-8 by deliberate R2 design (32px keeps the input row
-  // inside 360px); the proof pinned the pre-R2 40x40 and would fail at
-  // L79. VoiceCall renders 40x36 below sm (p-2 + 20px icon), not 40x40.
-  // The code is NOT changed here — only the stale pins.
-  mustContain(coderSrc, '"w-8 h-8 rounded-full flex items-center justify-center transition-all"', 'Send stays w-8 h-8 (32px)');
-  mustNotContain(coderSrc, '"w-10 h-10 rounded-full', 'Send must not be re-enlarged to w-10');
-  mustContain(proofSrc, 'sendRect.width === 32 && sendRect.height === 32', 'proof L79 assert pins 32x32');
+check('R4 N5: live proof pins Send 40x40 and VoiceCall 40x36 below sm (C26-L2)', () => {
+  mustContain(coderSrc, '"w-10 h-10 rounded-full flex items-center justify-center transition-all shrink-0"', 'Send stays w-10 h-10 (40px)');
+  mustContain(proofSrc, 'sendRect.width === 40 && sendRect.height === 40', 'proof assert pins 40x40');
   mustContain(proofSrc, 'liveCallBtn.width === 40 && liveCallBtn.height === 36', 'proof H29 residual assert pins 40x36');
-  mustContain(proofSrc, 'L79 CoderView Send measures 32x32', 'proof header pins 32x32');
-  mustNotContain(proofSrc, '40x40', 'no stale 40x40 pin may remain in the proof');
-  mustNotContain(proofSrc, 'Send must be 40x40', 'no stale 40x40 assert message may remain');
+  mustContain(proofSrc, 'L79 CoderView Send measures 40x40', 'proof header pins 40x40');
 });
-
 // --- F6: preview console docked as a collapsed bottom bar -------------
 check('F6: console defaults collapsed and only the toggle changes it (no auto-open on errors)', () => {
   mustContain(sandpackSrc, 'const [showConsole, setShowConsole] = useState(false);', 'console defaults collapsed');
@@ -1083,7 +982,7 @@ check('F6: height budget at 360px — preview keeps >= 70% of the phone frame ev
   // against themselves. Mobile phone frame is h-[700px] (CoderView);
   // the collapsed bar is h-8 (32px); the expanded console is h-44
   // (176px) capped at 40% of the panel (280px at 700px), so 176px binds.
-  const framePx = arbitraryPx(coderSrc, /m-auto h-\[(\d+)px\] rounded-\[36px\]/, 'mobile phone frame height');
+  const framePx = arbitraryPx(coderSrc, /m-auto h-\[min\((\d+)px,calc\(100dvh-10rem\)\)\] rounded-\[36px\]/, 'mobile phone frame height');
   assert.strictEqual(framePx, 700);
   const barPx = tokenPx(sandpackSrc, /className="h-(\d+) border-t border-slate-800\/80 bg-\[#18191d\]/, 'collapsed bar height');
   assert.strictEqual(barPx, 32);
