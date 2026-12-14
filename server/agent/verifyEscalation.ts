@@ -200,7 +200,7 @@ export function repairBudgetCheck(
     return {
       allowed: false,
       capHit: 'visual-only-third-round',
-      detail: `3rd repair round is gated to deterministic build/test failures — this failure is a visual-QA judgement call, not a build/test failure`,
+      detail: `3rd repair round is gated to deterministic build/test failures — this failure is not one (visual-QA judgement or infra/fetch failure)`,
     };
   }
   return { allowed: true, capHit: null, detail: '' };

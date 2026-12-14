@@ -185,8 +185,10 @@ await check('M3: tscRunFingerprint past deadline returns a no-replay token', asy
 // M4: uncapped compile/lint lists + .mts checked.
 await check('M4: compile/lint list uncapped with .mts/.cts; .mts-only project is checked', async () => {
   const src = fs.readFileSync(path.resolve(process.cwd(), 'server/agent/geminiService.ts'), 'utf-8');
-  assert.ok(src.includes("listFilesWithExtension(projectDir, ['.ts', '.tsx', '.mts', '.cts'], Number.POSITIVE_INFINITY)"));
-  assert.ok(src.includes("listFilesWithExtension(lintDir, ['.ts', '.tsx', '.mts', '.cts'], Number.POSITIVE_INFINITY)"));
+  // C19-L6 pin: uncapped list now also reports a bound hit (partial
+  // list = no verdict), so the call carries the onBoundHit option.
+  assert.ok(src.includes("listFilesWithExtension(projectDir, ['.ts', '.tsx', '.mts', '.cts'], Number.POSITIVE_INFINITY, { onBoundHit:"));
+  assert.ok(src.includes("listFilesWithExtension(lintDir, ['.ts', '.tsx', '.mts', '.cts'], Number.POSITIVE_INFINITY, { onBoundHit:"));
   const dir = await proj('m4-mts');
   await write(dir, 'src/a.mts', 'export const x: string = 1;\n');
   clearProjectCheckCache();

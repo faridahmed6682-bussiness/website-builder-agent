@@ -6262,7 +6262,14 @@ export async function runVisualQA(
             console.warn(`[visual-qa] ${label} skipped: ${lastReason}`);
             return null;
           }
-          const qa = await visualQACheck(b64, `${label} live preview of ${targetUrl}`, { ownerKey: ownerKeyForPairing(execCtx.pairingId ?? null), googleSub: execCtx.googleSub ?? null });
+          // Identity: pass the pairing only when there is one. Fabricating
+          // ownerKey 'legacy' (ownerKeyForPairing(null)) scoped the vision
+          // call to a slot with no keys and disqualified the internal
+          // grant, so visual QA always skipped "no API key" for
+          // pairing-less turns. With no pairing, turn identity (visitor
+          // turns) or the server-internal grant (background/proof)
+          // governs key selection in chatOnce.
+          const qa = await visualQACheck(b64, `${label} live preview of ${targetUrl}`, { ownerKey: execCtx.pairingId ?? undefined, googleSub: execCtx.googleSub ?? null });
           if (execCtx.usageLedger) {
             addLlmStep(execCtx.usageLedger, { kind: 'vision', agent: 'vision', model: qa.model, tier: costTierOfModel(qa.model), promptTokens: qa.usage?.prompt_tokens ?? 1000, completionTokens: qa.usage?.completion_tokens ?? estimateTokens(qa.findings), cachedTokens: qa.usage?.cached_tokens, estimated: !qa.usage, note: `visual QA (${label}) after verify_live_preview` });
           }
