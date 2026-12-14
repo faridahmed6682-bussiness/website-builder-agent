@@ -595,6 +595,8 @@ function queueRegistryCloudSave(snapshot: PairingRegistrySnapshot, updatedAtMs: 
  * Also resets the cloud hydrate state, so the next ensure re-runs the
  * cloud-first merge exactly as a fresh process would. */
 export function resetPairingRegistryForTests(): void {
+  referencedCache = null;
+  lastPairingPruneNoEvict = null;
   registryCache = null;
   registryHydrated = false;
   registryHydratePromise = null;
@@ -618,6 +620,14 @@ export function getOwnerPairingIds(): string[] {
  * never the owner — in particular a request with no pairing cookie is
  * NOT the owner (R3 S01 C-1: cookie-absence was the old, bypassable
  * owner test). */
+// Pass2 B28-M1: a presented pairing id is only a throttle identity
+// when the server actually registered it — any 32-hex string used to
+// mint a fresh per-pairing bucket (and multiply the IP budget).
+export function isPairingRegistered(pairingId: string | null | undefined): boolean {
+  if (typeof pairingId !== 'string' || pairingId.length === 0) return false;
+  return Object.prototype.hasOwnProperty.call(loadRegistry(), pairingId);
+}
+
 export function isOwnerPairing(pairingId: string | null | undefined): boolean {
   if (typeof pairingId !== 'string' || pairingId.length === 0) return false;
   const registry = loadRegistry();
@@ -782,10 +792,23 @@ export function relinquishOwnerPairing(pairingId: string): boolean {
  * `exemptId` (the record just registered) is never evicted by its own
  * registration. Evictions before hydrate are tombstoned so the merge
  * cannot adopt the pruned records back from the cloud snapshot. */
+// Pass2 B01-M3: the referenced-set rebuild (session owners + jobs +
+// cookie claims + live sessions) ran on every registration past the
+// cap. Cache it for 60 s, and skip a prune that evicted nothing for
+// 30 s unless the registry grew materially.
+let referencedCache: { at: number; set: Set<string> } | null = null;
+let lastPairingPruneNoEvict: { at: number; size: number } | null = null;
+
 function prunePairingRegistry(registry: Record<string, PairingRecord>, exemptId: string): void {
   const maxRecords = maxRecordsOverride ?? PAIRING_REGISTRY_MAX_RECORDS;
   const ids = Object.keys(registry);
   if (ids.length <= maxRecords) return;
+  const nowMs = Date.now();
+  if (
+    lastPairingPruneNoEvict
+    && nowMs - lastPairingPruneNoEvict.at < 30_000
+    && ids.length <= lastPairingPruneNoEvict.size + 16
+  ) return;
   const excess = ids.length - maxRecords;
   // R2-P3-S07-L2: never evict a pairing still referenced by
   // session-owner / job / cookie-claim / live-session state — its
@@ -793,9 +816,14 @@ function prunePairingRegistry(registry: Record<string, PairingRecord>, exemptId:
   // revoke/adopt handle) vanished. Referenced records join owner /
   // revoked as soft-cap exemptions.
   let referenced = new Set<string>();
-  try {
-    referenced = pairingReferenceProvider?.() ?? referenced;
-  } catch { /* a broken provider must not break registration */ }
+  if (referencedCache && nowMs - referencedCache.at < 60_000) {
+    referenced = referencedCache.set;
+  } else {
+    try {
+      referenced = pairingReferenceProvider?.() ?? referenced;
+    } catch { /* a broken provider must not break registration */ }
+    referencedCache = { at: nowMs, set: referenced };
+  }
   // A01-L6: referenced records inactive >180 days are evictable
   // past the cap (their sessions read legacy-owned thereafter —
   // bounded growth wins over indefinite retention at that age).
@@ -805,7 +833,11 @@ function prunePairingRegistry(registry: Record<string, PairingRecord>, exemptId:
       && (!referenced.has(id) || registry[id].lastSeenAt < staleBefore))
     .sort((a, b) => registry[a].lastSeenAt - registry[b].lastSeenAt);
   const doomed = new Set(candidates.slice(0, excess));
-  if (doomed.size === 0) return;
+  if (doomed.size === 0) {
+    lastPairingPruneNoEvict = { at: nowMs, size: ids.length };
+    return;
+  }
+  lastPairingPruneNoEvict = null;
   for (const id of doomed) {
     if (!registryHydrated && registryMirror) registryDeletedBeforeHydrate.add(id);
   }

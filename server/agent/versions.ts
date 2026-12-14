@@ -27,7 +27,8 @@ import fs from 'fs/promises';
 import { createReadStream } from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import { isArchiveExcludedBasename } from './secretDenyList.ts';
+import { isArchiveExcludedPath } from './secretDenyList.ts';
+import { projectDirStem, withProjectDirLock } from './sessionOwnership.ts';
 import { atomicWriteFile } from './atomicFile.ts';
 
 export const MAX_VERSIONS_PER_PROJECT = 20;
@@ -41,7 +42,8 @@ export const MAX_VERSIONS_GLOBAL_BYTES = 500 * 1024 * 1024; // 500 MB across all
 // null, partial dest removed) instead of filling the disk.
 export const MAX_SNAPSHOT_FILES = 10_000;
 export const MAX_SNAPSHOT_ENTRIES = 20_000;
-export const MAX_SNAPSHOT_BYTES = MAX_VERSIONS_GLOBAL_BYTES;
+// Pass2 B28-M7: one snapshot may not claim the whole global budget.
+export const MAX_SNAPSHOT_BYTES = 256 * 1024 * 1024;
 const MAX_FILE_BYTES = 10 * 1024 * 1024; // mirror memory.ts copy cap
 const META_FILENAME = '.nexus-version.json';
 
@@ -71,12 +73,12 @@ interface VersionMeta extends ProjectVersion {
  * google-services.json, *.key, firebase.js and .secrets.json.corrupt-*,
  * so a snapshot could still resurrect a deleted secret. */
 const SNAPSHOT_IGNORE_DIRS = new Set(['node_modules', 'dist', '.git', '.versions', '.next', 'coverage']);
-function isSnapshotSkipped(name: string): boolean {
+function isSnapshotSkipped(name: string, rel?: string): boolean {
   if (SNAPSHOT_IGNORE_DIRS.has(name)) return true;
-  // Shared list: secret basenames (.env.* / corrupt / tmp variants,
-  // .pem / .key, router-keys.json, …) + firebase.js / firebase.ts
-  // (plaintext Firebase apiKey — H40).
-  if (isArchiveExcludedBasename(name)) return true;
+  // Pass2 B22-H1: path-aware exclusion — `.aws/config`,
+  // `.docker/config.json`, `.kube/config`, `.ssh/*` and arbitrary
+  // dotfiles were snapshotted because only the basename was judged.
+  if (isArchiveExcludedPath(rel ?? name)) return true;
   if (name.startsWith('github-token-') && name.endsWith('.enc.json')) return true;
   return false;
 }
@@ -158,8 +160,8 @@ async function walkDir(dir: string, base: string, budget?: SnapshotBudget): Prom
   for (const e of entries) {
     // R2P3-S22-M3: budget errors must escape the per-file catch below.
     chargeSnapshotEntry(budget);
-    if (isSnapshotSkipped(e.name)) continue;
     const abs = path.join(dir, e.name);
+    if (isSnapshotSkipped(e.name, path.relative(base, abs))) continue;
     if (e.isDirectory()) {
       out.push(...(await walkDir(abs, base, budget)));
     } else if (e.isFile()) {
@@ -175,7 +177,7 @@ async function walkDir(dir: string, base: string, budget?: SnapshotBudget): Prom
   return out;
 }
 
-async function copyDirRecursive(src: string, dest: string, budget?: SnapshotBudget): Promise<{ files: number; sizeBytes: number }> {
+async function copyDirRecursive(src: string, dest: string, budget?: SnapshotBudget, base: string = src): Promise<{ files: number; sizeBytes: number }> {
   await fs.mkdir(dest, { recursive: true });
   let files = 0;
   let sizeBytes = 0;
@@ -186,11 +188,11 @@ async function copyDirRecursive(src: string, dest: string, budget?: SnapshotBudg
     // budget; the throw lands in createVersion's dest-cleanup catch.
     // (Restore passes no budget — a snapshot was bounded at creation.)
     chargeSnapshotEntry(budget);
-    if (isSnapshotSkipped(e.name)) continue;
     const s = path.join(src, e.name);
+    if (isSnapshotSkipped(e.name, path.relative(base, s))) continue;
     const d = path.join(dest, e.name);
     if (e.isDirectory()) {
-      const sub = await copyDirRecursive(s, d, budget);
+      const sub = await copyDirRecursive(s, d, budget, base);
       files += sub.files;
       sizeBytes += sub.sizeBytes;
     } else if (e.isFile()) {
@@ -209,8 +211,9 @@ async function fingerprintOf(files: WalkedFile[]): Promise<string> {
   const hash = crypto.createHash('sha256');
   const sorted = [...files].sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
   for (const f of sorted) {
-    hash.update(f.rel);
-    hash.update(String(f.size));
+    // Pass2 B22-L5: length-prefixed fields — bare concatenation let
+    // different (rel, size, content) splits hash identically.
+    hash.update(`${String(f.rel.length)}:${f.rel}:${String(f.size)}:`);
     try {
       // Stream the file through the hash instead of reading it whole
       // into memory (a 10 MB file per snapshot added up fast).
@@ -221,6 +224,7 @@ async function fingerprintOf(files: WalkedFile[]): Promise<string> {
         stream.on('end', () => { resolve(); });
       });
     } catch { /* unreadable file — size + path still identify it */ }
+    hash.update('\0');
   }
   return hash.digest('hex');
 }
@@ -229,16 +233,27 @@ async function readMeta(sessionId: string, versionId: string): Promise<VersionMe
   try {
     const raw = await fs.readFile(metaPath(sessionId, versionId), 'utf-8');
     const meta = JSON.parse(raw) as VersionMeta | null;
-    if (!meta || typeof meta.id !== 'string' || typeof meta.createdAt !== 'number') return null;
-    return meta;
+    if (!meta || typeof meta.createdAt !== 'number') return null;
+    // Pass2 B22-M4: meta.id is attacker-writable file content — the
+    // directory name is the id. Trusting meta.id let a crafted
+    // `../<other>/<ver>` meta make prune delete a foreign checkpoint.
+    return {
+      id: versionId,
+      createdAt: meta.createdAt,
+      label: typeof meta.label === 'string' ? meta.label.slice(0, 200) : '',
+      files: typeof meta.files === 'number' && meta.files >= 0 ? meta.files : 0,
+      sizeBytes: typeof meta.sizeBytes === 'number' && meta.sizeBytes >= 0 ? meta.sizeBytes : 0,
+      fingerprint: typeof meta.fingerprint === 'string' ? meta.fingerprint : '',
+    };
   } catch {
     return null;
   }
 }
 
 /** All versions for a project, newest first. Unknown/corrupt entries are skipped. */
-export async function listVersions(sessionId: string): Promise<ProjectVersion[]> {
-  if (!isSafeVersionId(sessionId)) return [];
+export async function listVersions(rawSessionId: string): Promise<ProjectVersion[]> {
+  // Pass2 B01-H1/B22-C1: one id→dir mapping everywhere — the stem.
+  const sessionId = projectDirStem(rawSessionId);
   const dir = sessionVersionsDir(sessionId);
   if (!isPathInside(VERSIONS_DIR, dir)) return [];
   let entries: string[];
@@ -281,7 +296,7 @@ async function pruneOldVersions(sessionId: string): Promise<void> {
  * The version that triggered the prune (`keepSessionId`/`keepVersionId`)
  * is never deleted — the newest version always survives; older ones
  * pay. Best-effort: never throws. */
-export async function pruneGlobalVersions(keepSessionId?: string, keepVersionId?: string): Promise<void> {
+export async function pruneGlobalVersions(keepSessionId?: string, keepVersionId?: string, opts?: { maxBytes?: number; maxCount?: number }): Promise<void> {
   try {
     let sessions: string[];
     try {
@@ -302,8 +317,10 @@ export async function pruneGlobalVersions(keepSessionId?: string, keepVersionId?
     const sorted = [...all].sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
     let remaining = all.length;
     let remainingBytes = totalBytes;
+    const maxCount = opts?.maxCount ?? MAX_VERSIONS_GLOBAL;
+    const maxBytes = opts?.maxBytes ?? MAX_VERSIONS_GLOBAL_BYTES;
     for (const v of sorted) {
-      if (remaining <= MAX_VERSIONS_GLOBAL && remainingBytes <= MAX_VERSIONS_GLOBAL_BYTES) break;
+      if (remaining <= maxCount && remainingBytes <= maxBytes) break;
       if (v.sessionId === keepSessionId && v.id === keepVersionId) continue;
       const dir = versionDir(v.sessionId, v.id);
       if (!isPathInside(VERSIONS_DIR, dir)) continue;
@@ -322,9 +339,14 @@ export async function pruneGlobalVersions(keepSessionId?: string, keepVersionId?
  * when there is no project directory to snapshot. Never throws — a
  * failed snapshot must never fail the turn that triggered it.
  */
-export async function createVersion(sessionId: string, labelText?: string): Promise<ProjectVersion | null> {
+export async function createVersion(rawSessionId: string, labelText?: string): Promise<ProjectVersion | null> {
+  // Pass2 B22-M9: serialise per project dir.
+  return withProjectDirLock(rawSessionId, () => createVersionUnlocked(rawSessionId, labelText));
+}
+
+async function createVersionUnlocked(rawSessionId: string, labelText?: string): Promise<ProjectVersion | null> {
+  const sessionId = projectDirStem(rawSessionId);
   try {
-    if (!isSafeVersionId(sessionId)) return null;
     const src = projectDir(sessionId);
     if (!isPathInside(PROJECTS_DIR, src)) return null;
     let st: import('fs').Stats;
@@ -340,6 +362,14 @@ export async function createVersion(sessionId: string, labelText?: string): Prom
     const files = await walkDir(src, src, { entries: 0, files: 0, bytes: 0 });
     if (files.length === 0) return null;
     const fingerprint = await fingerprintOf(files);
+    // Pass2 B28-M7: charge the global budget BEFORE copying — prune
+    // oldest versions down to (global - incoming) so the copy itself
+    // cannot push the store over budget first.
+    const incomingBytes = files.reduce((sum, f) => sum + f.size, 0);
+    await pruneGlobalVersions(undefined, undefined, {
+      maxBytes: Math.max(0, MAX_VERSIONS_GLOBAL_BYTES - incomingBytes),
+      maxCount: Math.max(0, MAX_VERSIONS_GLOBAL - 1),
+    }).catch(() => {});
     const existing = await listVersions(sessionId);
     if (existing.length > 0) {
       const newest = await readMeta(sessionId, existing[0].id);
@@ -432,7 +462,7 @@ async function collectExcludedEntries(dir: string, base: string): Promise<string
   for (const e of entries) {
     const abs = path.join(dir, e.name);
     const rel = path.relative(base, abs);
-    if (isSnapshotSkipped(e.name)) {
+    if (isSnapshotSkipped(e.name, rel)) {
       out.push(rel);
       continue;
     }
@@ -459,8 +489,15 @@ async function collectExcludedEntries(dir: string, base: string): Promise<string
  * snapshot does not have do not linger. Returns the restored version,
  * or null when the session/version does not exist. Throws on bad ids.
  */
-export async function restoreVersion(sessionId: string, versionId: string): Promise<ProjectVersion | null> {
-  if (!isSafeVersionId(sessionId) || !isSafeVersionId(versionId)) {
+export async function restoreVersion(rawSessionId: string, versionId: string): Promise<ProjectVersion | null> {
+  // Pass2 B22-M9: serialise per project dir (the safety snapshot
+  // below uses the unlocked create to avoid self-deadlock).
+  return withProjectDirLock(rawSessionId, () => restoreVersionUnlocked(rawSessionId, versionId));
+}
+
+async function restoreVersionUnlocked(rawSessionId: string, versionId: string): Promise<ProjectVersion | null> {
+  const sessionId = projectDirStem(rawSessionId);
+  if (!isSafeVersionId(versionId)) {
     throw new Error('Invalid project or version id.');
   }
   const src = versionDir(sessionId, versionId);
@@ -476,7 +513,7 @@ export async function restoreVersion(sessionId: string, versionId: string): Prom
     return null;
   }
   // Safety net first: snapshot the live state so this restore is undoable.
-  await createVersion(sessionId, 'ফেরানোর আগে সংরক্ষিত').catch(() => {});
+  await createVersionUnlocked(sessionId, 'ফেরানোর আগে সংরক্ষিত').catch(() => {});
   // MEM-H1: move the snapshot-excluded entries aside BEFORE the
   // wholesale rm, and move them back after the snapshot copy — the old
   // code deleted .git, node_modules, dist, >10 MB files and live secret

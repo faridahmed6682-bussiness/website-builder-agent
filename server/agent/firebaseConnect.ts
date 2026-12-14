@@ -30,6 +30,7 @@
 // (plaintext firebase-config.json + src/lib/firebase.ts in the repo root) is
 // deliberately NOT used here.
 import fs from 'fs/promises';
+import { projectDirStem } from './sessionOwnership.ts';
 import path from 'path';
 import crypto from 'crypto';
 import { execFile } from 'child_process';
@@ -46,7 +47,7 @@ function firebaseProjectDir(sessionId?: string): { dir: string; dirName: string 
   if (!sessionId || !/^[A-Za-z0-9_-]+$/.test(sessionId)) {
     return { error: 'Firebase setup needs a chat session project — open a chat and ask there so files land in your own project.' };
   }
-  const dirName = `projects/${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+  const dirName = `projects/${projectDirStem(sessionId)}`;
   const dir = canonicalizePath(path.resolve(process.cwd(), dirName));
   const projectsRoot = canonicalizePath(path.resolve(process.cwd(), 'projects'));
   if (!dir.startsWith(projectsRoot + path.sep)) {

@@ -746,6 +746,12 @@ export function touchFreeTierOwnerTurn(nowMs: number = Date.now()): void {
   if (ownerActiveCount > 0) lastOwnerActivityMs = nowMs;
 }
 
+// Pass2 B28-L6: waiter identity is uid-or-IP, not the forgeable
+// pairing id — rotating pairings used to flood/evict the waiter map.
+function waiterKey(hashed: HashedIdentity): string {
+  return hashed.uid ? `uid:${hashed.uid}` : `ip:${hashed.ip}`;
+}
+
 function concurrencyRefusal(
   hashed: HashedIdentity,
   isBuild: boolean,
@@ -757,17 +763,18 @@ function concurrencyRefusal(
     if (nowMs - since > FREE_WAITER_TTL_MS) freeWaiters.delete(key);
   }
   if (isBuild && ownerActiveCount > 0) return refuse('FREE_TIER_BUSY', 60);
+  const wKey = waiterKey(hashed);
   if (activeSlots.size >= cfg.concurrency) {
-    if (hashed.pairing && !freeWaiters.has(hashed.pairing)) {
+    if (!freeWaiters.has(wKey)) {
       if (freeWaiters.size >= 1000) freeWaiters.delete(freeWaiters.keys().next().value as string);
-      freeWaiters.set(hashed.pairing, nowMs);
+      freeWaiters.set(wKey, nowMs);
     }
     return refuse('FREE_TIER_BUSY', 30);
   }
-  if (freeWaiters.size > 0 && hashed.pairing) {
+  if (freeWaiters.size > 0) {
     const oldestWaiter = freeWaiters.keys().next().value as string;
-    if (oldestWaiter !== hashed.pairing) {
-      if (!freeWaiters.has(hashed.pairing)) freeWaiters.set(hashed.pairing, nowMs);
+    if (oldestWaiter !== wKey) {
+      if (!freeWaiters.has(wKey)) freeWaiters.set(wKey, nowMs);
       return refuse('FREE_TIER_BUSY', 15);
     }
   }
@@ -786,7 +793,7 @@ function concurrencyRefusal(
 }
 
 function takeSlot(hashed: HashedIdentity, isBuild: boolean, nowMs: number, cfg: FreeTierCapsConfig): string {
-  if (hashed.pairing) freeWaiters.delete(hashed.pairing);
+  freeWaiters.delete(waiterKey(hashed));
   const slotId = crypto.randomBytes(12).toString('hex');
   const wasIdle = activeSlots.size === 0;
   activeSlots.set(slotId, {

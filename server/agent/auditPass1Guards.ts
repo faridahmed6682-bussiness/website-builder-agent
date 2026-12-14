@@ -82,23 +82,38 @@ export function generatedImageExtension(buf: Buffer): string | null {
 
 /** A22-M2: session-scope a model-supplied image name so one session
  * cannot overwrite another's asset. A UUID name (already unique)
- * passes through unchanged. */
-export function sessionScopedImageName(rawName: string, sessionId: string | undefined | null): string {
+ * passes through unchanged. Pass2 B22-M8: the suffix is a fresh UUID,
+ * not a hash of the session id — the old 8-hex tag was guessable by
+ * anyone who knew (or could enumerate) a session id, and /generated
+ * is served without ownership. sessionId is kept for call-site
+ * compatibility only. */
+export function sessionScopedImageName(rawName: string, sessionId?: string | undefined | null): string {
+  void sessionId;
   const clean = rawName.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80) || 'image';
   if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(clean)) return clean;
-  const tag = sessionId
-    ? crypto.createHash('sha256').update(sessionId).digest('hex').slice(0, 8)
-    : 'shared';
-  return `${clean}-${tag}`;
+  return `${clean}-${crypto.randomUUID()}`;
 }
 
-/** A22-H3: signed, expiring preview share token for one session.
- * Format `<expMs>.<hmacHex>`; verification is constant-time and
- * bound to the exact session segment. */
-export function mintShareToken(secret: string, sessionSegment: string, ttlMs: number, nowMs: number = Date.now()): string {
+/** A22-H3 + Pass2 B22-M2: signed, expiring preview share token for
+ * one session, bound to the session's recorded OWNER and a per-session
+ * revocation epoch. Format `<expMs>.<epoch>.<hmacHex>`; verification
+ * is constant-time. Changing the owner or bumping the epoch (revoke
+ * endpoint) invalidates every outstanding link. Pre-Pass2 two-part
+ * tokens are rejected — outstanding links (max 7 days) must be
+ * re-minted. */
+export function mintShareToken(
+  secret: string,
+  sessionSegment: string,
+  ttlMs: number,
+  nowMs: number = Date.now(),
+  ownerKey: string = '',
+  epoch: number = 0,
+): string {
   const exp = nowMs + ttlMs;
-  const sig = crypto.createHmac('sha256', secret).update(`${sessionSegment}.${String(exp)}`).digest('hex');
-  return `${String(exp)}.${sig}`;
+  const sig = crypto.createHmac('sha256', secret)
+    .update(`v2.${sessionSegment}.${ownerKey}.${String(epoch)}.${String(exp)}`)
+    .digest('hex');
+  return `${String(exp)}.${String(epoch)}.${sig}`;
 }
 
 export function verifyShareToken(
@@ -106,15 +121,30 @@ export function verifyShareToken(
   sessionSegment: string,
   token: string | undefined | null,
   nowMs: number = Date.now(),
+  ownerKey: string = '',
+  epoch: number = 0,
 ): boolean {
   if (!token) return false;
-  const dot = token.indexOf('.');
-  if (dot <= 0) return false;
-  const exp = Number(token.slice(0, dot));
-  const sig = token.slice(dot + 1);
-  if (!Number.isFinite(exp) || exp < nowMs || !/^[0-9a-f]{64}$/.test(sig)) return false;
-  const expected = crypto.createHmac('sha256', secret).update(`${sessionSegment}.${String(exp)}`).digest('hex');
+  const parts = token.split('.');
+  if (parts.length !== 3) return false;
+  const exp = Number(parts[0]);
+  const tokenEpoch = Number(parts[1]);
+  const sig = parts[2] ?? '';
+  if (!Number.isFinite(exp) || exp < nowMs) return false;
+  if (!Number.isInteger(tokenEpoch) || tokenEpoch !== epoch) return false;
+  if (!/^[0-9a-f]{64}$/.test(sig)) return false;
+  const expected = crypto.createHmac('sha256', secret)
+    .update(`v2.${sessionSegment}.${ownerKey}.${String(epoch)}.${String(exp)}`)
+    .digest('hex');
   return crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected));
+}
+
+/** Pass2 B22-M2: expiry embedded in a share token (for cookie maxAge
+ * = remaining token life), or null when unparseable. */
+export function shareTokenExpiry(token: string | undefined | null): number | null {
+  if (!token) return null;
+  const exp = Number(token.split('.')[0]);
+  return Number.isFinite(exp) && exp > 0 ? exp : null;
 }
 
 /** A28-L2/L5: sliding-window bucket. Timestamps per key, pruned on
@@ -126,15 +156,29 @@ export class SlidingWindowBuckets {
   private readonly maxEntries: number;
   constructor(maxEntries: number = 5000) { this.maxEntries = maxEntries; }
 
-  /** Would `cost` more hits on every key fit inside the window? */
+  /** Would `cost` more hits on every key fit inside the window?
+   * Pass2 B28-L1: cost is clamped to the smallest key max — a cost
+   * above max could NEVER fit, so the caller got a permanent 429
+   * with a misleading retry-after. Retry-after is when enough hits
+   * age out for THIS cost, not when the oldest hit ages out.
+   * Pass2 B28-L2: peeking an existing key refreshes its LRU position
+   * so refused-but-active buckets are not evicted before idle ones. */
   peek(keys: readonly string[], max: number | readonly number[], windowMs: number, nowMs: number, cost: number = 1): { allowed: boolean; retryAfterSeconds: number } {
+    const maxima = keys.map((_, i) => (Array.isArray(max) ? (max[i] ?? max[0] ?? 0) : max));
+    const minMax = maxima.length > 0 ? Math.min(...maxima) : cost;
+    const effCost = minMax > 0 ? Math.min(cost, minMax) : cost;
     let retryAfterSeconds = 0;
     keys.forEach((key, i) => {
-      const keyMax = Array.isArray(max) ? (max[i] ?? max[0] ?? 0) : max;
+      const keyMax = maxima[i] ?? 0;
       const arr = this.prune(key, windowMs, nowMs);
-      if (arr.length + cost > keyMax) {
-        const oldest = arr[0] ?? nowMs;
-        retryAfterSeconds = Math.max(retryAfterSeconds, Math.ceil((oldest + windowMs - nowMs) / 1000));
+      if (arr.length > 0 && this.hits.has(key)) {
+        this.hits.delete(key);
+        this.hits.set(key, arr);
+      }
+      if (arr.length + effCost > keyMax) {
+        const idx = Math.min(arr.length - 1, Math.max(0, arr.length + effCost - keyMax - 1));
+        const freeing = arr[idx] ?? nowMs;
+        retryAfterSeconds = Math.max(retryAfterSeconds, Math.max(1, Math.ceil((freeing + windowMs - nowMs) / 1000)));
       }
     });
     return { allowed: retryAfterSeconds === 0, retryAfterSeconds };
@@ -156,8 +200,12 @@ export class SlidingWindowBuckets {
   }
 
   check(keys: readonly string[], max: number | readonly number[], windowMs: number, nowMs: number = Date.now(), cost: number = 1): { allowed: boolean; retryAfterSeconds: number } {
-    const verdict = this.peek(keys, max, windowMs, nowMs, cost);
-    if (verdict.allowed) this.commit(keys, windowMs, nowMs, cost);
+    // Pass2 B28-L1: commit the same clamped cost peek judged.
+    const maxima = keys.map((_, i) => (Array.isArray(max) ? (max[i] ?? max[0] ?? 0) : max));
+    const minMax = maxima.length > 0 ? Math.min(...maxima) : cost;
+    const effCost = minMax > 0 ? Math.min(cost, minMax) : cost;
+    const verdict = this.peek(keys, max, windowMs, nowMs, effCost);
+    if (verdict.allowed) this.commit(keys, windowMs, nowMs, effCost);
     return verdict;
   }
 
@@ -169,4 +217,121 @@ export class SlidingWindowBuckets {
     else if (kept.length !== arr.length) this.hits.set(key, kept);
     return kept;
   }
+}
+
+/** Pass2 B28-H1: canonical route path for throttle/gate
+ * classification. Express routing is case-insensitive and
+ * trailing-slash tolerant, and absolute-form request targets route
+ * too — classification on the raw originalUrl let `/API/CHAT`,
+ * `/api/chat/` or `http://host/api/chat` fall into the generous
+ * general bucket. Normalise: absolute-form → pathname, strip query,
+ * resolve dot segments, collapse duplicate slashes, lowercase, strip
+ * trailing slash (except root). Percent-escapes are left as-is
+ * (Express matches literal segments; `%2F` does not become `/`). */
+export function normalizeRoutePath(rawUrl: string | undefined | null): string {
+  let raw = typeof rawUrl === 'string' && rawUrl ? rawUrl : '/';
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
+    try {
+      raw = new URL(raw).pathname;
+    } catch {
+      raw = '/';
+    }
+  } else {
+    const q = raw.indexOf('?');
+    if (q >= 0) raw = raw.slice(0, q);
+    const h = raw.indexOf('#');
+    if (h >= 0) raw = raw.slice(0, h);
+  }
+  if (!raw.startsWith('/')) raw = `/${raw}`;
+  // Resolve dot segments the way URL parsing does, without decoding.
+  const out: string[] = [];
+  for (const seg of raw.split('/')) {
+    if (seg === '' || seg === '.') continue;
+    if (seg === '..') { out.pop(); continue; }
+    out.push(seg);
+  }
+  return `/${out.join('/')}`.toLowerCase();
+}
+
+/** Pass2 B28-M1/H3: throttle identity for an IP. IPv6 addresses are
+ * aggregated to their /64 (a single host routinely owns the whole
+ * /64, so per-/128 buckets were rotation-trivial); IPv4-mapped IPv6
+ * is unwrapped. Returns 'unknown' for empty input. */
+export function throttleIpKey(ip: string | undefined | null): string {
+  let a = (ip ?? '').trim().toLowerCase();
+  if (!a) return 'unknown';
+  if (a.startsWith('::ffff:')) a = a.slice('::ffff:'.length);
+  const zone = a.indexOf('%');
+  if (zone >= 0) a = a.slice(0, zone);
+  if (!a.includes(':')) return a;
+  // Expand IPv6 to 8 groups (handles :: compression; embedded IPv4
+  // tail counts as two groups).
+  let tail: number[] = [];
+  let head = a;
+  const lastColon = a.lastIndexOf(':');
+  const lastPart = a.slice(lastColon + 1);
+  if (lastPart.includes('.')) {
+    const octets = lastPart.split('.').map((n) => Number(n));
+    if (octets.length === 4 && octets.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
+      tail = [((octets[0] ?? 0) << 8) | (octets[1] ?? 0), ((octets[2] ?? 0) << 8) | (octets[3] ?? 0)];
+      head = a.slice(0, lastColon);
+    }
+  }
+  const halves = head.split('::');
+  const left = halves[0] ? halves[0].split(':').filter(Boolean) : [];
+  const right = halves.length > 1 && halves[1] ? halves[1].split(':').filter(Boolean) : [];
+  const groups: string[] = [...left];
+  const missing = 8 - tail.length - left.length - right.length;
+  for (let i = 0; i < Math.max(0, missing); i += 1) groups.push('0');
+  groups.push(...right);
+  const first4 = groups.slice(0, 4).map((g) => (parseInt(g, 16) || 0).toString(16));
+  while (first4.length < 4) first4.push('0');
+  return `${first4.join(':')}::/64`;
+}
+
+/** Pass2 B28-H3: client IP from X-Forwarded-For when (and only when)
+ * a trusted proxy appends it — the LAST entry is the one the proxy
+ * itself observed; earlier entries are caller-supplied. Falls back
+ * to the socket address. */
+export function clientIpFromForwarded(
+  forwardedFor: string | string[] | undefined,
+  socketAddress: string | undefined | null,
+  trustProxy: boolean,
+): string {
+  if (trustProxy && forwardedFor) {
+    const raw = Array.isArray(forwardedFor) ? forwardedFor.join(',') : forwardedFor;
+    const parts = raw.split(',').map((p) => p.trim()).filter(Boolean);
+    const last = parts[parts.length - 1];
+    if (last) return last;
+  }
+  return socketAddress ?? 'unknown';
+}
+
+/** Pass2 B28-L4: rate-limited error logger — first `maxPerWindow`
+ * lines per window pass, the rest are counted and summarised once,
+ * so a flood of body-parse/5xx errors cannot fill the log (and the
+ * CPU that formats it) unbounded. */
+export function makeLogLimiter(
+  log: (line: string) => void,
+  maxPerWindow: number = 20,
+  windowMs: number = 60_000,
+): (line: string) => void {
+  let windowStart = 0;
+  let emitted = 0;
+  let suppressed = 0;
+  return (line: string) => {
+    const now = Date.now();
+    if (now - windowStart >= windowMs) {
+      if (suppressed > 0) log(`[log-limiter] suppressed ${String(suppressed)} similar error line(s) in the last window`);
+      windowStart = now;
+      emitted = 0;
+      suppressed = 0;
+    }
+    if (emitted < maxPerWindow) {
+      emitted += 1;
+      log(line);
+    } else {
+      suppressed += 1;
+    }
+  };
 }

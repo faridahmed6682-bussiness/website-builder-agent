@@ -298,7 +298,7 @@ await check('M2 static: Google sign-in hydrates and mints fresh for a revoked id
   const signin = sliceFrom("app.post('/api/google/signin'", 9000);
   assert.ok(signin.indexOf('ensurePairingRegistryReady()') < signin.indexOf('storeFirebaseIdentity(pairingId, profile)'), 'hydrate before identity store');
   assert.ok(signin.includes('isPairingRevoked(presentedPairingId)'), 'presented id revocation is checked');
-  assert.ok(signin.includes('forceNew: presentedRevoked'), 'a revoked presented id mints a fresh pairing');
+  assert.ok(signin.includes('presentedRevoked || accountSwitch') && signin.includes('forceNew: mintingNew'), 'a revoked presented id mints a fresh pairing');
 });
 
 await check('M3/L1 static: unpair mirrors revoke cleanup; revoke hydrates and flushes cookie claims', () => {

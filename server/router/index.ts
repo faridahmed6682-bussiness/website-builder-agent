@@ -1769,7 +1769,15 @@ export function mountRouter(app: Express): void {
   // completion RPM/concurrency caps.
   const failedAuthBuckets = new SlidingWindowBuckets();
   const completionBuckets = new SlidingWindowBuckets();
+  // Pass2 B28-L3: success-path throttle for models/status (was
+  // failed-auth only) + an owner reserve in completion concurrency:
+  // the agent's own internal calls (loopback) keep 2 of 8 slots.
+  const readBuckets = new SlidingWindowBuckets(2000);
   let activeCompletions = 0;
+  const isLoopback = (req: Request): boolean => {
+    const ip = (req.ip || '').replace(/^::ffff:/, '');
+    return ip === '::1' || ip.startsWith('127.');
+  };
   const requireRouterKey = (req: Request, res: ExpressResponse, next: () => void): void => {
     // A20-L2: timing-safe compare (was `===`) — the server-token check
     // in server/auth.ts already uses crypto.timingSafeEqual.
@@ -1788,7 +1796,8 @@ export function mountRouter(app: Express): void {
 
   app.post('/v1/chat/completions', requireRouterKey, (req, res) => {
     const rpm = completionBuckets.check([`ip:${req.ip || 'unknown'}`], 600, 60_000);
-    if (!rpm.allowed || activeCompletions >= 8) {
+    const concurrencyCap = isLoopback(req) ? 8 : 6;
+    if (!rpm.allowed || activeCompletions >= concurrencyCap) {
       res.setHeader('Retry-After', String(rpm.retryAfterSeconds || 30));
       res.status(429).json({ error: { message: 'Router busy — too many completions in flight, please retry shortly.', type: 'rate_limit_error' } });
       return;
@@ -1970,7 +1979,13 @@ export function mountRouter(app: Express): void {
     res.status(501).json({ error: { message: 'Image generation is not supported by the embedded router: no free image backend is configured. Set FREE_LLM_API_URL to an external FreeLLMAPI image endpoint.', type: 'unsupported' } });
   });
 
-  app.get('/v1/models', requireRouterKey, (_req, res) => {
+  app.get('/v1/models', requireRouterKey, (req, res) => {
+    const verdict = readBuckets.check([`ip:${req.ip || 'unknown'}`], 120, 60_000);
+    if (!verdict.allowed) {
+      res.setHeader('Retry-After', String(verdict.retryAfterSeconds));
+      res.status(429).json({ error: { message: 'Too many router read requests — please wait a minute.', type: 'rate_limit_error' } });
+      return;
+    }
     const ids = listCatalogIds();
     res.json({
       object: 'list',
@@ -1978,7 +1993,13 @@ export function mountRouter(app: Express): void {
     });
   });
 
-  app.get('/v1/router/status', requireRouterKey, (_req, res) => {
+  app.get('/v1/router/status', requireRouterKey, (req, res) => {
+    const verdict = readBuckets.check([`ip:${req.ip || 'unknown'}`], 120, 60_000);
+    if (!verdict.allowed) {
+      res.setHeader('Retry-After', String(verdict.retryAfterSeconds));
+      res.status(429).json({ error: { message: 'Too many router read requests — please wait a minute.', type: 'rate_limit_error' } });
+      return;
+    }
     void (async () => {
       try {
         // R2-P1-S23-L7: aggregate counts only — the full per-key

@@ -1079,7 +1079,7 @@ export default function App() {
     setActiveMode(isAppMode(sess.mode) ? sess.mode : loadStoredActiveMode());
     const sessHtml = safeHtml(sess.generatedHtml) || extractHtmlFromChatMessages(sessMessages) || null;
     setCurrentSessionHtml(sessHtml);
-    const sessPreviewUrl = (typeof sess.previewUrl === 'string' && sess.previewUrl.startsWith('/')) ? sess.previewUrl : `/projects/${sess.id}/index.html`;
+    const sessPreviewUrl = (typeof sess.previewUrl === 'string' && sess.previewUrl.startsWith('/')) ? sess.previewUrl : `/projects/${encodeURIComponent(sess.id)}/index.html`;
     setPreviewUrl(`${window.location.origin}${sessPreviewUrl}?t=${String(Date.now())}`);
     setPreviewKey((k) => k + 1);
     // R2-P2-S24-L2: a pulled session is not the cached build.
@@ -3584,7 +3584,7 @@ export default function App() {
           files: cachedProjectFiles?.files,
           generatedHtml: html || undefined,
         });
-        const sessionUrl = (typeof session.previewUrl === 'string' && session.previewUrl.startsWith('/')) ? session.previewUrl : `/projects/${session.id}/index.html`;
+        const sessionUrl = (typeof session.previewUrl === 'string' && session.previewUrl.startsWith('/')) ? session.previewUrl : `/projects/${encodeURIComponent(session.id)}/index.html`;
         setPreviewUrl(`${window.location.origin}${sessionUrl}?t=${String(Date.now())}`);
         setPreviewKey(k => k + 1);
         setLiveBrowserTabs([]);
@@ -5042,7 +5042,7 @@ export default function App() {
                     } else if (currentSessionId) {
                       // CLI-M6: a new, empty chat has no site to open —
                       // never fall back to the shared /projects/index.html.
-                      window.open(previewUrl || `/projects/${currentSessionId}/index.html`, '_blank', 'noopener');
+                      window.open(previewUrl || `/projects/${encodeURIComponent(currentSessionId ?? '')}/index.html`, '_blank', 'noopener');
                     }
                   }}
                   className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-all"
@@ -5161,7 +5161,7 @@ export default function App() {
                   ) : (
                     <iframe
                       key={`mob-url-${String(previewKey)}`}
-                      src={previewUrl || `/projects/${currentSessionId}/index.html`}
+                      src={previewUrl || `/projects/${encodeURIComponent(currentSessionId ?? '')}/index.html`}
                       className="w-full h-full border-none bg-white pt-5"
                       title={`Mobile Preview - ${currentSessionTitle}`}
                       sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads"
@@ -5186,7 +5186,7 @@ export default function App() {
                 ) : (
                   <iframe
                     key={`desk-url-${String(previewKey)}`}
-                    src={previewUrl || `/projects/${currentSessionId}/index.html`}
+                    src={previewUrl || `/projects/${encodeURIComponent(currentSessionId ?? '')}/index.html`}
                     className="w-full h-full border-none bg-white"
                     title={`Live Preview - ${currentSessionTitle}`}
                     sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads"

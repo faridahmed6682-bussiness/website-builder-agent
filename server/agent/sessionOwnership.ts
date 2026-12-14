@@ -171,6 +171,8 @@ let ownersFileOverride: string | null = null;
 /** Test-only override for the registry file (same pattern as
  * setDeployServicesCloudHandleForTests). Production never sets it. */
 export function setSessionOwnersFileForTests(filePath: string | null): void {
+  pruneVerdictCache.clear();
+  lastPruneNoEvict = null;
   ownersFileOverride = filePath;
   ownersCache = null;
   ownersHydrated = false;
@@ -476,6 +478,35 @@ export function countSessionsForOwner(ownerKey: string): number {
   return Object.values(loadOwners()).filter((r) => ownerMatches(r.owner, ownerKey)).length;
 }
 
+/** Pass2 B01-M2/B22-H3: registry keys (project-dir stems) recorded
+ * to one owner — the per-owner disk-quota total walks these dirs. */
+export function listSessionIdsForOwner(ownerKey: string): string[] {
+  return Object.entries(loadOwners())
+    .filter(([, r]) => ownerMatches(r.owner, ownerKey))
+    .map(([id]) => id);
+}
+
+/** Pass2 B22-M9: per-project-directory mutex. Restore/clone/snapshot
+ * swaps rename whole directories; two concurrent operations on the
+ * same project interleaved renames and lost files. Keyed by stem;
+ * different projects never block each other. */
+const projectDirLocks = new Map<string, Promise<unknown>>();
+export async function withProjectDirLock<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+  const key = projectDirStem(sessionId);
+  const prior = projectDirLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const chained = prior.then(() => gate);
+  projectDirLocks.set(key, chained);
+  await prior.catch(() => undefined);
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (projectDirLocks.get(key) === chained) projectDirLocks.delete(key);
+  }
+}
+
 /** Await the latest cloud write kicked off by a claim/prune (the file
  * already holds it synchronously). Races a 10 s timer so a hung
  * Firestore can never stall a request. */
@@ -540,6 +571,14 @@ export function sessionOwnerRecordCount(): number {
  * evicted the just-claimed record itself, silently voiding the claim.
  * Both are gone: only no-data records are evicted, and the cap is
  * soft when every record holds data. */
+// Pass2 B01-M3: prune ran on EVERY claim past the cap — ~5,000
+// has-data probes (statSync + chats read) synchronously per claim,
+// evicting nothing when every record held data. Verdicts are cached
+// (has-data 10 min, no-data 60 s) and a prune that evicted nothing
+// is not repeated for 30 s unless the registry grew materially.
+const pruneVerdictCache = new Map<string, { hasData: boolean; at: number }>();
+let lastPruneNoEvict: { at: number; size: number; maxRecords: number } | null = null;
+
 export function pruneSessionOwners(
   maxRecords: number = maxRecordsOverride ?? SESSION_OWNERS_MAX_RECORDS,
   exemptId?: string,
@@ -547,17 +586,33 @@ export function pruneSessionOwners(
   const owners = loadOwners();
   const ids = Object.keys(owners);
   if (ids.length <= maxRecords) return 0;
+  const nowMs = Date.now();
+  if (
+    lastPruneNoEvict
+    && lastPruneNoEvict.maxRecords === maxRecords
+    && nowMs - lastPruneNoEvict.at < 30_000
+    && ids.length <= lastPruneNoEvict.size + 16
+    && exemptId === undefined
+  ) return 0;
   // R2-P2-S16-M4: one directory read for the whole prune, not one
   // per record (at the 5000 cap the old shape did ~5000 readdirSync
   // calls synchronously on every claim).
   const chatStems = readChatStemSet();
   const withAge = ids
-    .map((id) => ({
-      id,
-      createdAt: owners[id].createdAt,
-      hasData: sessionHasStoredData(id, chatStems),
-    }))
+    .map((id) => {
+      const cached = pruneVerdictCache.get(id);
+      const ttl = cached?.hasData ? 10 * 60_000 : 60_000;
+      let hasData: boolean;
+      if (cached && nowMs - cached.at < ttl) {
+        hasData = cached.hasData;
+      } else {
+        hasData = sessionHasStoredData(id, chatStems);
+        pruneVerdictCache.set(id, { hasData, at: nowMs });
+      }
+      return { id, createdAt: owners[id].createdAt, hasData };
+    })
     .sort((a, b) => a.createdAt - b.createdAt);
+  if (pruneVerdictCache.size > SESSION_OWNERS_MAX_RECORDS * 2) pruneVerdictCache.clear();
   // Collect the doomed ids first, then rebuild the registry without
   // them — `delete owners[key]` is banned by lint (no-dynamic-delete),
   // and rebuilding keeps the save a single whole-file write.
@@ -573,6 +628,29 @@ export function pruneSessionOwners(
       doomed.add(rec.id);
       evicted++;
     }
+  }
+  // Pass2 B01-M3: the cap was purely soft — a registry where every
+  // record holds data grew without bound. Only at >2x the cap, and
+  // only records claimed over a year ago, has-data records become
+  // evictable (oldest first); the session then reads as legacy-owned
+  // (owner pool keeps access, a non-owner pairing loses it — the
+  // same trade the pairing registry makes at 180 days).
+  if (evicted < excess && ids.length > maxRecords * 2) {
+    const yearAgo = nowMs - 365 * 24 * 60 * 60 * 1000;
+    for (const rec of withAge) {
+      if (evicted >= excess) break;
+      if (rec.id === exemptId || doomed.has(rec.id)) continue;
+      if (rec.createdAt < yearAgo) {
+        doomed.add(rec.id);
+        evicted++;
+      }
+    }
+  }
+  if (evicted === 0) {
+    lastPruneNoEvict = { at: nowMs, size: ids.length, maxRecords };
+  } else {
+    lastPruneNoEvict = null;
+    for (const id of doomed) pruneVerdictCache.delete(id);
   }
   if (evicted > 0) {
     const kept: Record<string, OwnerRecord> = {};
@@ -638,6 +716,8 @@ function queueOwnersCloudSave(snapshot: SessionOwnersSnapshot, updatedAtMs: numb
  * Also resets the cloud hydrate state, so the next ensure re-runs the
  * cloud-first merge exactly as a fresh process would. */
 export function resetSessionOwnershipForTests(): void {
+  pruneVerdictCache.clear();
+  lastPruneNoEvict = null;
   ownersCache = null;
   ownersHydrated = false;
   ownersHydratePromise = null;

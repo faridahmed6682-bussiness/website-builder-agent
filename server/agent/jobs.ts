@@ -17,7 +17,7 @@ import { scrubKeyMaterial } from './keyScrub.ts';
 import fs from 'fs/promises';
 import path from 'path';
 import { newSessionId, ownerMatches } from './sessionOwnership.ts';
-import { isPairingRevoked } from './pairingRegistry.ts';
+import { isPairingRevoked, isOwnerPairing } from './pairingRegistry.ts';
 import { TURN_ALREADY_RUNNING_ERROR_PREFIX } from './turnState.ts';
 import type { CloudMirror } from './cloudMirror.ts';
 
@@ -643,7 +643,11 @@ async function pump(): Promise<void> {
   try {
     await loadJobs();
     while (!jobWorkerStopped && jobs.some((j) => j.status === 'queued' && !deferredJobIds.has(j.id))) {
-      const job = jobs.find((j) => j.status === 'queued' && !busySessions.has(j.sessionId) && !deferredJobIds.has(j.id));
+      // Pass2 B28-M5: owner lane — legacy/owner-pairing jobs run
+      // ahead of queued visitor jobs (FIFO within each lane).
+      const runnable = (j: Job): boolean => j.status === 'queued' && !busySessions.has(j.sessionId) && !deferredJobIds.has(j.id);
+      const job = jobs.find((j) => runnable(j) && (!j.pairingId || isOwnerPairing(j.pairingId)))
+        ?? jobs.find(runnable);
       if (!job) {
         // Only session-busy jobs are queued: wait (with backoff) for
         // the running turn(s) to settle, then retry them. A09-L3:

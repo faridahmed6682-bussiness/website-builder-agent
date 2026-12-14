@@ -1479,9 +1479,9 @@ export const MAX_ACTIVE_DEPLOYS = 60;
 let runningDeploys = 0;
 /** A09-L5: queued deploys time out instead of waiting forever. */
 export const DEPLOY_SLOT_QUEUE_TIMEOUT_MS = 10 * 60_000;
-interface DeployWaiter { jobId: string; grant: () => void; fail: (err: Error) => void; timer: ReturnType<typeof setTimeout> }
+interface DeployWaiter { jobId: string; priority: boolean; grant: () => void; fail: (err: Error) => void; timer: ReturnType<typeof setTimeout> }
 const deployWaiters: DeployWaiter[] = [];
-function acquireDeploySlot(jobId: string): Promise<void> {
+function acquireDeploySlot(jobId: string, priority: boolean = false): Promise<void> {
   if (runningDeploys < MAX_CONCURRENT_DEPLOYS) {
     runningDeploys += 1;
     return Promise.resolve();
@@ -1489,6 +1489,7 @@ function acquireDeploySlot(jobId: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const waiter: DeployWaiter = {
       jobId,
+      priority,
       grant: () => { clearTimeout(waiter.timer); runningDeploys += 1; resolve(); },
       fail: (err) => { clearTimeout(waiter.timer); reject(err); },
       timer: setTimeout(() => {
@@ -1498,7 +1499,14 @@ function acquireDeploySlot(jobId: string): Promise<void> {
       }, DEPLOY_SLOT_QUEUE_TIMEOUT_MS),
     };
     waiter.timer.unref?.();
-    deployWaiters.push(waiter);
+    // Pass2 B28-M5: owner deploys queue ahead of visitor deploys.
+    if (priority) {
+      const i = deployWaiters.findIndex((w) => !w.priority);
+      if (i >= 0) deployWaiters.splice(i, 0, waiter);
+      else deployWaiters.push(waiter);
+    } else {
+      deployWaiters.push(waiter);
+    }
   });
 }
 function releaseDeploySlot(): void {
@@ -1623,7 +1631,13 @@ export function startDeploy(opts: {
   // R2-P2-S10-L4: refuse beyond the total active cap (running +
   // queued + guard-held triggered) instead of growing without bound.
   const activeCount = [...jobs.values()].filter((j) => deployJobBlocksRetry(j)).length;
-  const overActiveCap = !validationError && activeCount >= MAX_ACTIVE_DEPLOYS;
+  // Pass2 B28-M5: per-pairing active cap — one visitor could fill
+  // all 60 active slots. Owner/legacy exempt.
+  const pairingActive = [...jobs.values()]
+    .filter((j) => deployJobBlocksRetry(j) && (j.pairingId ?? null) === (opts.pairingId ?? null)).length;
+  const overPairingCap = !validationError
+    && opts.pairingId != null && !isOwnerPairing(opts.pairingId) && pairingActive >= 5;
+  const overActiveCap = !validationError && (activeCount >= MAX_ACTIVE_DEPLOYS || overPairingCap);
   const rejected = validationError !== null || overActiveCap;
   const job: DeployJob = {
     id: `deploy_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
@@ -1698,7 +1712,7 @@ export function startDeploy(opts: {
     }
     let slotAcquired = false;
     try {
-      await acquireDeploySlot(job.id);
+      await acquireDeploySlot(job.id, opts.pairingId == null || isOwnerPairing(opts.pairingId));
       slotAcquired = true;
       if (job.cancelRequested) throw new Error('Deploy cancelled by the user.');
       // ---- 1. Build check -------------------------------------------------

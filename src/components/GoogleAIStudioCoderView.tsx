@@ -73,7 +73,6 @@ import {
   type CheckpointRestoreResult,
 } from '../lib/db';
 import QRCode from 'qrcode';
-import { buildPreviewShareUrl } from '../lib/share';
 
 
 /** Chat modes shared with App.tsx (same union, defined here so this view
@@ -910,12 +909,25 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     activePf.files &&
     ('/index.html' in activePf.files || 'index.html' in activePf.files)
   );
+  // Pass2 B22-L2/H2: judge the preview URL by its exact decoded
+  // /projects/<segment>/ — a substring match let another session's
+  // URL (id containing ours) through; the no-session fallback is an
+  // empty placeholder segment, never the shared root site.
+  const previewUrlMatchesSession = (url: string): boolean => {
+    if (!currentSessionId) return false;
+    try {
+      const parsed = new URL(url, window.location.origin);
+      const seg = parsed.pathname.split('/').filter(Boolean);
+      return seg[0] === 'projects' && seg.length >= 2
+        && decodeURIComponent(seg[1]) === currentSessionId;
+    } catch { return false; }
+  };
   const resolvedPreviewBase =
-    previewUrl && (!currentSessionId || previewUrl.includes(currentSessionId))
+    previewUrl && previewUrlMatchesSession(previewUrl)
       ? previewUrl
       : currentSessionId
-        ? `/${sessionIndexPath}`
-        : '/projects/index.html';
+        ? `/projects/${encodeURIComponent(currentSessionId)}/index.html`
+        : '/projects/__empty__/index.html';
   const previewSep = resolvedPreviewBase.includes('?') ? '&' : '?';
   const diskPreviewSrc = `${resolvedPreviewBase}${previewSep}v=${String(previewKey)}`;
   // Serve via same-origin HTTP URL whenever disk files exist so multi-file CSS/JS/subpages
@@ -940,26 +952,28 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   // showed "QR কোড তৈরি হচ্ছে…" forever after a failure.
   const [shareQrError, setShareQrError] = useState(false);
   const [shareCopied, setShareCopied] = useState(false);
-  const baseShareUrl = noProjectYet
-    ? null
-    : buildPreviewShareUrl(window.location.origin, previewUrl, currentSessionId);
-  // A22-H3: share links carry a signed, expiring token minted by
-  // the owner-only endpoint; the plain URL stays as fallback for
-  // legacy projects / mint failure.
+  // Pass2 B22-M2: ONLY the signed token URL is shareable — the
+  // plain URL 403s for anyone else, so showing/copying/QR-ing it
+  // first handed out a dead link. No QR/copy until the mint lands;
+  // a mint failure says so.
   const [tokenShareUrl, setTokenShareUrl] = useState<string | null>(null);
+  const [shareMintError, setShareMintError] = useState(false);
   useEffect(() => {
     setTokenShareUrl(null);
+    setShareMintError(false);
     if (!shareOpen || !currentSessionId || noProjectYet) return;
     let cancelled = false;
     void fetch(`/api/projects/${encodeURIComponent(currentSessionId)}/share-token`, { method: 'POST' })
       .then(async (r) => (r.ok ? (await r.json()) as { sharePath?: string } : null))
       .then((data) => {
-        if (!cancelled && data?.sharePath) setTokenShareUrl(`${window.location.origin}${data.sharePath}`);
+        if (cancelled) return;
+        if (data?.sharePath) setTokenShareUrl(`${window.location.origin}${data.sharePath}`);
+        else setShareMintError(true);
       })
-      .catch(() => undefined);
+      .catch(() => { if (!cancelled) setShareMintError(true); });
     return () => { cancelled = true; };
   }, [shareOpen, currentSessionId, noProjectYet]);
-  const shareUrl = tokenShareUrl ?? baseShareUrl;
+  const shareUrl = tokenShareUrl;
   useEffect(() => {
     if (!shareOpen || !shareUrl) {
       setShareQrUrl(null);
@@ -3193,13 +3207,19 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                         </button>
                       </div>
                       <p className="mt-2 text-[11px] text-slate-500 leading-relaxed">
-                        ফোনের ক্যামেরা দিয়ে QR কোড স্ক্যান করলে এই প্রিভিউ খুলবে।
+                        ফোনের ক্যামেরা দিয়ে QR কোড স্ক্যান করলে এই প্রিভিউ খুলবে। লিংকটি ৭ দিন পর্যন্ত কাজ করবে; মালিক চাইলে যেকোনো সময় সব শেয়ার লিংক বাতিল করতে পারেন।
                       </p>
                     </>
-                  ) : (
+                  ) : shareMintError ? (
+                    <p className="text-xs text-amber-400 leading-relaxed">
+                      শেয়ার লিংক তৈরি হয়নি — প্রজেক্টটি এই ব্রাউজারের না হলে বা এখনো সেভ না হলে এমন হয়। প্যানেল বন্ধ করে আবার খুলুন।
+                    </p>
+                  ) : noProjectYet ? (
                     <p className="text-xs text-slate-400 leading-relaxed">
                       এখনো কোনো প্রিভিউ তৈরি হয়নি — প্রথমে একটি সাইট বানান, তারপর এখান থেকে লিংক কপি বা QR কোড শেয়ার করা যাবে।
                     </p>
+                  ) : (
+                    <p className="text-xs text-slate-400 leading-relaxed">শেয়ার লিংক তৈরি হচ্ছে…</p>
                   )}
                 </div>
               </div>

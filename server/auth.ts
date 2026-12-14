@@ -39,6 +39,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import type { NextFunction, Request, Response } from 'express';
 import { isOwnerPairing } from './agent/pairingRegistry.ts';
+import { normalizeRoutePath } from './agent/auditPass1Guards.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const TOKEN_FILE = path.join(DATA_DIR, '.server-auth-token');
@@ -306,9 +307,14 @@ const PAIRING_ID_RE = /^[0-9a-f]{32}$/;
  * pairing-bound state minted by /oauth/start (which IS gated). */
 export type PairingGateDecision = 'allow' | 'revoked' | 'pairing-required';
 export function pairingAccessDecision(url: string, pairingId: string | null, revoked: boolean): PairingGateDecision {
-  if (url.startsWith('/api/auth/') || url === '/api/health' || url.startsWith('/api/health?')) return 'allow';
+  // Pass2 B28-H1: judge the normalised path — Express routing is
+  // case-insensitive/trailing-slash tolerant, so `/API/HEALTH/` and
+  // `/api/github/oauth/callback/` reach the same handlers and must
+  // get the same exemption verdict (and no other path may borrow it).
+  const path = normalizeRoutePath(url);
+  if (path === '/api/auth' || path.startsWith('/api/auth/') || path === '/api/health') return 'allow';
   if (revoked) return 'revoked';
-  if (url === '/api/github/oauth/callback' || url.startsWith('/api/github/oauth/callback?')) return 'allow';
+  if (path === '/api/github/oauth/callback') return 'allow';
   if (pairingId === null) return 'pairing-required';
   return 'allow';
 }
@@ -332,9 +338,16 @@ export function pairingAccessDecision(url: string, pairingId: string | null, rev
  * now returns it alongside setting the cookie; the owner can then
  * adopt that pairing (first-pair-wins / adopt flow) to give the app
  * owner powers. */
-export function resolvePairingId(req: { headers: { cookie?: string | string[]; 'x-nexus-pairing'?: string | string[] } }): string | null {
+export function resolvePairingId(req: { headers: { cookie?: string | string[]; 'x-nexus-pairing'?: string | string[]; [k: string]: string | string[] | undefined }; protocol?: string }): string | null {
   const cookies = parseCookies(req);
-  const raw = cookies[PAIRING_COOKIE_HOST] || cookies[PAIRING_COOKIE] || '';
+  // Pass2 B01-L2: on https the plain (non-__Host-) cookie is NOT
+  // honoured — it has no Secure/host binding, so a sibling subdomain
+  // or a plain-http response could toss/fixate it and shadow the
+  // real pairing. Https browsers holding only the plain cookie get
+  // a fresh pairing on next sign-in (documented migration cost).
+  const raw = cookies[PAIRING_COOKIE_HOST]
+    || (requestIsHttps(req as { headers: Record<string, string | string[] | undefined>; protocol?: string }) ? '' : cookies[PAIRING_COOKIE])
+    || '';
   if (PAIRING_ID_RE.test(raw)) return raw;
   const header = req.headers['x-nexus-pairing'];
   const headerVal = Array.isArray(header) ? header[0] || '' : header || '';
@@ -368,6 +381,9 @@ export function isOwnerRequest(req: { headers: { cookie?: string | string[] } })
 export function setPairingIdCookie(req: Request, res: Response, opts?: { forceNew?: boolean }): string {
   const existing = opts?.forceNew ? null : resolvePairingId(req);
   const id = existing || crypto.randomBytes(16).toString('hex');
+  // Pass2 B01-L2: setting the __Host- cookie also clears any plain
+  // cookie so the tossable name cannot linger in the jar.
+  if (requestIsHttps(req)) clearCookieBothVariants(res, PAIRING_COOKIE);
   res.cookie(requestIsHttps(req) ? PAIRING_COOKIE_HOST : PAIRING_COOKIE, id, {
     httpOnly: true,
     sameSite: 'lax',

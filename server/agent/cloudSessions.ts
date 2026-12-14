@@ -298,6 +298,13 @@ export async function getCloudSession(uid: string, sessionId: string): Promise<C
 /**
  * Save / Upsert cloud session. Safely chunks project files if serialized bytes exceed 450 KB.
  */
+// Pass2 B28-M6: per-uid cloud quota — session count + total stored
+// bytes (cached 60 s; the count cap binds even for legacy docs with
+// no storedBytes field).
+export const MAX_CLOUD_SESSIONS_PER_UID = 200;
+export const MAX_CLOUD_BYTES_PER_UID = 256 * 1024 * 1024;
+const cloudQuotaCache = new Map<string, { count: number; totalBytes: number; at: number }>();
+
 export async function saveCloudSession(
   uid: string,
   session: CloudSessionDoc,
@@ -414,6 +421,35 @@ export async function saveCloudSession(
   }
   const existing = await withTimeout(docRef.get());
   if (existing.exists && existing.data()?.ownerUid !== cleanUid) throw new Error('Session belongs to another account');
+  const storedBytes = utf8Bytes(JSON.stringify(cleanPayload))
+    + chunksToWrite.reduce((n, c) => n + utf8Bytes(JSON.stringify(c.files)), 0);
+  cleanPayload.storedBytes = storedBytes;
+  {
+    let quota = cloudQuotaCache.get(cleanUid);
+    if (!quota || Date.now() - quota.at > 60_000) {
+      const coll = db.collection('nexus_users').doc(cleanUid).collection('chatSessions');
+      const snap = await withTimeout(coll.limit(500).get());
+      quota = {
+        count: snap.docs.length,
+        totalBytes: snap.docs.reduce((n, d) => {
+          const v = (d.data() as Record<string, unknown>).storedBytes;
+          return n + (typeof v === 'number' && v > 0 ? v : 0);
+        }, 0),
+        at: Date.now(),
+      };
+      cloudQuotaCache.set(cleanUid, quota);
+    }
+    const oldBytes = typeof existing.data()?.storedBytes === 'number' ? existing.data()!.storedBytes as number : 0;
+    if (!existing.exists && quota.count >= MAX_CLOUD_SESSIONS_PER_UID) {
+      throw new Error(`Cloud session limit reached (${String(MAX_CLOUD_SESSIONS_PER_UID)}) — delete an old session first.`);
+    }
+    if (quota.totalBytes - oldBytes + storedBytes > MAX_CLOUD_BYTES_PER_UID) {
+      throw new Error('Cloud storage limit reached for this account — delete old sessions first.');
+    }
+    quota.totalBytes = Math.max(0, quota.totalBytes - oldBytes + storedBytes);
+    if (!existing.exists) quota.count += 1;
+    quota.at = Date.now();
+  }
   cleanPayload.version = (typeof existing.data()?.version === 'number' ? existing.data()!.version as number : 0) + 1;
   const batch = db.batch();
   batch.set(docRef, cleanPayload, { merge: false }); // A20-H6 no deep-merge resurrection

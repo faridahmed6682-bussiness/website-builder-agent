@@ -19,7 +19,7 @@ import {
   getPerChatMemoryStatus,
   type ChatTurn,
 } from './perChatMemory.ts';
-import { ensureSessionAccess, ownerKeyForPairing } from './sessionOwnership.ts';
+import { ensureSessionAccess, hasSessionAccessNoClaim, ownerKeyForPairing } from './sessionOwnership.ts';
 
 function errorMessage(e: unknown): string {
   return scrubKeyMaterial(e instanceof Error && e.message ? e.message : 'Request failed.');
@@ -69,11 +69,10 @@ export function registerPerChatMemoryRoutes(app: Express): void {
   app.get('/api/chat-memory/:conversationId', (req: Request, res: Response) => {
     void (async () => {
       try {
-        // S18-H2: per-chat memory is that chat's memory — a pairing may
-        // only read the memory of a conversation it owns. A foreign id
-        // is a 403; an unclaimed id is first-use-claimed by the caller.
+        // S18-H2 + Pass2 B01-L1: a GET never claims — an unclaimed
+        // id is a 403, not a first-use claim by whoever read first.
         const owner = ownerKeyForPairing(resolvePairingId(req));
-        if (!ensureSessionAccess(req.params.conversationId || '', owner)) {
+        if (!hasSessionAccessNoClaim(req.params.conversationId || '', resolvePairingId(req))) {
           res.status(403).json({ error: 'This conversation belongs to another browser.' });
           return;
         }
