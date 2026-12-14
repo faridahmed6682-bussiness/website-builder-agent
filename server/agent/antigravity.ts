@@ -551,9 +551,6 @@ async function listFilesRecursive(
 let snapshotDiskActive = 0;
 interface SnapshotDiskWaiter { grant: () => void; settled: boolean }
 const snapshotDiskWaiters: SnapshotDiskWaiter[] = [];
-export function snapshotDiskStatsForTests(): { active: number; queued: number } {
-  return { active: snapshotDiskActive, queued: snapshotDiskWaiters.length };
-}
 async function withSnapshotDiskSlot<T>(
   fn: () => Promise<T>,
   opts?: { signal?: AbortSignal; deadlineAt?: number },

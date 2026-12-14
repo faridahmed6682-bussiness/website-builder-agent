@@ -194,12 +194,6 @@ function bumpProviderDayCount(provider: string, now: number, ownerUid?: string |
   else row.count++;
 }
 
-/** Test-only: reset the shared provider counters (in-memory only — the
- * next save overwrites the file). Lets a test set up a fresh day. */
-export function resetProviderDayCountsForTests(): void {
-  providerDayCounts = new Map();
-}
-
 /** Test-only: set the shared provider counter for today (in-memory
  * only). Lets a test drive the shared-budget gate at the boundary
  * (999 vs 1000) without burning a thousand real requests. */

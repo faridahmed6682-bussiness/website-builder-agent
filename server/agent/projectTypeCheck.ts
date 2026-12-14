@@ -23,6 +23,7 @@ import fs from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isPathInside } from './guards.ts';
 // Type-only namespace for annotations (ts.Node, ts.CompilerOptions);
 // erased at compile time, loads nothing (preciseEdit.ts precedent).
 import type { ts } from 'ts-morph';
@@ -582,11 +583,6 @@ export async function readMergedTsConfigJson(
     };
   }
   return readMergedTsConfigJsonWithTs(ts, projectDir);
-}
-
-function isPathInside(baseDir: string, targetPath: string): boolean {
-  const rel = path.relative(path.resolve(baseDir), path.resolve(targetPath));
-  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
 /** R2-P3-S12-M2: containment on REAL paths — lexical checks pass an

@@ -78,16 +78,17 @@ if (!fs.existsSync(tsxBin)) {
 const runner = tsxBin;
 const runnerArgs: string[] = [];
 
-// A24-L5: minimum-count floors per directory — a deleted test file
-// must shrink the gate loudly, not silently (worker dir already had
-// this guard above; now every source dir does). Floors sit below the
-// current counts (309/1/3/43 at ef4a225, B24-M4) minus a small churn
-// allowance; lower a floor only in the same commit that deletes files.
+// A24-L5/C24-M1: minimum-count floors per directory — a deleted
+// test file must shrink the gate loudly, not silently. Floors track
+// the current counts (317/1/5/43 at 6dfbf7e) minus a 2-file churn
+// allowance on the agent dir only; the old 305/1/3/42 floors let 15
+// files vanish in one commit. Raise floors in the same commit that
+// adds files; lower only in the same commit that deletes them.
 const FLOORS: ReadonlyArray<readonly [string, number, number]> = [
-  ['server/agent/__tests__', testFiles.length, 305],
+  ['server/agent/__tests__', testFiles.length, 315],
   ['server/worker/__tests__', workerTestFiles.length, 1],
-  ['src/lib/__tests__', clientTestFiles.length, 3],
-  ['scripts/*-proof.mts', proofFiles.length, 42],
+  ['src/lib/__tests__', clientTestFiles.length, 5],
+  ['scripts/*-proof.mts', proofFiles.length, 43],
 ];
 for (const [dir, count, floor] of FLOORS) {
   if (count < floor) {
@@ -148,10 +149,15 @@ function parseFailedChecks(output: string, expected: readonly string[]): string[
 const argv = process.argv.slice(2);
 // B24-M3: reject unknown flags / extra filters instead of silently
 // running the full ~31-min suite on a typo (--listt, --shard 1/4).
-const unknownArgs = argv.filter((a) => a.startsWith('--') && a !== '--list' && !a.startsWith('--shard='));
-const filterArgs = argv.filter((a) => !a.startsWith('--'));
-if (unknownArgs.length > 0 || filterArgs.length > 1) {
-  console.error(`run-all-tests: unrecognised argument(s): ${[...unknownArgs, ...filterArgs.slice(1)].join(' ')} (want [--list] [--shard=i/n] [filter])`);
+// C24-L1: duplicate flags and single-dash args are rejected too —
+// --shard=1/4 --shard=2/4 silently ran shard 1, and -x was treated
+// as a (never-matching) filter instead of an unknown flag.
+const unknownArgs = argv.filter((a) => a.startsWith('-') && a !== '--list' && !a.startsWith('--shard='));
+const filterArgs = argv.filter((a) => !a.startsWith('-'));
+const dupArgs = argv.filter((a, i) => argv.indexOf(a) !== i
+  || (a.startsWith('--shard=') && argv.findIndex((b) => b.startsWith('--shard=')) !== i));
+if (unknownArgs.length > 0 || filterArgs.length > 1 || dupArgs.length > 0) {
+  console.error(`run-all-tests: unrecognised argument(s): ${[...unknownArgs, ...dupArgs, ...filterArgs.slice(1)].join(' ')} (want [--list] [--shard=i/n] [filter])`);
   process.exit(2);
 }
 const listOnly = argv.includes('--list');
@@ -167,7 +173,36 @@ if (shardArg) {
   }
   const idx = Number(m[1]) - 1;
   const total = Number(m[2]);
-  selected = selected.filter((_, i) => i % total === idx);
+  // C24-H2: duration-weighted assignment (LPT greedy over
+  // scripts/test-timings.json) instead of alphabetical round-robin,
+  // which replayed to 24.1/20.2/22.7/21.8 min across 4 shards
+  // against a 30-min timeout. Longest files are placed first onto
+  // the least-loaded shard; execution order inside a shard stays
+  // the original file order. A missing/corrupt manifest falls back
+  // to round-robin (weights never affect selection or pass/fail).
+  let weights: Record<string, number> = {};
+  let defaultSeconds = 14.5;
+  try {
+    const manifest = JSON.parse(fs.readFileSync(path.join(SCRIPTS_DIR, 'test-timings.json'), 'utf-8')) as {
+      defaultSeconds?: number; files?: Record<string, number>;
+    };
+    if (typeof manifest.defaultSeconds === 'number' && manifest.defaultSeconds > 0) defaultSeconds = manifest.defaultSeconds;
+    if (manifest.files && typeof manifest.files === 'object') weights = manifest.files;
+  } catch { /* round-robin fallback below via equal weights */ }
+  const loads = new Array<number>(total).fill(0);
+  const assignment = new Map<string, number>();
+  const byWeight = [...selected].sort((a, b) => {
+    const wa = weights[path.relative(REPO_ROOT, a)] ?? defaultSeconds;
+    const wb = weights[path.relative(REPO_ROOT, b)] ?? defaultSeconds;
+    return wb - wa;
+  });
+  for (const file of byWeight) {
+    let lightest = 0;
+    for (let i = 1; i < total; i += 1) if ((loads[i] ?? 0) < (loads[lightest] ?? 0)) lightest = i;
+    assignment.set(file, lightest);
+    loads[lightest] = (loads[lightest] ?? 0) + (weights[path.relative(REPO_ROOT, file)] ?? defaultSeconds);
+  }
+  selected = selected.filter((file) => assignment.get(file) === idx);
 }
 if (selected.length === 0) {
   console.error('run-all-tests: selection is empty — refusing to report a vacuous pass.');
@@ -191,7 +226,10 @@ const isPartialRun = selected.length !== files.length;
 // GOOGLE_APPLICATION_CREDENTIALS, endpoint/identity vars, the
 // *_MCP_ALLOW_WRITES switches, FREE_TIER_ENABLED, ...). Extra names
 // below are read by code/platform but deliberately undeclared in
-// both files. NODE_ENV/PORT are NOT pinned: tests set their own.
+// both files. C24-M3: derivation failures are per-file and loud —
+// one unreadable census file must not skip the other, and a derived
+// set under 100 names hard-fails instead of silently scrubbing ~20.
+// NODE_ENV/PORT are pinned per-child below (test / empty).
 const SCRUBBED_ENV: readonly string[] = (() => {
   const names = new Set<string>();
   try {
@@ -199,10 +237,16 @@ const SCRUBBED_ENV: readonly string[] = (() => {
       const m = /^([A-Z][A-Z0-9_]*)=/.exec(line);
       if (m?.[1]) names.add(m[1]);
     }
+  } catch (err) {
+    console.error(`run-all-tests: WARNING could not read .env.example for env scrub: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  try {
     for (const m of fs.readFileSync(path.join(REPO_ROOT, 'render.yaml'), 'utf-8').matchAll(/- key: ([A-Z][A-Z0-9_]*)/g)) {
       if (m[1]) names.add(m[1]);
     }
-  } catch { /* census files unreadable: the extras below still scrub */ }
+  } catch (err) {
+    console.error(`run-all-tests: WARNING could not read render.yaml for env scrub: ${err instanceof Error ? err.message : String(err)}`);
+  }
   for (const extra of [
     'SHARE_TOKEN_SECRET', 'FIREBASE_CONFIG_ENCRYPTION_KEY_PREVIOUS',
     'GOOGLE_APPLICATION_CREDENTIALS', 'BROWSER_WORKER_URL', 'BROWSER_WORKER_URL2',
@@ -211,10 +255,18 @@ const SCRUBBED_ENV: readonly string[] = (() => {
     'STRIPE_MCP_ALLOW_WRITES', 'SUPABASE_MCP_ALLOW_WRITES', 'FREE_TIER_ENABLED',
     'NODE_OPTIONS', 'TRUST_PROXY', 'WORKER_EXPECTED_HOST', 'MAX_CONNECTIONS',
     'TURN_MAX_CONCURRENT', 'OCR_CLI_PATH',
+    // C24-M3/C15-M2: dynamic string-literal reads declared in
+    // neither census file at audit time + the worker bootstrap flag.
+    'FREE_TIER_WORKER_HOURS_DAY', 'FREE_TIER_AWAKE_TAIL_MS',
+    'FREE_TIER_MAX_IDENTITIES_DAY', 'NEXUS_WORKER_BOOTSTRAPPED',
   ]) names.add(extra);
   names.delete('NODE_ENV');
   names.delete('PORT');
   names.delete('NODE_VERSION');
+  if (names.size < 100) {
+    console.error(`run-all-tests: env scrub derived only ${String(names.size)} names (<100) — census files unreadable? Refusing to run with real keys possibly leaking into tests.`);
+    process.exit(2);
+  }
   return [...names];
 })();
 
@@ -226,6 +278,33 @@ interface FileResult {
   xfailReason?: string;
   skipLines: string[];
   skipCount: number;
+}
+
+// C24-H1/L2: per-file logs stream incrementally (a hung file's
+// partial output + .started marker survive a job timeout/cancel),
+// and log IO is guarded — a write failure warns once, never crashes
+// the suite mid-run with no summary.
+const LOG_DIR = process.env.TEST_LOG_DIR || '';
+let logWarned = false;
+const logWarn = (err: unknown): void => {
+  if (logWarned) return; logWarned = true;
+  console.error(`run-all-tests: WARNING test log write failed (continuing): ${err instanceof Error ? err.message : String(err)}`);
+};
+if (LOG_DIR) {
+  try { fs.mkdirSync(LOG_DIR, { recursive: true }); } catch (err) { logWarn(err); }
+}
+// C24-L4: opt-in V8 coverage (NODE_V8_COVERAGE per child) — no new
+// dependency; set TEST_COVERAGE_DIR to collect raw coverage JSON.
+const COVERAGE_DIR = process.env.TEST_COVERAGE_DIR || '';
+// C24-M2: forward SIGINT/SIGTERM to the current child's process
+// group — detached children otherwise survive Ctrl-C / CI cancel
+// and keep holding ports.
+let currentKillGroup: (() => void) | null = null;
+for (const sig of ['SIGINT', 'SIGTERM'] as const) {
+  process.on(sig, () => {
+    try { currentKillGroup?.(); } catch { /* already gone */ }
+    process.exit(sig === 'SIGINT' ? 130 : 143);
+  });
 }
 
 const results: FileResult[] = [];
@@ -252,6 +331,25 @@ for (const file of selected) {
   testEnv.SERVICE_ROLE = '';
   testEnv.WORKER_TRUST_PROXY = '';
   for (const name of SCRUBBED_ENV) testEnv[name] = '';
+  // C24-M3: pin NODE_ENV/PORT — a dev shell with NODE_ENV=production
+  // used to leak into all children (Secure-cookie / deployed-env
+  // paths CI never sees). Tests needing production set it themselves.
+  testEnv.NODE_ENV = 'test';
+  testEnv.PORT = '';
+  if (COVERAGE_DIR) {
+    testEnv.NODE_V8_COVERAGE = path.join(COVERAGE_DIR, rel.replace(/[^A-Za-z0-9]+/g, '_'));
+  }
+  // C24-H1: open the log BEFORE spawning and stream into it.
+  let logStream: fs.WriteStream | null = null;
+  if (LOG_DIR) {
+    try {
+      const logPath = path.join(LOG_DIR, `${rel.replace(/[^A-Za-z0-9]+/g, '_')}.log`);
+      fs.writeFileSync(`${logPath}.started`, `${rel} started ${new Date().toISOString()}\n`);
+      logStream = fs.createWriteStream(logPath, { flags: 'w' });
+      logStream.on('error', logWarn);
+      logStream.write(`--- ${rel} (streaming; exit line appended at end) ---\n`);
+    } catch (err) { logWarn(err); logStream = null; }
+  }
   // B24-L1: TRUST_PROXY is scrubbed empty above (the production
   // default: proxy headers untrusted). The handful of tests that
   // simulate client IPs via X-Forwarded-For set TRUST_PROXY=1
@@ -267,16 +365,26 @@ for (const file of selected) {
     const child = spawn(runner, [...runnerArgs, file], {
       cwd: REPO_ROOT, env: testEnv, detached: process.platform !== 'win32',
     });
-    let stdout = ''; let stderr = ''; let settled = false;
+    // C24-L6: buffer raw chunks and count BYTES — string concat
+    // corrupted multi-byte chars split across chunks and counted
+    // UTF-16 units against a byte cap.
+    const stdoutChunks: Buffer[] = []; const stderrChunks: Buffer[] = [];
+    let outputBytes = 0; let settled = false;
     const finish = (r: { status: number | null; signal: NodeJS.Signals | null; error?: NodeJS.ErrnoException }): void => {
       if (settled) return; settled = true;
       clearTimeout(timer);
-      resolve({ ...r, stdout, stderr });
+      currentKillGroup = null;
+      resolve({
+        ...r,
+        stdout: Buffer.concat(stdoutChunks).toString('utf-8'),
+        stderr: Buffer.concat(stderrChunks).toString('utf-8'),
+      });
     };
     const killGroup = (): void => {
       if (child.pid) { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } }
-      child.kill('SIGKILL');
+      try { child.kill('SIGKILL'); } catch { /* gone */ }
     };
+    currentKillGroup = killGroup;
     const timer = setTimeout(() => {
       const err = new Error(`timed out after ${String(PER_FILE_TIMEOUT_MS / 1000)}s`) as NodeJS.ErrnoException;
       err.code = 'ETIMEDOUT';
@@ -284,8 +392,11 @@ for (const file of selected) {
       finish({ status: null, signal: 'SIGKILL', error: err });
     }, PER_FILE_TIMEOUT_MS);
     const onData = (which: 'stdout' | 'stderr') => (chunk: Buffer): void => {
-      if (which === 'stdout') stdout += chunk.toString('utf-8'); else stderr += chunk.toString('utf-8');
-      if (stdout.length + stderr.length > 16 * 1024 * 1024) {
+      if (which === 'stdout') stdoutChunks.push(chunk); else stderrChunks.push(chunk);
+      outputBytes += chunk.byteLength;
+      // Stream to the per-file log as it arrives (C24-H1).
+      try { logStream?.write(chunk); } catch (err) { logWarn(err); }
+      if (outputBytes > 16 * 1024 * 1024) {
         const err = new Error('output exceeded maxBuffer') as NodeJS.ErrnoException;
         err.code = 'ENOBUFS';
         killGroup();
@@ -295,6 +406,15 @@ for (const file of selected) {
     child.stdout?.on('data', onData('stdout'));
     child.stderr?.on('data', onData('stderr'));
     child.on('error', (err) => finish({ status: null, signal: null, error: err as NodeJS.ErrnoException }));
+    // C24-M2: resolve on 'exit' + short drain grace, not only
+    // 'close' — a grandchild inheriting the stdout pipe otherwise
+    // hangs the runner to the 300s timeout (mislabelled ETIMEDOUT).
+    // Group-kill on EVERY exit (success included) so orphaned
+    // servers cannot hold ports into later files in the shard.
+    child.on('exit', (status, signal) => {
+      killGroup();
+      setTimeout(() => finish({ status, signal }), 500).unref();
+    });
     child.on('close', (status, signal) => finish({ status, signal }));
   });
   const ms = Date.now() - started;
@@ -311,15 +431,15 @@ for (const file of selected) {
   // lines (display is capped per file, the count is not).
   const allSkipLines = `${run.stdout ?? ''}\n${run.stderr ?? ''}`
     .split('\n')
-    .filter((l) => /\(SKIP:|SKIPPED \(|\[SKIP\]|^\s*SKIP[: ]|skipped \(.*not verified/i.test(l));
+    // C24-L3: broader skip phrasings (SKIP-/SKIPPED:/skipping...).
+    .filter((l) => /\(SKIP:|SKIPPED[ :(]|\[SKIP\]|^\s*SKIP(?:PED)?[:\s-]|^\s*skipping\b|skipped \(.*not verified/i.test(l));
   const skipLines = allSkipLines.slice(0, 10);
-  // A24-M2: full per-file logs when TEST_LOG_DIR is set (CI artifact).
-  if (process.env.TEST_LOG_DIR) {
-    fs.mkdirSync(process.env.TEST_LOG_DIR, { recursive: true });
-    fs.writeFileSync(
-      path.join(process.env.TEST_LOG_DIR, `${rel.replace(/[^A-Za-z0-9]+/g, '_')}.log`),
-      `exit=${String(run.status)} signal=${String(run.signal)}\n--- stdout ---\n${run.stdout ?? ''}\n--- stderr ---\n${run.stderr ?? ''}`,
-    );
+  // A24-M2/C24-H1/L2: close the streamed per-file log with the exit
+  // line; guarded so a log failure never crashes the suite.
+  if (logStream) {
+    try {
+      logStream.end(`\nexit=${String(run.status)} signal=${String(run.signal)}\n`);
+    } catch (err) { logWarn(err); }
   }
   let ok = run.status === 0;
   let detail = '';

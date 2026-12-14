@@ -38,7 +38,16 @@ services:
         - "server/agent/__tests__/**"
         - "server/worker/__tests__/**"
         - "src/lib/__tests__/**"
-        - "scripts/**"
+        # C15-M4: scripts/** also ignored scripts/copy-skills.mjs, a
+        # real build:api input (629 SKILL.md copies) — a copy-skills-
+        # only push redeployed neither service. Ignore only the
+        # non-shipped script trees; copy-skills.mjs stays a trigger.
+        - "scripts/*-proof.mts"
+        - "scripts/run-all-tests.mts"
+        - "scripts/verify-templates-step11.ts"
+        - "scripts/proof-helpers.ts"
+        - "scripts/check-*.mjs"
+        - "scripts/test-timings.json"
         - ".github/**"
         - "eslint.config.mjs"
         - "knip.json"
@@ -50,21 +59,28 @@ services:
     # dist-server/ is gitignored build output, rebuilt on every deploy.
     startCommand: node --max-old-space-size=256 --max-semi-space-size=8 dist-server/server.js
     healthCheckPath: /api/health
-    # B15-M3: Render auto-deploys on push with no CI gate from this
-    # file alone. Set BOTH services in the dashboard to
-    # "Auto-Deploy: After CI Checks Pass" so a red suite blocks the
-    # deploy; CI no longer cancels main-branch runs (ci.yml).
-    autoDeploy: true
+    # C15-M3: CI gate expressed IN the Blueprint (was comment-only
+    # + autoDeploy: true, so a sync could revert a hand-set
+    # dashboard gate and a red suite did not block production).
+    # Deploys wait for CI checks (incl. the ci-ok aggregator);
+    # buildFilter still suppresses deploys for non-shipped pushes.
+    # Dashboard mirror still required until a Blueprint sync lands
+    # this: set Auto-Deploy to "After CI Checks Pass" on BOTH
+    # services by hand.
+    autoDeployTrigger: checksPass
     envVars:
       - key: NODE_ENV
         value: production
-      # A20 (L109): pin the Node major version — the build uses the
-      # TypeScript 6 alias + @typescript/native side-by-side setup,
-      # which is version-sensitive; without this the build depends on
-      # Render's default Node, which may drop below package.json
-      # engines (>=20.19) without any change in this repo.
+      # C25-H1: pin the EXACT Node the dependency tree admits.
+      # Transitive @firebase/* need >=24.12, sequential-thinking
+      # >=24, search-console ^22.23.4||^24.22.1||>=26.12.1 — the
+      # whole-tree intersection is [24.22.1,25) U [26.12.1,inf), and
+      # .npmrc engine-strict=true makes npm ci hard-fail EBADENGINE
+      # on Node 22. Root engines mirrors this. DASHBOARD: a
+      # NODE_VERSION set by hand there overrides this file on a
+      # detached service — it must read 24.22.1 on BOTH services.
       - key: NODE_VERSION
-        value: "22"
+        value: "24.22.1"
       # D9: cap the V8 old-space heap below Render free's 512 MB limit so
       # the process OOMs less readily (headroom for RSS outside the heap).
       # R2 MEMORY F1: 384 MB was ABOVE what the instance can hold — boot
@@ -229,8 +245,11 @@ services:
       # the worker. Never rotate that secret and never commit it.
       # (Code fallback if unset: SERVICE_ROLE "all", WORKER_URL
       # unset = local-execution fallback.)
+      # C24-M5: value-pinned (was sync:false, so CI could not catch
+      # a missing/wrong dashboard role). api/all are the same
+      # surface; 'api' is the intended two-service role.
       - key: SERVICE_ROLE
-        sync: false
+        value: api
       - key: WORKER_URL
         sync: false
       - key: WORKER_SHARED_SECRET
@@ -253,8 +272,6 @@ services:
         sync: false
       - key: GOOGLE_APPLICATION_CREDENTIALS
         sync: false
-      - key: OCR_CLI_PATH
-        sync: false
       # FreeAI keyless free tier: server-held token + identity
       # salt, API service ONLY — never on the worker (generated
       # code executes there; the token must not be reachable from
@@ -266,6 +283,16 @@ services:
       - key: FREEAI_API_TOKEN
         sync: false
       - key: FREE_TIER_IDENTITY_SALT
+        sync: false
+      # C15-M2: read via envNumber('...') string literals in
+      # freeTierCaps.ts — were declared nowhere, so a Blueprint
+      # sync could silently drop dashboard values (worker-awake
+      # budget / awake tail / identity cap reverting to defaults).
+      - key: FREE_TIER_WORKER_HOURS_DAY
+        sync: false
+      - key: FREE_TIER_AWAKE_TAIL_MS
+        sync: false
+      - key: FREE_TIER_MAX_IDENTITIES_DAY
         sync: false
       # Generic free-provider lanes (freeProviders.ts): server-held
       # lane keys, API service ONLY — never on the worker, never in
@@ -531,7 +558,21 @@ services:
         - "server/agent/__tests__/**"
         - "server/worker/__tests__/**"
         - "src/lib/__tests__/**"
-        - "scripts/**"
+        # C15-M4/L6: worker ships no frontend and its build never
+        # runs copy-skills, so frontend-only and copy-skills-only
+        # pushes must not restart it (shared free hours). The api
+        # filter deliberately does NOT ignore these.
+        - "scripts/*-proof.mts"
+        - "scripts/run-all-tests.mts"
+        - "scripts/verify-templates-step11.ts"
+        - "scripts/proof-helpers.ts"
+        - "scripts/check-*.mjs"
+        - "scripts/test-timings.json"
+        - "scripts/copy-skills.mjs"
+        - "src/**"
+        - "public/**"
+        - "index.html"
+        - "vite.config.ts"
         - ".github/**"
         - "eslint.config.mjs"
         - "knip.json"
@@ -545,16 +586,22 @@ services:
     # server.js until this line is mirrored there or adopted by sync.
     startCommand: node --max-old-space-size=256 --max-semi-space-size=8 dist-server/worker.js
     healthCheckPath: /internal/health
-    # B15-M3: Render auto-deploys on push with no CI gate from this
-    # file alone. Set BOTH services in the dashboard to
-    # "Auto-Deploy: After CI Checks Pass" so a red suite blocks the
-    # deploy; CI no longer cancels main-branch runs (ci.yml).
-    autoDeploy: true
+    # C15-M3: CI gate expressed IN the Blueprint (was comment-only
+    # + autoDeploy: true, so a sync could revert a hand-set
+    # dashboard gate and a red suite did not block production).
+    # Deploys wait for CI checks (incl. the ci-ok aggregator);
+    # buildFilter still suppresses deploys for non-shipped pushes.
+    # Dashboard mirror still required until a Blueprint sync lands
+    # this: set Auto-Deploy to "After CI Checks Pass" on BOTH
+    # services by hand.
+    autoDeployTrigger: checksPass
     envVars:
       - key: NODE_ENV
         value: production
+      # C25-H1: exact pin, same as api (see there). Dashboard
+      # NODE_VERSION, if set by hand, must also read 24.22.1.
       - key: NODE_VERSION
-        value: "22"
+        value: "24.22.1"
       - key: MALLOC_ARENA_MAX
         value: "2"
       # Yaml-only until the adopting sync (or a manual dashboard

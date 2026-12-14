@@ -28,6 +28,7 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { isPathInside } from './guards.ts';
 import { promisify } from 'node:util';
 import { canonicalInside, canonicalizePath } from './pathSafety.ts';
 import { scrubbedChildEnv } from './childEnv.ts';
@@ -57,13 +58,6 @@ const MAX_PROGRAM_FILES = 2000;
  * code-free directories being walked in full. */
 const MAX_PROGRAM_DIRS = 2000;
 const TS_MORPH_TIMEOUT_NOTE = 'ts-morph loads a whole TS program; allow several seconds on first use.';
-
-function isPathInsideDir(dir: string, target: string): boolean {
-  const rel = path.relative(path.resolve(dir), path.resolve(target));
-  // R2-P2-S13-L6: separator-aware — a child literally named '..foo'
-  // is INSIDE; only '..' itself or a '../' prefix escapes.
-  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
-}
 
 function errText(err: unknown): string {
   if (err instanceof Error) return err.message;
@@ -450,7 +444,7 @@ const TS_SOURCE_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mts', '.cts', '.
 async function findTsConfig(startDir: string, rootDir: string): Promise<string | null> {
   let dir = path.resolve(startDir);
   const root = path.resolve(rootDir);
-  while (isPathInsideDir(root, dir)) {
+  while (isPathInside(root, dir)) {
     const candidate = path.join(dir, 'tsconfig.json');
     try {
       // R2-P2-S13-L6: a DIRECTORY named tsconfig.json is not a config
@@ -527,7 +521,7 @@ async function loadProject(
   // / move still updates every reference inside that package, and the
   // narrowing is reported in the result note (M3), not silently missed.
   const scopeNarrowed = path.resolve(rootDir) === path.resolve(process.cwd());
-  const scopeDir = isPathInsideDir(rootDir, fileDir) && !scopeNarrowed
+  const scopeDir = isPathInside(rootDir, fileDir) && !scopeNarrowed
     ? path.resolve(rootDir)
     : fileDir;
   const project = new tsMorph.Project({

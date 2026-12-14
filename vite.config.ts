@@ -14,11 +14,18 @@ const MAX_CHUNK_BYTES = 2.6 * 1024 * 1024;
 function chunkSizeGuard() {
   return {
     name: 'chunk-size-guard',
-    generateBundle(_options: unknown, bundle: Record<string, { type: string; code?: string; fileName: string }>) {
+    generateBundle(_options: unknown, bundle: Record<string, { type: string; code?: string; source?: string | Uint8Array; fileName: string }>) {
       for (const chunk of Object.values(bundle)) {
-        if (chunk.type === 'chunk' && chunk.code && chunk.code.length > MAX_CHUNK_BYTES) {
+        // C15-L1: measure BYTES (workbox's cap is bytes), not UTF-16
+        // code units — Bengali-heavy chunks diverged ~13%, so a
+        // chunk could pass here and still be silently dropped from
+        // the precache. CSS/other assets are checked too.
+        const body = chunk.type === 'chunk' ? chunk.code : chunk.source;
+        if (body === undefined) continue;
+        const bytes = typeof body === 'string' ? Buffer.byteLength(body, 'utf-8') : body.byteLength;
+        if (bytes > MAX_CHUNK_BYTES) {
           throw new Error(
-            `chunk ${chunk.fileName} is ${(chunk.code.length / 1024 / 1024).toFixed(2)} MB, over the ${(MAX_CHUNK_BYTES / 1024 / 1024).toFixed(1)} MB precache budget — split it (manualChunks/lazy) instead of raising the cap silently`,
+            `chunk ${chunk.fileName} is ${(bytes / 1024 / 1024).toFixed(2)} MB, over the ${(MAX_CHUNK_BYTES / 1024 / 1024).toFixed(1)} MB precache budget — split it (manualChunks/lazy) instead of raising the cap silently`,
           );
         }
       }
@@ -56,6 +63,9 @@ export default defineConfig(() => {
               icons: [{ src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png' }],
             },
           ],
+          // C15-L3: no screenshots yet (richer Android install UI)
+          // — needs a real captured screenshot asset; re-check
+          // 2027-01-14. Shortcut ?new=1 is handled in App.tsx.
           icons: [
             {
               src: '/pwa-192x192.png',
@@ -82,11 +92,24 @@ export default defineConfig(() => {
         // in the precache manifest.
         includeManifestIcons: false,
         workbox: {
-          // B14-M1: precache only the shell (index + entry chunk +
-          // css/icons). Lazy chunks (coder/Sandpack/modals) are
-          // runtime-cached on first use instead of downloading the
-          // whole app on first visit.
-          globPatterns: ['index.html', 'assets/index-*.{js,css}', '*.{ico,png,svg}'],
+          // B14-M1/C15-M1: precache the shell's whole static
+          // closure — index + entry chunk + the vendor/shared
+          // chunks the entry imports (vendor-react/motion/firebase,
+          // rolldown-runtime, useModalKeyboard) + css/icons. The
+          // old 'assets/index-*.js' glob precached a LAZY coder
+          // chunk and missed every vendor import, so the offline
+          // shell blanked after first visit. The entry is renamed
+          // entry-* below so lazy index-* chunks stay runtime-only.
+          // scripts/check-precache.mjs asserts this closure in CI.
+          globPatterns: [
+            'index.html',
+            'assets/entry-*.js',
+            'assets/index-*.css',
+            'assets/vendor-*.js',
+            'assets/rolldown-runtime-*.js',
+            'assets/useModalKeyboard-*.js',
+            '*.{ico,png,svg}',
+          ],
           runtimeCaching: [
             {
               urlPattern: /\/assets\/.*\.(?:js|css)$/,
@@ -113,6 +136,9 @@ export default defineConfig(() => {
     build: {
       rollupOptions: {
         output: {
+          // C15-M1: distinct entry name so the precache glob can
+          // take the entry without also taking lazy index-* chunks.
+          entryFileNames: 'assets/entry-[hash].js',
           // B15-M5: split stable vendor code out of the app chunk so
           // an app-only deploy does not re-download React/Firebase/
           // Motion in the precache update on metered connections.

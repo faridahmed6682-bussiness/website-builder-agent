@@ -24,7 +24,8 @@
 //     and `generateValue` appears NOWHERE (it would mint a fresh,
 //     different shared secret per service on any (re)creation and
 //     desync api<->worker; the dashboard secret must never rotate).
-//   - Both services: region oregon, plan free, autoDeploy true,
+//   - Both services: region oregon, plan free, autoDeployTrigger
+//     checksPass (C15-M3 CI gate in the Blueprint),
 //     build/start exactly as in the dashboard (reconciled
 //     2026-12-13: api Blueprint-managed with SERVICE_ROLE "api" in
 //     the dashboard, worker manually created and NOT yet
@@ -200,7 +201,7 @@ check('package.json start parity: api=server.js, worker=worker.js (P07)', () => 
     assert.ok(/^ {4}runtime: node$/m.test(svc.block), `${svc.name} runtime must be node`);
     assert.ok(/^ {4}region: oregon$/m.test(svc.block), `${svc.name} region must be oregon`);
     assert.ok(/^ {4}plan: free$/m.test(svc.block), `${svc.name} plan must be free`);
-    assert.ok(/^ {4}autoDeploy: true$/m.test(svc.block), `${svc.name} autoDeploy must be true`);
+    assert.ok(/^ {4}autoDeployTrigger: checksPass$/m.test(svc.block), `${svc.name} must gate deploys on CI checks`);
   }
 });
 
@@ -212,7 +213,9 @@ check('worker service def: /internal/health + SERVICE_ROLE=worker', () => {
   );
   assert.strictEqual(worker.env.get('SERVICE_ROLE')?.value, 'worker');
   assert.strictEqual(worker.env.get('NODE_ENV')?.value, 'production');
-  assert.strictEqual(worker.env.get('NODE_VERSION')?.value, '22');
+  assert.strictEqual(worker.env.get('NODE_VERSION')?.value, '24.22.1');
+  assert.strictEqual(api?.env.get('NODE_VERSION')?.value, '24.22.1');
+  assert.strictEqual(api?.env.get('SERVICE_ROLE')?.value, 'api');
 });
 
 check('api service keeps /api/health', () => {
@@ -236,8 +239,8 @@ check('worker env is minimal (no Firebase / key-pool / GitHub)', () => {
 
 check('secrets/URLs are sync: false with no repo value', () => {
   assert.ok(api && worker);
+  // SERVICE_ROLE is value-pinned per role (C24-M5), not a secret.
   for (const [svc, key] of [
-    [api, 'SERVICE_ROLE'],
     [api, 'WORKER_URL'],
     [api, 'WORKER_SHARED_SECRET'],
     [worker, 'WORKER_SHARED_SECRET'],

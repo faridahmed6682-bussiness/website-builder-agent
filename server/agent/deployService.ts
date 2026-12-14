@@ -21,6 +21,7 @@ import { pushFilesToGitHub, collectProjectDir } from './githubPush.ts';
 import { getGitHubConnection } from './githubAuth.ts';
 import { isOwnerPairing } from './pairingRegistry.ts';
 import { projectDirStem } from './sessionOwnership.ts';
+import { isPathInside } from './guards.ts';
 import { getCloudUid, getFirestoreDb } from './durableMemory.ts';
 import { createStaticSite, triggerServiceDeploy, checkRenderService, findRenderServiceByName, getLatestRenderDeploy, normalizeRepoRef, TERMINAL_RENDER_DEPLOY_STATUSES } from './renderApi.ts';
 
@@ -1351,15 +1352,8 @@ function pickRepoRecord(records: DeployServiceRecord[], wanted: string): DeployS
   return byRepo.size === 1 ? (byRepo.values().next().value as DeployServiceRecord) : null;
 }
 
-/** Directory-confinement check (same semantics as geminiService.ts):
- * a path is inside only when it IS the dir or starts with dir + separator
- * — a plain prefix check would let a sibling like /projects-evil pass. */
-function isPathInside(dir: string, target: string): boolean {
-  const d = path.resolve(dir);
-  const t = path.resolve(target);
-  return t === d || t.startsWith(d + path.sep);
-}
-
+// Directory confinement: canonical guards.isPathInside (C30-M2) —
+// equal counts as inside, sibling-prefix is outside, root-safe.
 export function resolveProjectDir(sessionId?: string): string {
   const projectsDir = path.resolve(process.cwd(), 'projects');
   if (sessionId) {

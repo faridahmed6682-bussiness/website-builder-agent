@@ -10,14 +10,11 @@
 // Every handler catches its own errors and answers 500 with a plain error
 // message (no secrets, no stack traces). Handlers never throw.
 import type { Express, Request, Response } from 'express';
-import { scrubKeyMaterial } from './keyScrub.ts';
+import { scrubbedErrorMessage as errorMessage } from './guards.ts';
 import { resolvePairingId, isOwnerRequest } from '../auth.ts';
 import { getStatus, syncDown, syncUp } from './durableMemory.ts';
 import { ownerKeyForPairing } from './sessionOwnership.ts';
 
-function errorMessage(e: unknown): string {
-  return scrubKeyMaterial(e instanceof Error && e.message ? e.message : 'Request failed.');
-}
 
 /** B23-L3: validation/not-found throws are client errors, not 500. */
 function errorStatus(e: unknown): number {

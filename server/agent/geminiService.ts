@@ -7674,7 +7674,10 @@ export async function runTscNoEmit(
   tsFiles: string[],
   opts?: { queueTimeoutMs?: number },
 ): Promise<{ stdout: string }> {
-  const tscBin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'node_modules', '.bin', 'tsc');
+  // C25-M2: explicit @typescript/native (TS7) path — .bin/tsc is a
+  // bin-collision winner (@typescript/old also declares tsc) and a
+  // link flip would silently change every verify verdict.
+  const tscBin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'node_modules', '@typescript', 'native', 'bin', 'tsc');
   const hasTsConfig = await fs.stat(path.join(projectDir, 'tsconfig.json')).then((st) => st.isFile()).catch(() => false);
   if (hasTsConfig) {
     const outside = await findTsconfigOutsideInputs(projectDir);

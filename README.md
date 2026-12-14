@@ -108,7 +108,7 @@ never ask for them in chat.
 | Free-lane keys (`ZAI_API_KEY`, `AGNES_API_KEY`, `REQUESTY_API_KEY`, `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_WORKERS_AI_TOKEN`, `XKIRO_API_KEY`, `SAMBANOVA_API_KEY`, `ROUTEWAY_API_KEY`, `BAZAARLINK_API_KEY`, `NARA_API_KEY`, `TOKENHARBOR_API_KEY`, `NSCALE_API_KEY`, `NOVITA_API_KEY`, `SEALION_API_KEY`, `BYTEZ_API_KEY`, `MORPH_API_KEY`, `SENSENOVA_API_KEY`, `PUBLICAI_API_KEY`, `INFERENCE_NET_API_KEY`, `LONGCAT_API_KEY`) | no | Server-held free-provider lane keys; each lane is off until its key is set. **API service only — never on the worker, never in the GEMINI/GROQ/OPENROUTER lists.** Keyless lanes (Kilo/Pollinations/AI Horde/UncloseAI) need no env. |
 | `FIREBASE_SERVICE_ACCOUNT_JSON` / `AGENT_FIRESTORE_UID` | no | Durable Firestore memory; unset = silently local-only memory. |
 | MCP credential vars (`SUPABASE_ACCESS_TOKEN`/`SUPABASE_PROJECT_REF`, `STRIPE_SECRET_KEY`, `SENTRY_AUTH_TOKEN`/`SENTRY_HOST`, `RAILWAY_API_TOKEN`, `GSC_CLIENT_ID`/`GSC_CLIENT_SECRET`/`GSC_REFRESH_TOKEN`/`GSC_SITE_URL(S)`, `MCP_<SERVER>_ENABLED`, `*_MCP_ALLOW_WRITES`) | no | Server-env fallback credentials/switches for the MCP servers (per-user dashboard config is preferred). See `docs/MCP.md`. |
-| Tuning/optional (`PARALLEL_CODERS_MAX`, `HISTORY_WINDOW_TURNS`, `AGENT_LOOP_MAX_OUTPUT_TOKENS`, `TOOL_RESULT_MAX_CHARS`, `GEMINI_DAILY_BUDGET`, `GEMINI_DECISION_ENABLED`, `DISABLE_TURN_TIMEOUT`/`ENABLE_TURN_TIMEOUT`, `SEARXNG_URL`, `PUBLIC_URL`/`SITE_URL`, `FREE_LLM_API_IMAGE_MODEL`, `GITHUB_APP_INSTALLATION_ID`, `GITHUB_MCP_ALLOWED_REPOS`, `ALLOW_GITHUB_SYNC`, `DESH_API_BASE_URL`, `RENDER_OWNER_ID`, `NEXUS_RESUME_STALENESS_MS`, `NEXUS_TURN_CHECKPOINTS_DIR`, `FREE_TIER_USAGE_FILE`, `FREEAI_API_BASE_URL`) | no | All declared `sync: false` in `render.yaml` and listed empty in `.env.example` — that pair is the complete env census; this table is the summary. |
+| Tuning/optional (`PARALLEL_CODERS_MAX`, `HISTORY_WINDOW_TURNS`, `AGENT_LOOP_MAX_OUTPUT_TOKENS`, `TOOL_RESULT_MAX_CHARS`, `GEMINI_DAILY_BUDGET`, `GEMINI_DECISION_ENABLED`, `DISABLE_TURN_TIMEOUT`/`ENABLE_TURN_TIMEOUT`, `SEARXNG_URL`, `PUBLIC_URL`/`SITE_URL`, `FREE_LLM_API_IMAGE_MODEL`, `GITHUB_APP_INSTALLATION_ID`, `GITHUB_MCP_ALLOWED_REPOS`, `ALLOW_GITHUB_SYNC`, `DESH_API_BASE_URL`, `RENDER_OWNER_ID`, `NEXUS_RESUME_STALENESS_MS`, `NEXUS_TURN_CHECKPOINTS_DIR`, `FREE_TIER_USAGE_FILE`, `FREEAI_API_BASE_URL`) | no | All declared `sync: false` in `render.yaml` and listed empty in `.env.example` — that pair is the complete env census for shipped code (dev-only PWA_DEV/VITE_HOST are in .env.example only, never on Render); this table is the summary. |
 
 
 **Keyless visitors:** with no keys of their own, visitors run on the
@@ -192,7 +192,7 @@ optional external override (`FREE_LLM_API_URL` + `FREE_LLM_API_KEY`).
   release with a ZIP/asset), `github_code_search` (search code for examples).
 
 Every registered tool has a working implementation or a clean not-configured
-error. (Honest exceptions: `figma_import` returns "not implemented" and `focus_mode` sets no state — both fail honestly via the text-JSON fallback path; deleting or implementing them is deferred, A30-L4.)
+error. (Honest exceptions: `figma_import` returns "not implemented" and `focus_mode` sets no state — both fail honestly via the text-JSON fallback path; deleting or implementing them is deferred to 2027-01-14, C30-L4 — they stay outside the 102 model-facing allow-list meanwhile.)
 
 ---
 
@@ -626,7 +626,7 @@ The model itself is stateless — memory comes from the system:
 
 ---
 
-## 16. Verified vs NOT verified (2026-12-02 snapshot; re-checked 2026-12-10)
+## 16. Verified vs NOT verified (2026-12-02 snapshot; re-checked 2026-12-10; deploy/test infra re-checked 2026-12-14)
 
 > This section is a dated snapshot — `npm test` (the full suite, every
 > `server/agent/__tests__/test-*.ts` and `src/lib/__tests__/test-*.ts`
@@ -634,11 +634,14 @@ The model itself is stateless — memory comes from the system:
 > proofs and `scripts/verify-templates-step11.ts`) is the living
 > verification record. Bullets without a marker
 > were true on 2026-12-02; bullets marked **[re-checked 2026-12-10]**
-> were re-verified on 2026-12-10. `server/agent/__tests__/test-readme-counts.ts` fails if
+> were re-verified on 2026-12-10. The keyless free-lane tier
+> (24 lanes, no turn limit) and the Node 24.22.1 pin shipped in
+> code after that snapshot — live proof on Render is still owed
+> (owner batch test), so they are NOT claimed verified here. `server/agent/__tests__/test-readme-counts.ts` fails if
 > the skill/tool counts in this README drift from the live registry.
 
 **Verified:**
-- **[re-checked 2026-12-10]** `npx tsc --noEmit` — 0 errors. `npm run build` — OK (PWA precache 22 entries).
+- **[re-checked 2026-12-10]** `npx tsc --noEmit` — 0 errors. `npm run build` — OK (PWA precache 22 entries; precache shape changed 2026-12-14 to the entry+vendor closure, guarded by scripts/check-precache.mjs in CI).
 - **[re-checked 2026-12-10]** Server boots (`node dist-server/server.js` — plain Node, not tsx); `/api/health` OK; `/api/skills` → **670 skills / 120 tools** (102 in the model-facing allow-list).
 - **[re-checked 2026-12-10]** Live discovery: catalog refreshes from OpenRouter (10 free models —
   re-checked live 2026-12-10: 10 :free ids; muse-ember-1.1:free is new,

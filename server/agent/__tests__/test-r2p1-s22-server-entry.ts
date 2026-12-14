@@ -30,6 +30,7 @@
 import assert from 'node:assert';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -150,6 +151,32 @@ async function main(): Promise<void> {
       const res = await fetch(`${base}${urlPath}`, { method: 'POST', headers, body: JSON.stringify(body) });
       const parsed: unknown = await res.json().catch(() => null);
       return { status: res.status, retryAfter: res.headers.get('retry-after'), body: parsed };
+    };
+    // C24-M4: raw-path request — fetch/URL normalises %2E dot
+    // segments away before sending, so the %2E regression below
+    // needs http.request with the literal path.
+    const rawRequest = async (method: string, rawPath: string, pairingId: string, body?: unknown): Promise<ProbeResult> => {
+      const payload = body === undefined ? '' : JSON.stringify(body);
+      return new Promise<ProbeResult>((resolve, reject) => {
+        const req = http.request({
+          host: '127.0.0.1', port, method, path: rawPath,
+          headers: {
+            Cookie: `nexus_pair_id=${pairingId}`,
+            ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': String(Buffer.byteLength(payload)) } : {}),
+          },
+        }, (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (d: Buffer) => chunks.push(d));
+          res.on('end', () => {
+            let parsed: unknown = null;
+            try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf-8')); } catch { /* non-JSON */ }
+            resolve({ status: res.statusCode ?? 0, retryAfter: null, body: parsed });
+          });
+        });
+        req.on('error', reject);
+        if (payload) req.write(payload);
+        req.end();
+      });
     };
     const get = async (urlPath: string, pairingId: string | null): Promise<number> => {
       const headers: Record<string, string> = {};
@@ -316,6 +343,20 @@ async function main(): Promise<void> {
       assert.equal(b?.skippedCount, 0);
       assert.equal(b?.totalRequested, 3);
       assert.equal(b?.partial, false);
+    });
+
+    // --- C24-M4: %2E project id must not resolve to projects/ root --
+    // Pass-2 Critical B22-C1 over real HTTP on BOTH routes (unit
+    // projectDirStem coverage alone let a route revert ship green).
+    await check('c24-m4: POST /api/projects/%2E/restore-files is refused 400, writes nothing at root', async () => {
+      const r = await rawRequest('POST', '/api/projects/%2E/restore-files', OWNER_A, { files: { 'pwned.txt': 'x' } });
+      assert.equal(r.status, 400, `%2E restore-files got ${String(r.status)} (body: ${JSON.stringify(r.body)})`);
+      const rootFile = path.join(tmpDir, 'projects', 'pwned.txt');
+      await assert.rejects(fs.stat(rootFile), 'restore wrote into the projects/ root');
+    });
+    await check('c24-m4: GET /api/projects/%2E/files is refused 400, lists nothing', async () => {
+      const r = await rawRequest('GET', '/api/projects/%2E/files', OWNER_A);
+      assert.equal(r.status, 400, `%2E files got ${String(r.status)} (body: ${JSON.stringify(r.body)})`);
     });
 
     // --- L1 (HTTP): job creation throttle ---------------------------

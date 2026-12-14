@@ -1394,9 +1394,6 @@ export const RESUME_STALENESS_MS: number = (() => {
   return Number.isFinite(fromEnv) && fromEnv > 0 ? fromEnv : 24 * 60 * 60 * 1000;
 })();
 
-/** Alias kept for the key-path Fix 4 callers/tests: the boot-resume
- * bound is RESUME_STALENESS_MS — one value, single source of truth. */
-export const MAX_BOOT_RESUME_AGE_MS = RESUME_STALENESS_MS;
 
 /** Age of a checkpoint in ms, measured from its last update (`updatedAt`, falling back to `startedAt`). */
 export function checkpointAgeMs(
@@ -1525,7 +1522,7 @@ async function listInterruptedTurnCheckpointsFromDisk(maxAgeMs: number): Promise
  * resumeInterruptedChatTurns exactly as if the disk had survived.
  * The staleness bound applies to both halves identically.
  */
-export async function listInterruptedTurnCheckpoints(maxAgeMs: number = MAX_BOOT_RESUME_AGE_MS): Promise<PersistedTurnRecord[]> {
+export async function listInterruptedTurnCheckpoints(maxAgeMs: number = RESUME_STALENESS_MS): Promise<PersistedTurnRecord[]> {
   const disk = await listInterruptedTurnCheckpointsFromDisk(maxAgeMs);
   const store = durableTurnStore;
   if (!store) return disk;

@@ -748,9 +748,6 @@ interface TurnSlotWaiter {
 }
 const turnSlotWaiters: TurnSlotWaiter[] = [];
 export const TURN_SLOT_WAIT_MAX_MS = 30 * 60_000;
-export function turnSemaphoreStatsForTests(): { running: number; queued: number } {
-  return { running: runningTurnSlots, queued: turnSlotWaiters.length };
-}
 /** Pass2 union (B28-M10 + B09-M6): queued waiters carry a deadline
  * (free 5 min, non-free 15 min) and a cancel poll; priority owner >
  * non-free > free. A settled/cancelled waiter never executes. */
@@ -924,10 +921,6 @@ interface DetachedQueueEntry {
   timer?: ReturnType<typeof setTimeout>;
 }
 const detachedAdmissionQueue: DetachedQueueEntry[] = [];
-
-export function detachedAdmissionStatsForTests(): { executing: number; queued: number; owners: number } {
-  return { executing: detachedTurnsExecuting, queued: detachedAdmissionQueue.length, owners: detachedExecutingByOwner.size };
-}
 
 /** B04-L2/B09-L1: a job cancel flag is protected while its turn is
  * queued or executing, so a cancel flood cannot evict it. */
@@ -14528,7 +14521,7 @@ export async function resumeInterruptedChatTurns(): Promise<number> {
   // decision is made per-checkpoint below via isCheckpointStaleForResume,
   // so stale ones are MARKED interrupted (retired on disk, still
   // explicitly resumable) instead of silently skipped at every boot.
-  // The lister's maxAgeMs default (MAX_BOOT_RESUME_AGE_MS) still bounds
+  // The lister's maxAgeMs default (RESUME_STALENESS_MS) still bounds
   // its other callers, and the effective boot bound stays
   // RESUME_STALENESS_MS, enforced in the loop below.
   const interrupted = await listInterruptedTurnCheckpoints(Number.MAX_SAFE_INTEGER).catch(() => []);

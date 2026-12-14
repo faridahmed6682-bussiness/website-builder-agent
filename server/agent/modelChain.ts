@@ -765,11 +765,6 @@ function openRouterMinuteServedCount(): number {
   return arr.length;
 }
 
-/** Test-only: served OpenRouter requests in the current rolling minute. */
-export function openRouterMinuteCountForTests(): number {
-  return openRouterMinuteServedCount();
-}
-
 function isOpenRouterModel(id: string): boolean {
   return providerOf(id) === 'openrouter' || id.endsWith(':free');
 }

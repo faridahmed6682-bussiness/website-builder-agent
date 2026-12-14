@@ -30,6 +30,7 @@ import crypto from 'crypto';
 import { isArchiveExcludedPath } from './secretDenyList.ts';
 import { projectDirStem, withProjectDirLock } from './sessionOwnership.ts';
 import { atomicWriteFile } from './atomicFile.ts';
+import { isPathInside } from './guards.ts';
 
 export const MAX_VERSIONS_PER_PROJECT = 20;
 export const MAX_VERSIONS_GLOBAL = 500; // max version dirs across all projects
@@ -91,12 +92,6 @@ const ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
 /** Reject `..`, `/`, empty and over-long ids — the only ids ever used in a path. */
 export function isSafeVersionId(id: string): boolean {
   return ID_RE.test(id || '');
-}
-
-function isPathInside(dir: string, target: string): boolean {
-  const d = path.resolve(dir);
-  const t = path.resolve(target);
-  return t === d || t.startsWith(d + path.sep);
 }
 
 function projectDir(sessionId: string): string {
