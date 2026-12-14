@@ -600,6 +600,8 @@ export async function classifyWithFastModel(prompt: string, ownerKey?: string, g
   try {
     const chain = chatChain();
     const { text } = await chatOnce({
+      // B03-H3: server-internal sub-call (turn identity still wins).
+      internal: true,
       system:
         'Classify the user message. Reply with exactly ONE word: CASUAL (greeting, thanks, small talk, a general question with no work requested) or TASK (anything that needs building, fixing, searching, files, code, deploy, or a tool). No other words.',
       user: prompt,

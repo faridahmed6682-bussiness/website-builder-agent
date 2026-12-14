@@ -656,6 +656,8 @@ async function fedTurns(
 
 async function defaultSummarizer(prompt: string): Promise<string> {
   const { text } = await chatOnce({
+    // B03-H3: server-internal sub-call (turn identity still wins).
+    internal: true,
     system: 'You summarise a chat concisely. Reply with only the summary.',
     user: prompt,
     chain: cheapChain(),

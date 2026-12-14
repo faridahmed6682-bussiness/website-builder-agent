@@ -3482,6 +3482,8 @@ export async function runOmoCoordinate(
       throw new Error('OmO planner skipped — turn cancelled or turn deadline reached.');
     }
     const { text, model, usage } = await chatOnce({
+      // B03-H3: server-internal sub-call (turn identity still wins).
+      internal: true,
       system: OMO_PLANNER_SYSTEM,
       user: plannerUser,
       chain: cheapChain(),

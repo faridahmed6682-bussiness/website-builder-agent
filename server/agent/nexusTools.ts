@@ -2758,6 +2758,8 @@ async function execBuildPage(args: ToolArgs, execCtx?: LiveExecCtx): Promise<Too
   }
   try {
     const { text, model } = await chatOnce({
+      // B03-H3: server-internal sub-call (turn identity still wins).
+      internal: true,
       ownerKey: ownerKeyForPairing(execCtx?.pairingId ?? null),
       system: 'You are a web designer. Output ONLY a complete single-file HTML page (inline CSS, no external files) for the request below. No markdown fences, no explanation.',
       user: description,
@@ -3562,6 +3564,8 @@ async function execBrowseVision(args: ToolArgs, execCtx?: LiveExecCtx): Promise<
     const visionChain = browserVisionChain();
     const visionSystem = 'You are a vision assistant. Answer the question using ONLY what is visible in the screenshot. If it cannot be answered from the image, say so — never invent an answer.';
     const first = await chatOnce({
+      // B03-H3: server-internal sub-call (turn identity still wins).
+      internal: true,
       system: visionSystem,
       user: question,
       imageBase64: shot.jpegBase64,
@@ -3574,6 +3578,8 @@ async function execBrowseVision(args: ToolArgs, execCtx?: LiveExecCtx): Promise<
     let answer = (first.text || '').trim();
     if (isVisionRefusal(answer)) {
       const retry = await chatOnce({
+        // B03-H3: server-internal sub-call (turn identity still wins).
+        internal: true,
         system: visionSystem,
         user: question,
         imageBase64: shot.jpegBase64,

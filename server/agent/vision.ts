@@ -77,6 +77,8 @@ export async function describeImage(
   const baseChain = visionCapableChain(forBuild ? planningChain() : browserVisionChain());
   const chain = withVisionPreference(baseChain);
   const { text, model, usage } = await chatOnce({
+    // B03-H3: server-internal sub-call (turn identity still wins).
+    internal: true,
     system: forBuild ? VISION_SYSTEM : CASUAL_IMAGE_SYSTEM,
     user: forBuild
       ? 'Describe this design image as a website build brief.'
@@ -98,6 +100,8 @@ export async function describeImage(
   // fallback engages.
   if (isVisionRefusal(brief)) {
     const retry = await chatOnce({
+      // B03-H3: server-internal sub-call (turn identity still wins).
+      internal: true,
       system: forBuild ? VISION_SYSTEM : CASUAL_IMAGE_SYSTEM,
       user: forBuild
         ? 'Describe this design image as a website build brief.'
@@ -300,6 +304,8 @@ export async function describeLivePageText(pageText: string, task: string, opts:
   const text = (pageText || '').trim();
   if (!text) throw new Error('No page text to describe.');
   const { text: out, model } = await chatOnce({
+    // B03-H3: server-internal sub-call (turn identity still wins).
+    internal: true,
     system: 'You are describing a live web page from its visible text so a browser-driving agent can decide its next action. Describe ONLY what the text shows, briefly and concretely: the page title / main heading, the main content in one line, interactive elements with their EXACT visible labels (buttons, links, text inputs with placeholder text), and any sign-in, CAPTCHA, OTP, payment wall, or error message — quote it. Keep it under ~150 words. Do not invent elements, labels, or text that are not in the page text. Do NOT read, repeat, type, or submit any password or credential — describe the page only.',
     user: `The agent is doing this in the browser: "${task}". The page text is:\n${text.slice(0, 8000)}`,
     chain: cheapChain(),
@@ -332,6 +338,8 @@ export async function describeLiveView(imageBase64: string, task: string, opts: 
   if (!imageBase64 || !imageBase64.trim()) throw new Error('No image provided to describe.');
   const chain = browserVisionChain();
   const { text, model, usage } = await chatOnce({
+    // B03-H3: server-internal sub-call (turn identity still wins).
+    internal: true,
     system: LIVE_VIEW_SYSTEM,
     user: `The agent is doing this in the browser: "${task}". Describe what is visible now so it can choose its next action.`,
     imageBase64,
@@ -350,6 +358,8 @@ export async function describeLiveView(imageBase64: string, task: string, opts: 
   if (!first) throw new Error('Vision returned an empty description — falling back to page text.');
   // Refused by the Gemini leg: retry once, Gemma-only (free, no Hydrogen).
   const retry = await chatOnce({
+    // B03-H3: server-internal sub-call (turn identity still wins).
+    internal: true,
     system: LIVE_VIEW_SYSTEM,
     user: `The agent is doing this in the browser: "${task}". Describe what is visible now so it can choose its next action.`,
     imageBase64,
@@ -485,6 +495,8 @@ export async function visualQACheck(imageBase64: string, task: string, opts: Vis
   if (!imageBase64 || !imageBase64.trim()) throw new Error('No image provided to describe.');
   const chain = browserVisionChain();
   const { text, model, usage } = await chatOnce({
+    // B03-H3: server-internal sub-call (turn identity still wins).
+    internal: true,
     system: VISUAL_QA_SYSTEM,
     user: `Visual QA for this built site (${task}). Start your reply with PASS or ISSUES: as instructed.`,
     imageBase64,
@@ -503,6 +515,8 @@ export async function visualQACheck(imageBase64: string, task: string, opts: Vis
   // so the caller skips QA with a reason.
   if (isVisionRefusal(raw)) {
     const retry = await chatOnce({
+      // B03-H3: server-internal sub-call (turn identity still wins).
+      internal: true,
       system: VISUAL_QA_SYSTEM,
       user: `Visual QA for this built site (${task}). Start your reply with PASS or ISSUES: as instructed.`,
       imageBase64,

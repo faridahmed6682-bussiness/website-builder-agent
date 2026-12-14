@@ -883,6 +883,8 @@ export function usageFromError(err: unknown): ReturnType<typeof normalizeCoderUs
 
 const defaultCoderFn: CoderFn = (opts) =>
   chatOnce({
+    // B03-H3: server-internal sub-call (turn identity still wins).
+    internal: true,
     system: opts.system,
     user: opts.user,
     chain: opts.chain,

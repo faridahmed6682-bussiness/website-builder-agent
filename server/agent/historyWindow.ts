@@ -171,6 +171,8 @@ async function defaultSummarizer(opts: {
   maxTokens: number;
 }): Promise<SummarizerResult> {
   const { text, model, usage } = await chatOnce({
+    // B03-H3: server-internal sub-call (turn identity still wins).
+    internal: true,
     system: opts.system,
     user: opts.user,
     chain: cheapChain(),
