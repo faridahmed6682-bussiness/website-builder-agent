@@ -3,8 +3,9 @@
 // The user queues a build (Jobs panel, or the agent's queue_job tool when the
 // user says "build this by morning"). The job runs in the background, one at
 // a time, and the UI shows live status (queued / working / done / failed) and
-// the finished preview link. Completion is shown in the Jobs panel (polled)
-// and, when the browser allows it, as a Notification.
+// the finished preview link. Completion is shown in the Jobs panel (polled
+// while open) and as a browser Notification on terminal transitions when
+// permission was granted (Dashboard).
 //
 // HONEST LIMIT — Render free sleeps after 15 min idle, so a long background
 // job on Render can be paused mid-run when the service sleeps (it resumes
@@ -19,7 +20,7 @@ import path from 'path';
 import { newSessionId, ownerMatches } from './sessionOwnership.ts';
 import { isPairingRevoked } from './pairingRegistry.ts';
 import { TURN_ALREADY_RUNNING_ERROR_PREFIX } from './turnState.ts';
-import type { CloudMirror } from './cloudMirror.ts';
+import { CoalescingMirrorSaver, type CloudMirror, type MirrorFlushStatus } from './cloudMirror.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const JOBS_FILE = path.join(DATA_DIR, 'jobs.json');
@@ -118,6 +119,118 @@ let jobsMirror: CloudMirror<Job[]> | null = null;
 export function setJobsMirror(mirror: CloudMirror<Job[]> | null): void {
   jobsMirror = mirror;
 }
+// B09-H1: cloud saves coalesce/serialise — rapid create→working→done
+// transitions can no longer race whole-document transactions.
+const jobsSaver = new CoalescingMirrorSaver<Job[]>();
+function mirrorJobsToCloud(): void {
+  if (jobsMirror) jobsSaver.enqueue(jobsMirror, jobs.map((j) => ({ ...j })), Date.now());
+}
+/** B09-M5: shutdown flush for the jobs cloud mirror. */
+export async function flushJobsToCloud(timeoutMs = 5000): Promise<MirrorFlushStatus> {
+  await saveQueue.catch(() => {});
+  return jobsSaver.flush(timeoutMs);
+}
+
+/** B09-M1: cloud rows go through the same sanitisation/caps as disk
+ * rows (prompt/session/id bounds, owner-field repair, text caps,
+ * files/token bounds, dedupe) before merging. */
+export function sanitizeCloudJobs(rows: unknown[]): Job[] {
+  const out: Job[] = [];
+  const seen = new Set<string>();
+  const nonNeg = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.min(v, 1e12) : 0);
+  for (const row of rows.slice(0, 200)) {
+    if (typeof row !== 'object' || row === null || Array.isArray(row)) continue;
+    const r = row as Record<string, unknown>;
+    const id = typeof r.id === 'string' ? r.id.trim() : '';
+    const prompt = typeof r.prompt === 'string' ? r.prompt.trim() : '';
+    const sessionId = typeof r.sessionId === 'string' ? r.sessionId.trim() : '';
+    if (!id || id.length > 200 || seen.has(id)) continue;
+    if (!prompt || prompt.length > MAX_JOB_PROMPT_CHARS) continue;
+    if (!sessionId || sessionId.length > 200) continue;
+    if (!['queued', 'working', 'done', 'failed'].includes(r.status as string)) continue;
+    seen.add(id);
+    const owner = (v: unknown): string | null =>
+      typeof v === 'string' && v.trim() && v.trim().length <= 200 ? v.trim() : null;
+    const text = (v: unknown): string | undefined =>
+      typeof v === 'string' ? v.slice(0, 8000) : undefined;
+    const ts = (v: unknown): number | undefined =>
+      typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= Date.now() + 300_000 ? v : undefined;
+    let tokenUsage: JobTokenUsage | undefined;
+    if (typeof r.tokenUsage === 'object' && r.tokenUsage !== null && !Array.isArray(r.tokenUsage)) {
+      const tu = r.tokenUsage as Record<string, unknown>;
+      const byAgent: Record<string, { promptTokens: number; completionTokens: number }> = {};
+      if (typeof tu.byAgent === 'object' && tu.byAgent !== null && !Array.isArray(tu.byAgent)) {
+        for (const [agent, entry] of Object.entries(tu.byAgent as Record<string, unknown>).slice(0, 32)) {
+          if (typeof entry !== 'object' || entry === null) continue;
+          const e = entry as Record<string, unknown>;
+          byAgent[agent.slice(0, 64)] = { promptTokens: nonNeg(e.promptTokens), completionTokens: nonNeg(e.completionTokens) };
+        }
+      }
+      tokenUsage = {
+        promptTokens: nonNeg(tu.promptTokens),
+        completionTokens: nonNeg(tu.completionTokens),
+        ...(Object.keys(byAgent).length ? { byAgent } : {}),
+      };
+    }
+    out.push({
+      id, prompt, sessionId,
+      pairingId: owner(r.pairingId),
+      googleSub: owner(r.googleSub),
+      status: r.status as JobStatus,
+      createdAt: ts(r.createdAt) ?? 0,
+      ...(ts(r.startedAt) !== undefined ? { startedAt: ts(r.startedAt) } : {}),
+      ...(ts(r.finishedAt) !== undefined ? { finishedAt: ts(r.finishedAt) } : {}),
+      ...(text(r.summary) !== undefined ? { summary: text(r.summary) } : {}),
+      ...(text(r.previewUrl) !== undefined ? { previewUrl: text(r.previewUrl) } : {}),
+      ...(text(r.error) !== undefined ? { error: text(r.error) } : {}),
+      ...(text(r.note) !== undefined ? { note: text(r.note) } : {}),
+      ...(Array.isArray(r.filesChanged)
+        ? { filesChanged: r.filesChanged.filter((f): f is string => typeof f === 'string' && f.length <= 512).slice(0, 500) }
+        : {}),
+      ...(tokenUsage ? { tokenUsage } : {}),
+      ...(typeof r.cancelRequested === 'boolean' ? { cancelRequested: r.cancelRequested } : {}),
+    });
+  }
+  return out;
+}
+
+/** B09-M1: merged list obeys MAX_JOBS + per-pairing/uid live quotas.
+ * Excess QUEUED rows fail honestly (never silently dropped, never
+ * resurrecting trimmed finished rows past the cap). */
+function enforceMergedJobCaps(list: Job[]): Job[] {
+  const sorted = [...list].sort((a, b) => a.createdAt - b.createdAt);
+  const liveByKey = new Map<string, number>();
+  for (const j of sorted) {
+    if (j.status !== 'queued' && j.status !== 'working') continue;
+    const keys = [`p:${j.pairingId ?? 'legacy'}`, ...(j.googleSub ? [`u:${j.googleSub}`] : [])];
+    const over = keys.some((k) => (liveByKey.get(k) ?? 0) >= MAX_LIVE_JOBS_PER_PAIRING);
+    if (over && j.status === 'queued') {
+      j.status = 'failed';
+      j.error = 'Not restored: live-job quota for this browser/account was already full after cloud merge.';
+      j.finishedAt = Date.now();
+      continue;
+    }
+    for (const k of keys) liveByKey.set(k, (liveByKey.get(k) ?? 0) + 1);
+  }
+  let live = sorted.filter((j) => j.status === 'queued' || j.status === 'working');
+  if (live.length > MAX_JOBS) {
+    let excess = live.length - MAX_JOBS;
+    for (const j of sorted) {
+      if (excess <= 0) break;
+      if (j.status === 'queued') {
+        j.status = 'failed';
+        j.error = 'Not restored: job queue was over capacity after cloud merge.';
+        j.finishedAt = Date.now();
+        excess--;
+      }
+    }
+    live = sorted.filter((j) => j.status === 'queued' || j.status === 'working');
+  }
+  const finished = sorted.filter((j) => j.status === 'done' || j.status === 'failed')
+    .sort((a, b) => b.createdAt - a.createdAt);
+  const keep = new Set<Job>([...live, ...finished.slice(0, Math.max(0, MAX_JOBS - live.length))]);
+  return sorted.filter((j) => keep.has(j));
+}
 
 /** Merge the cloud job list into the file list (union by id; the row
  * with the later activity timestamp wins), re-apply restart
@@ -134,18 +247,16 @@ export async function hydrateJobsFromCloud(): Promise<{ settled: boolean; fromCl
   if (!cloud) {
     // No cloud record yet: push the file list up so the next redeploy
     // has it.
-    if (jobs.length > 0) void jobsMirror.save(jobs.map((j) => ({ ...j })), Date.now()).catch(() => {});
+    if (jobs.length > 0) mirrorJobsToCloud();
     return { settled: true, fromCloud: false };
   }
   const activity = (j: Job): number => Math.max(j.finishedAt ?? 0, j.startedAt ?? 0, j.createdAt ?? 0);
   const byId = new Map(jobs.map((j) => [j.id, j]));
-  for (const cj of cloud.data) {
-    if (!cj || typeof cj.id !== 'string' || typeof cj.prompt !== 'string' || !cj.prompt.trim()
-      || typeof cj.sessionId !== 'string' || !['queued', 'working', 'done', 'failed'].includes(cj.status)) continue;
+  for (const cj of sanitizeCloudJobs(cloud.data)) {
     const local = byId.get(cj.id);
     if (!local || activity(cj) >= activity(local)) byId.set(cj.id, { ...cj });
   }
-  jobs = [...byId.values()].sort((a, b) => a.createdAt - b.createdAt);
+  jobs = enforceMergedJobCaps([...byId.values()]);
   for (const j of jobs) {
     if (j.status === 'working') {
       if (j.cancelRequested) { j.status = 'failed'; j.error = 'Cancelled by the user.'; j.finishedAt = Date.now(); }
@@ -407,7 +518,7 @@ async function saveJobsNow(): Promise<void> {
   await fs.writeFile(tmp, JSON.stringify(jobs, null, 2), 'utf-8');
   await fs.rename(tmp, JOBS_FILE);
   // A09-M5: mirror every save to Firestore (best-effort, never throws).
-  if (jobsMirror) void jobsMirror.save(jobs.map((j) => ({ ...j })), Date.now()).catch(() => {});
+  mirrorJobsToCloud();
 }
 
 /** Queue capacity. R2P1-S22-L1: the queue refuses new work when full

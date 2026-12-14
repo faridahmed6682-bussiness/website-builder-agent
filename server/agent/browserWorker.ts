@@ -845,6 +845,8 @@ export interface BrowseJobInput {
 export interface BrowseJobResult {
   jobId: string;
   workerUrl: string;
+  /** B09-M2: ownership record persisted at creation. */
+  recorded?: boolean;
   status: string;
   result?: string;
   error?: string;
@@ -873,7 +875,7 @@ const NEEDS_USER = new Set(['paused', 'paused-needs-user', 'needs-user', 'waitin
  * the poll returns immediately as 'cancelled'; after 5 CONSECUTIVE
  * transport errors the poll fails fast instead of waiting out the deadline.
  */
-export async function runBrowseJob(input: BrowseJobInput, opts?: { preferSecondary?: boolean; isCancelled?: () => boolean }): Promise<BrowseJobResult> {
+export async function runBrowseJob(input: BrowseJobInput, opts?: { preferSecondary?: boolean; isCancelled?: () => boolean; onCreated?: (jobId: string, workerUrl: string) => Promise<boolean> }): Promise<BrowseJobResult> {
   if (!input.url) throw new Error('browse_job requires a url.');
   // R2-P2-S08-H1/M1: scheme + SSRF gate (see assertBrowserNavigationUrl).
   await assertBrowserNavigationUrl(input.url);
@@ -923,17 +925,23 @@ export async function runBrowseJob(input: BrowseJobInput, opts?: { preferSeconda
   }
   const jobId = strField(created, 'jobId') || strField(created, 'id') || '';
   if (!jobId) throw new Error('Browser worker did not return a job id.');
+  // B09-M2: record ownership at CREATION, before the up-to-10-minute
+  // poll — a restart during polling must not orphan a paused job.
+  let recorded = true;
+  if (opts?.onCreated) {
+    recorded = await opts.onCreated(jobId, base).catch(() => false);
+  }
   const deadline = Date.now() + 10 * 60 * 1000;
   const MAX_CONSECUTIVE_TRANSPORT_ERRORS = 5;
   let consecutiveErrors = 0;
   let last: unknown = {};
   while (Date.now() < deadline) {
     if (opts?.isCancelled?.()) {
-      return { jobId, workerUrl: base, status: 'cancelled', error: 'Cancelled by the user.' };
+      return { jobId, workerUrl: base, recorded, status: 'cancelled', error: 'Cancelled by the user.' };
     }
     await new Promise((r) => setTimeout(r, 5000));
     if (opts?.isCancelled?.()) {
-      return { jobId, workerUrl: base, status: 'cancelled', error: 'Cancelled by the user.' };
+      return { jobId, workerUrl: base, recorded, status: 'cancelled', error: 'Cancelled by the user.' };
     }
     try {
       last = await workerFetch(cfg, base, `/api/job/${encodeURIComponent(jobId)}`, {}, 30000);
@@ -946,24 +954,24 @@ export async function runBrowseJob(input: BrowseJobInput, opts?: { preferSeconda
       // 5 × 5 s and reporting "worker unreachable".
       const pollStatus = errorStatus(err);
       if (typeof pollStatus === 'number' && pollStatus >= 400 && pollStatus < 500) {
-        return { jobId, workerUrl: base, status: 'error', error: `Browser worker poll failed: ${errorMessage(err) || String(err)}`.slice(0, 200) };
+        return { jobId, workerUrl: base, recorded, status: 'error', error: `Browser worker poll failed: ${errorMessage(err) || String(err)}`.slice(0, 200) };
       }
       // Transport error: a few are tolerated (Render free sleeps, worker
       // restarts), but a dead worker must fail fast instead of hanging
       // the turn for the full 10 minutes.
       consecutiveErrors++;
       if (consecutiveErrors >= MAX_CONSECUTIVE_TRANSPORT_ERRORS) {
-        return { jobId, workerUrl: base, status: 'error', error: `Browser worker unreachable after ${String(consecutiveErrors)} consecutive poll failures: ${errorMessage(err) || String(err)}`.slice(0, 200) };
+        return { jobId, workerUrl: base, recorded, status: 'error', error: `Browser worker unreachable after ${String(consecutiveErrors)} consecutive poll failures: ${errorMessage(err) || String(err)}`.slice(0, 200) };
       }
       continue;
     }
     const status = (strField(last, 'status') ?? '').toLowerCase();
     if (TERMINAL_OK.has(status)) {
       const result: unknown = isRecord(last) ? last.result : undefined;
-      return { jobId, workerUrl: base, status, result: typeof result === 'string' ? result.slice(0, 4000) : JSON.stringify(result ?? '').slice(0, 4000) };
+      return { jobId, workerUrl: base, recorded, status, result: typeof result === 'string' ? result.slice(0, 4000) : JSON.stringify(result ?? '').slice(0, 4000) };
     }
     if (TERMINAL_FAIL.has(status)) {
-      return { jobId, workerUrl: base, status, error: ((isRecord(last) ? toDisplayString(last.error) : '') || 'Job failed').slice(0, 300) };
+      return { jobId, workerUrl: base, recorded, status, error: ((isRecord(last) ? toDisplayString(last.error) : '') || 'Job failed').slice(0, 300) };
     }
     if (NEEDS_USER.has(status)) {
       return {
@@ -974,7 +982,7 @@ export async function runBrowseJob(input: BrowseJobInput, opts?: { preferSeconda
       };
     }
   }
-  return { jobId, workerUrl: base, status: 'timeout', error: 'Job did not finish within 10 minutes.' };
+  return { jobId, workerUrl: base, recorded, status: 'timeout', error: 'Job did not finish within 10 minutes.' };
 }
 
 /** POST /api/screenshot {url, selector?, clip?, viewport?} → {jpegBase64, width, height}.

@@ -109,6 +109,7 @@ export interface TurnCheckpointSnapshot {
   verificationFailedThisTurn?: boolean;
   repairBriefOutstanding?: boolean;
   repairMeteringActive?: boolean;
+  verifyEscalationParked?: string;
   failedToolCalls?: number;
   consecutiveToolFailures?: number;
   lastToolFailedName?: string;
@@ -554,7 +555,7 @@ const CHECKPOINT_KEYS: ReadonlySet<string> = new Set([
   'verificationDone', 'continuationNudges', 'reviewed',
   'geminiLastToolResults', 'geminiHasProgress', 'openAiTailMessages',
   'compileVerdict', 'verifyFailures', 'verificationFailedThisTurn',
-  'repairBriefOutstanding', 'repairMeteringActive', 'failedToolCalls',
+  'repairBriefOutstanding', 'repairMeteringActive', 'verifyEscalationParked', 'failedToolCalls',
   'consecutiveToolFailures', 'lastToolFailedName', 'lastToolFailedError',
   'toolCallCounts', 'mutatedChars', 'escalatedToOpenRouter',
   'repeatedCompileFailures', 'buildTestSkipped',
@@ -729,6 +730,7 @@ function sanitizeCheckpoint(
     verificationFailedThisTurn: typeof cp.verificationFailedThisTurn === 'boolean' ? cp.verificationFailedThisTurn : undefined,
     repairBriefOutstanding: typeof cp.repairBriefOutstanding === 'boolean' ? cp.repairBriefOutstanding : undefined,
     repairMeteringActive: typeof cp.repairMeteringActive === 'boolean' ? cp.repairMeteringActive : undefined,
+    verifyEscalationParked: scrubOptionalText(cp.verifyEscalationParked, 500),
     failedToolCalls: finiteNumber(cp.failedToolCalls),
     consecutiveToolFailures: finiteNumber(cp.consecutiveToolFailures),
     lastToolFailedName: capPlainOptional(cp.lastToolFailedName, 128),
@@ -2584,9 +2586,13 @@ export async function forceFinalizeStuckTurn(
   sessionId: string,
   jobId: string | undefined,
   finalError: string,
+  turnId?: string,
 ): Promise<boolean> {
   const active = getActiveTurnForSession(sessionId);
   if (!active) return false;
+  // B04-H2: a watchdog for a queued/pre-registration turn must never
+  // finalize whatever OTHER turn currently owns the session.
+  if (turnId && active.record.turnId !== turnId) return false;
   if (jobId && active.record.jobId !== jobId) return false;
   await finalizeActiveTurn(active, { status: 'error', finalError });
   return true;

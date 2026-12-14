@@ -35,7 +35,7 @@
 // own 10 minutes), and the caller's abort signal (Stop / turn deadline)
 // is checked before every attempt and forwarded into the task, so a
 // Stop ends the part promptly instead of after the remote run.
-import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
+import { lstat, mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -45,7 +45,7 @@ import {
   startAntigravityTask,
 } from "./antigravity.ts";
 import { KARPATHY_GUIDELINES } from "./karpathyGuidelines.ts";
-import { isSecretBasename, isSecretDirName } from "./secretDenyList.ts";
+import { isSecretBasename, isSecretDirName, isSecretPath } from "./secretDenyList.ts";
 import { isPermanentInvalidKeyError, keyFingerprint, leaseKey, releaseKey } from "./keyState.ts";
 import { listRouterKeys, recordRouterKeyFailure, type RouterKey } from "../router/keys.ts";
 import type { CoderFn } from "./parallelBuild.ts";
@@ -305,16 +305,46 @@ export async function collectSnapshotFiles(dir: string, base: string, assignedFi
       }
     }
   };
-  // A18-M4: assigned files first, before artefact/unassigned files can consume cap.
+  // A18-M4/B18-M3/L3: assigned files first, matching session-prefixed
+  // or bare spellings by suffix, mirroring walk secret/skip/lstat rules.
+  const listRels = async (): Promise<string[]> => {
+    const rels: string[] = [];
+    const stack: Array<{ dir: string; prefix: string; depth: number }> = [{ dir: base, prefix: '', depth: 0 }];
+    while (stack.length && rels.length < 20000) {
+      const cur = stack.pop() as { dir: string; prefix: string; depth: number };
+      if (cur.depth > 32) continue;
+      const entries = await readdir(cur.dir, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        if (SKIP_DIR_NAMES.has(entry.name) || isSecretDirName(entry.name)) continue;
+        const rel = cur.prefix ? `${cur.prefix}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) stack.push({ dir: path.join(cur.dir, entry.name), prefix: rel, depth: cur.depth + 1 });
+        else if (entry.isFile()) rels.push(rel);
+        if (rels.length >= 20000) break;
+      }
+    }
+    return rels;
+  };
+  const snapshotRels = assignedFiles.length ? await listRels() : [];
   for (const relRaw of assignedFiles) {
-    const rel = relRaw.replace(/^\/+/, '').replace(/\\/g, '/');
-    if (!rel || rel.split('/').includes('..') || collectedRels.has(rel)) continue;
+    const wanted = relRaw.replace(/^\/+/, '').replace(/\\/g, '/');
+    if (!wanted || wanted.split('/').includes('..')) continue;
+    const stripped = wanted.replace(/^projects\/[^/]+\//, '');
+    const candidates = snapshotRels.filter((r) =>
+      r === wanted || r === stripped || r.endsWith(`/${wanted}`) || r.endsWith(`/${stripped}`) || wanted.endsWith(`/${r}`));
+    candidates.sort((a, b) => a.length - b.length);
+    const rel = candidates[0] ?? wanted;
+    if (collectedRels.has(rel)) continue;
+    const segments = rel.split('/');
     const full = path.join(base, rel);
     try {
-      const info = await stat(full);
-      if (!info.isFile()) continue;
+      const info = await lstat(full);
+      if (!info.isFile() || info.isSymbolicLink()) { countSkipped(0); collectedRels.add(rel); continue; }
       const name = path.basename(rel);
-      if (isSecretBasename(name) || /credentials/i.test(name)) { countSkipped(info.size); collectedRels.add(rel); continue; }
+      if (
+        segments.some((seg) => SKIP_DIR_NAMES.has(seg) || isSecretDirName(seg)) ||
+        isSecretPath(rel) || isSecretBasename(name) || /credentials/i.test(name) ||
+        /^id_(rsa|ed25519|ecdsa|dsa)/i.test(name) || /\.(p12|pfx)$/i.test(name)
+      ) { countSkipped(info.size); collectedRels.add(rel); continue; }
       if (info.size > MAX_SNAPSHOT_FILE_BYTES || totalBytes + info.size > MAX_SNAPSHOT_TOTAL_BYTES) { countSkipped(info.size); collectedRels.add(rel); continue; }
       const buf = await readFile(full);
       if (isBinary(buf)) { countSkipped(info.size); collectedRels.add(rel); continue; }
@@ -354,13 +384,30 @@ function orderGeminiKeys(
   pinKeyId: string | undefined,
   pinKeyFingerprint: string | undefined,
 ): RouterKey[] {
-  const rank = (k: RouterKey): number => {
-    if (pinKeyFingerprint && keyFingerprint(k.key) === pinKeyFingerprint) return 0;
-    if (pinKeyId && k.id === pinKeyId) return 1;
-    return 2;
-  };
-  // Array.sort is stable: pinned keys move first, pool order preserved.
-  return [...keys].sort((a, b) => rank(a) - rank(b));
+  const pinned = keys.filter((k) =>
+    (pinKeyFingerprint && keyFingerprint(k.key) === pinKeyFingerprint) ||
+    (!pinKeyFingerprint && pinKeyId && k.id === pinKeyId));
+  const rest = keys.filter((k) => !pinned.includes(k));
+  // B18-L6: fallback prefers fresh Gmail group + fresh project unit.
+  const usedGroups = new Set(pinned.map((k) => k.group ?? `key:${keyFingerprint(k.key)}`));
+  const usedUnits = new Set(pinned.map((k) => k.projectId ?? `key:${keyFingerprint(k.key)}`));
+  const ordered: RouterKey[] = [...pinned];
+  const pool = [...rest];
+  while (pool.length) {
+    let bestIdx = 0;
+    let bestScore = -1;
+    pool.forEach((k, i) => {
+      const score =
+        (usedGroups.has(k.group ?? `key:${keyFingerprint(k.key)}`) ? 0 : 2) +
+        (usedUnits.has(k.projectId ?? `key:${keyFingerprint(k.key)}`) ? 0 : 1);
+      if (score > bestScore) { bestScore = score; bestIdx = i; }
+    });
+    const [chosen] = pool.splice(bestIdx, 1);
+    ordered.push(chosen);
+    usedGroups.add(chosen.group ?? `key:${keyFingerprint(chosen.key)}`);
+    usedUnits.add(chosen.projectId ?? `key:${keyFingerprint(chosen.key)}`);
+  }
+  return ordered;
 }
 
 /**
@@ -387,6 +434,23 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
       ? deps.releaseKeyFn(k.key, holder)
       : releaseKey("gemini", k.key, holder, leaseOwnerFor(k));
   const recordFailureFn = deps.recordFailureFn ?? recordRouterKeyFailure;
+
+  const normalizeUsage = (raw: unknown): { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number } | undefined => {
+    if (!raw || typeof raw !== 'object') return undefined;
+    const r = raw as Record<string, unknown>;
+    const num = (...vals: unknown[]): number => {
+      for (const v of vals) if (typeof v === 'number' && Number.isFinite(v) && v > 0) return Math.floor(v);
+      return 0;
+    };
+    let prompt = num(r.prompt_tokens, r.total_input_tokens, r.input_tokens);
+    const completion = num(r.completion_tokens, r.total_output_tokens, r.output_tokens);
+    const cached = num(r.cached_tokens, r.total_cached_tokens);
+    let total = num(r.total_tokens);
+    if (prompt + completion === 0 && total > 0) prompt = total;
+    if (prompt + completion === 0) return undefined;
+    if (total < prompt + completion) total = prompt + completion;
+    return { prompt_tokens: prompt, completion_tokens: completion, total_tokens: total, ...(cached > 0 ? { cached_tokens: cached } : {}) };
+  };
 
   return async (opts) => {
     // R2-P2-S02-H1: never start (or continue) work for a stopped turn.
@@ -431,6 +495,24 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
 
     let attemptedAny = false;
     let lastErrorMessage = "";
+    // B18-M4: usage accumulates across every attempt, incl. failures.
+    let accumulatedUsage: ReturnType<typeof normalizeUsage>;
+    const addUsage = (raw: unknown): void => {
+      const u = normalizeUsage(raw);
+      if (!u) return;
+      accumulatedUsage = accumulatedUsage
+        ? {
+            prompt_tokens: accumulatedUsage.prompt_tokens + u.prompt_tokens,
+            completion_tokens: accumulatedUsage.completion_tokens + u.completion_tokens,
+            total_tokens: accumulatedUsage.total_tokens + u.total_tokens,
+            cached_tokens: (accumulatedUsage.cached_tokens ?? 0) + (u.cached_tokens ?? 0),
+          }
+        : u;
+    };
+    const withUsage = (err: Error): Error => {
+      if (accumulatedUsage) (err as Error & { usage?: unknown }).usage = accumulatedUsage;
+      return err;
+    };
 
     for (const leased of ordered) {
       if (opts.signal?.aborted) {
@@ -482,6 +564,7 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
           // R2-P2-S02-H1: cancellation is not a key failure — do not
           // record it against the key and do not try the next key.
           if (opts.signal?.aborted) throw err;
+          addUsage((err as { usage?: unknown } | null)?.usage);
           const errMsg = err instanceof Error ? err.message : String(err);
           const status = extractAntigravityErrorStatus(err, errMsg);
           lastErrorMessage = errMsg;
@@ -494,11 +577,14 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
           // whole pool (one >=10-min task + budget per key) and
           // recorded a failure against every healthy key. Rethrow
           // those immediately.
+          // B18-L6: 403 project/model access repeats on every key —
+          // only key-shaped 403s rotate.
           const keyShaped =
-            status === 401 || status === 403 || status === 429 ||
+            status === 401 || status === 429 ||
+            (status === 403 && /api key|invalid.*key|key.*invalid/i.test(errMsg)) ||
             isPermanentInvalidKeyError(status, errMsg);
           if (!keyShaped) {
-            throw new Error(`Antigravity coder failed: ${errMsg}`);
+            throw withUsage(new Error(`Antigravity coder failed: ${errMsg}`));
           }
           await recordFailureFn(
             leased.id,
@@ -526,25 +612,18 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
         // got to write (the old `files.length === 0` guard did exactly
         // that). The partial files are gone with the snapshot dir, which
         // is the price of an honest failure record.
+        addUsage(result.usage);
         if (result.status === "incomplete") {
-          const err = new Error(
+          throw withUsage(new Error(
             `Antigravity task ${result.interactionId} incomplete: the ${String(budgetTokens)}-token budget (max_total_tokens) was exhausted before the part finished; the part is recorded as failed so the cheap-chain retry can run`,
-          ) as Error & { usage?: unknown };
-          err.usage = result.usage;
-          throw err;
+          ));
         }
-        const usage =
-          result.usage.total_tokens > 0
-            ? {
-                prompt_tokens: result.usage.total_input_tokens,
-                completion_tokens: result.usage.total_output_tokens,
-                total_tokens: result.usage.total_tokens,
-                cached_tokens: result.usage.total_cached_tokens,
-              }
-            : undefined;
+        const usage = accumulatedUsage;
         let text = typeof result.outputText === "string" ? result.outputText : "";
         if ((result as { snapshotError?: string }).snapshotError) {
-          text += `\n--- SNAPSHOT UNAVAILABLE: ${(result as { snapshotError?: string }).snapshotError} ---`;
+          text += files.length
+            ? `\n--- SNAPSHOT LISTING WARNING: ${(result as { snapshotError?: string }).snapshotError} (${String(files.length)} file(s) still collected) ---`
+            : `\n--- SNAPSHOT UNAVAILABLE: ${(result as { snapshotError?: string }).snapshotError} ---`;
         }
         if (collected?.truncated) {
           // Memory-fix S2: the omission must be visible to the turn —
@@ -591,14 +670,14 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
 
     if (!attemptedAny) {
       if (Date.now() >= deadlineAt) {
-        throw new Error(
+        throw withUsage(new Error(
           `Antigravity coder timed out: the ${String(totalTimeoutMs)}ms total budget for this part was exhausted before any key attempt could run`,
-        );
+        ));
       }
-      throw new Error(
+      throw withUsage(new Error(
         "Antigravity coder: no Gemini key could be leased for this part — the Gemini pool is empty or every key is leased by another holder",
-      );
+      ));
     }
-    throw new Error(`Antigravity coder failed: ${lastErrorMessage}`);
+    throw withUsage(new Error(`Antigravity coder failed: ${lastErrorMessage}`));
   };
 }

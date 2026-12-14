@@ -69,6 +69,7 @@ export interface TurnStatusSnapshot {
       as a friendly assistant message instead of a red error. */
   freeTierCode?: FreeTierCode;
   messageBn?: string;
+  detachedJob?: { turnId?: string; status?: string; queued?: boolean };
 }
 
 /** One parsed SSE event from /api/gemini/chat — untyped JSON, narrowed per case below. */
@@ -754,6 +755,13 @@ export function parseTurnStatusSnapshot(value: unknown): TurnStatusSnapshot | nu
   if (isFreeTierCode(value.freeTierCode)) snapshot.freeTierCode = value.freeTierCode;
   else if (isFreeTierCode(value.code)) snapshot.freeTierCode = value.code;
   if (typeof value.messageBn === 'string' && value.messageBn.trim()) snapshot.messageBn = value.messageBn;
+  if (isRecord(value.detachedJob)) {
+    snapshot.detachedJob = {
+      ...(typeof value.detachedJob.turnId === 'string' ? { turnId: value.detachedJob.turnId } : {}),
+      ...(typeof value.detachedJob.status === 'string' ? { status: value.detachedJob.status } : {}),
+      ...(typeof value.detachedJob.queued === 'boolean' ? { queued: value.detachedJob.queued } : {}),
+    };
+  }
   return snapshot;
 }
 
@@ -794,15 +802,33 @@ export async function attachToRunningTurn(
   initialText = '',
   initialImageUrl?: string,
 ): Promise<void> {
-  const idToken = await getFreshGoogleIdToken();
-  // A12-M7: bound time-to-headers (the body watchdog only covers
-  // reads once headers arrive).
-  const response = await fetchWithHeaderTimeout(`/api/gemini/turns/${encodeURIComponent(sessionId)}/stream`, {
-    method: 'GET',
-    signal: options?.signal,
-    ...(idToken ? { headers: { Authorization: `Bearer ${idToken}` } } : {}),
-  }, 60_000);
-  await consumeTurnSseResponse(response, callbacks, sessionId, options, initialText, initialImageUrl);
+  // B04-H3: a queued turn answers 202 — poll status until it registers
+  // or settles (the server queue deadline settles it eventually), then
+  // attach to the stream for replay/live events.
+  for (;;) {
+    const idToken = await getFreshGoogleIdToken();
+    // A12-M7: bound time-to-headers (the body watchdog only covers
+    // reads once headers arrive).
+    const response = await fetchWithHeaderTimeout(`/api/gemini/turns/${encodeURIComponent(sessionId)}/stream`, {
+      method: 'GET',
+      signal: options?.signal,
+      ...(idToken ? { headers: { Authorization: `Bearer ${idToken}` } } : {}),
+    }, 60_000);
+    if (response.status !== 202) {
+      await consumeTurnSseResponse(response, callbacks, sessionId, options, initialText, initialImageUrl);
+      return;
+    }
+    await response.body?.cancel().catch(() => undefined);
+    callbacks.onAction('queued — waiting for a free slot…');
+    // Poll until no longer queued (registered or settled), then loop
+    // to attach. AbortSignal breaks the sleep promptly on Stop.
+    for (;;) {
+      await sleepWithSignal(2000, options?.signal);
+      const snap = await fetchTurnStatus(sessionId).catch(() => null);
+      const detached = snap?.detachedJob;
+      if (!snap || snap.status !== 'running' || !detached?.queued) break;
+    }
+  }
 }
 
 /** BVF plan §5 step 7 (2026-12-06): delay before the single retry after
@@ -973,6 +999,14 @@ export async function chatWithAI(
     }
   }
 
+  if (response.status === 202 && sessionId) {
+    // B04-H3: queued behind admission — poll + attach instead of
+    // holding the POST open.
+    await response.body?.cancel().catch(() => undefined);
+    onAction('queued — waiting for a free slot…');
+    await attachToRunningTurn(sessionId, streamCallbacks, options);
+    return;
+  }
   await consumeTurnSseResponse(
     response,
     streamCallbacks,

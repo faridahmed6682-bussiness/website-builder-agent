@@ -271,6 +271,16 @@ export function persistDeployJob(job: DeployJob): Promise<void> {
   return run;
 }
 
+/** B09-M5: shutdown flush — wait (bounded) for per-job persist chains. */
+export async function flushDeployJobPersists(timeoutMs = 5000): Promise<void> {
+  const chains = [...persistChains.values()];
+  if (!chains.length) return;
+  await Promise.race([
+    Promise.allSettled(chains),
+    new Promise((r) => setTimeout(r, timeoutMs)),
+  ]);
+}
+
 async function persistDeployJobNow(snapshot: DeployJob): Promise<void> {
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(snapshot.id)) { console.error('[deploy] refusing invalid deploy job id'); return; }
   snapshot = { ...snapshot, message: String(snapshot.message ?? '').slice(0, 4000),
@@ -1512,7 +1522,8 @@ function releaseDeploySlot(): void {
  * checked between stages (before push and before Render trigger). */
 export function cancelDeployJob(id: string): boolean {
   const job = jobs.get(id);
-  if (!job || job.stage === 'live' || job.stage === 'error' || job.stage === 'setup-needed') return false;
+  // B09-M3: 'triggered' already fired on Render — honestly not cancellable.
+  if (!job || job.stage === 'live' || job.stage === 'error' || job.stage === 'setup-needed' || job.stage === 'triggered') return false;
   job.cancelRequested = true;
   job.updatedAt = new Date().toISOString();
   const idx = deployWaiters.findIndex((w) => w.jobId === id);
@@ -1626,7 +1637,7 @@ export function startDeploy(opts: {
   const overActiveCap = !validationError && activeCount >= MAX_ACTIVE_DEPLOYS;
   const rejected = validationError !== null || overActiveCap;
   const job: DeployJob = {
-    id: `deploy_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+    id: `deploy_${crypto.randomUUID().replace(/-/g, '')}`, // B09-L3
     stage: rejected ? 'error' : 'building',
     message: validationError
       ? 'Deploy failed.'
@@ -1697,6 +1708,9 @@ export function startDeploy(opts: {
       update({ message: 'Queued — waiting for a free deploy slot…' });
     }
     let slotAcquired = false;
+    const throwIfDeployCancelled = (): void => {
+      if (job.cancelRequested) throw new Error('Deploy cancelled by the user.');
+    };
     try {
       await acquireDeploySlot(job.id);
       slotAcquired = true;
@@ -1795,6 +1809,7 @@ export function startDeploy(opts: {
             }
           }
           if (check.state === 'missing') {
+            throwIfDeployCancelled();
             await deleteDeployServiceRecord(repoFull, branch, opts.pairingId ?? null);
             serviceId = null;
             serviceUrl = undefined;
@@ -1809,6 +1824,7 @@ export function startDeploy(opts: {
             const branchMismatch = check.branch !== undefined && check.branch !== branch;
             const unconfirmed = check.repo === undefined || check.branch === undefined;
             if (repoMismatch || branchMismatch) {
+              throwIfDeployCancelled();
               await deleteDeployServiceRecord(repoFull, branch, opts.pairingId ?? null);
               serviceId = null;
               serviceUrl = undefined;
@@ -1862,6 +1878,7 @@ export function startDeploy(opts: {
             // and keep going; the next deploy re-attaches by name and
             // re-stores the record.
             try {
+              throwIfDeployCancelled();
               await storeDeployServiceRecord({
                 serviceId,
                 repo: repoFull,
@@ -1897,6 +1914,7 @@ export function startDeploy(opts: {
             // L8: creating the service starts its first deploy (and a
             // 409 means another deploy just did) — from here a Render
             // deploy may be running for this job.
+            throwIfDeployCancelled();
             update({ stage: 'deploying', renderTriggered: true, message: `Creating the Render static site for ${repoFull}…` });
             const created = await createStaticSite(apiKey, { name: serviceName, repoUrl: push.repoUrl, branch });
             serviceId = created.service.id;
@@ -1913,7 +1931,8 @@ export function startDeploy(opts: {
               // shortly to publish this exact commit.
               const now2 = Date.now();
               try {
-                await storeDeployServiceRecord({
+                throwIfDeployCancelled();
+              await storeDeployServiceRecord({
                   serviceId,
                   repo: repoFull,
                   branch,
@@ -1942,6 +1961,7 @@ export function startDeploy(opts: {
             // and lose the deployId. Log and keep polling; the next
             // deploy re-attaches by name and re-stores the record.
             try {
+              throwIfDeployCancelled();
               await storeDeployServiceRecord({
                 serviceId,
                 repo: repoFull,
@@ -1958,6 +1978,7 @@ export function startDeploy(opts: {
           }
         }
         if (!deployId) {
+          throwIfDeployCancelled();
           update({ stage: 'deploying', renderTriggered: true, message: 'Triggering Render deploy…' });
           const triggered = await triggerServiceDeploy(apiKey, serviceId, push.commitSha || undefined);
           deployId = triggered.deployId;
@@ -1988,6 +2009,7 @@ export function startDeploy(opts: {
           // THIS job's commit, which may never have been published.
           // Now that nothing is in flight, trigger this job's own
           // commit and poll that before reporting any outcome.
+          throwIfDeployCancelled();
           update({ stage: 'deploying', renderTriggered: true, message: 'The deploy already running on Render finished — now publishing this exact commit…' });
           const ownTrigger = await triggerServiceDeploy(apiKey, serviceId, push.commitSha || undefined);
           if (!ownTrigger.deployId) {
@@ -2005,6 +2027,7 @@ export function startDeploy(opts: {
             serviceId, deployId, apiKey, deployPollIntervalMsForTests ?? undefined,
           ));
         }
+        throwIfDeployCancelled();
         if (outcome === 'live') {
           const url = serviceUrl || (await fetchRenderServiceUrl(serviceId, apiKey)) || envLiveUrl || undefined;
           // VER-M3: Render saying "live" is not proof the site serves —

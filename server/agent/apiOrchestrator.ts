@@ -3,7 +3,7 @@ import { fetchAllowlisted, jinaReaderUrl, stripUrlCredentials } from './ssrfFetc
 import { wrapUntrustedWebContent } from './untrustedContent.ts';
 import { readCappedBodyText, readCappedBodyTextOrThrow } from './cappedBody.ts';
 import { envProviderKeys, cleanEnvKeyValue } from './envKeys.ts';
-import { enterTurnIdentity } from './turnIdentity.ts';
+import { runWithTurnIdentity, updateTurnIdentity } from './turnIdentity.ts';
 import fs from "fs/promises";
 import path from "path";
 import crypto from "crypto";
@@ -468,10 +468,12 @@ export function cancelTurn(sessionId: string, turnId?: string): void {
       if (sessionId) markSessionCancelled(sessionId);
       cancelPendingQuestions(sessionId);
     }
+    settleQueuedDetachedTurns((e) => e.turnId === turnId, 'cancelled');
     return;
   }
   if (sessionId) markSessionCancelled(sessionId);
   if (active) addCappedFlag(cancelledTurnIds, active.record.turnId, undefined, (k) => cancelFlagProtected('turn', k));
+  if (sessionId) settleQueuedDetachedTurns((e) => e.sessionId === sessionId, 'cancelled');
   // A20-M20: wake a turn parked on ask_question (scoped — a foreign
   // session's question is untouched).
   cancelPendingQuestions(sessionId);
@@ -502,6 +504,7 @@ export function cancelTurnsForOwner(ownerKey: string): string[] {
   // yet (createActiveTurn runs after the async identity resolution at
   // turn start): its turn id is still cancellable by id, and the
   // session flag is set when it is the active turn.
+  settleQueuedDetachedTurns((e) => e.ownerKey === ownerKey, 'cancelled');
   for (const job of detachedTurnJobsById.values()) {
     if (job.status !== 'running') continue;
     if (cancelled.includes(job.sessionId)) continue;
@@ -532,7 +535,9 @@ export function clearTurnCancellation(sessionId?: string, turnId?: string): void
 const cancelledJobTurns = new Set<string>();
 
 export function cancelJobTurn(jobId: string): void {
-  if (jobId) addCappedFlag(cancelledJobTurns, jobId);
+  if (jobId) addCappedFlag(cancelledJobTurns, jobId, undefined, (k) => jobCancelFlagProtected(k));
+  // B04-H3: a queued detached turn for this job settles now, not at launch.
+  settleQueuedDetachedTurns((e) => e.jobId === jobId, 'cancelled');
   // A20-M20: wake only this job's parked question.
   cancelPendingQuestions(undefined, jobId);
 }
@@ -682,6 +687,8 @@ export interface DetachedTurnJob {
   turnId: string;
   sessionId: string;
   status: DetachedTurnStatus;
+  /** B04-H3: true while waiting in the admission queue (not executing). */
+  queued?: boolean;
   startedAt: number;
   finishedAt?: number;
   error?: string;
@@ -694,6 +701,7 @@ export interface DetachedTurnStatusSnapshot {
   turnId: string;
   sessionId: string;
   status: DetachedTurnStatus;
+  queued?: boolean;
   startedAt: number;
   finishedAt?: number;
   error?: string;
@@ -704,6 +712,7 @@ function detachedTurnSnapshot(job: DetachedTurnJob): DetachedTurnStatusSnapshot 
     turnId: job.turnId,
     sessionId: job.sessionId,
     status: job.status,
+    ...(job.queued ? { queued: true } : {}),
     startedAt: job.startedAt,
     ...(job.finishedAt !== undefined ? { finishedAt: job.finishedAt } : {}),
     ...(job.error !== undefined ? { error: job.error } : {}),
@@ -722,15 +731,30 @@ export function maxConcurrentTurns(): number {
   return Number.isFinite(n) && n >= 1 ? Math.min(16, Math.floor(n)) : 3;
 }
 let runningTurnSlots = 0;
-const turnSlotWaiters: Array<{ free: boolean; resolve: (ok: boolean) => void }> = [];
+interface TurnSlotWaiter { free: boolean; resolve: (ok: boolean) => void; isCancelled?: () => boolean; timer?: ReturnType<typeof setInterval>; }
+const turnSlotWaiters: TurnSlotWaiter[] = [];
+export const TURN_SLOT_WAIT_MAX_MS = 30 * 60_000;
 export function turnSemaphoreStatsForTests(): { running: number; queued: number } {
   return { running: runningTurnSlots, queued: turnSlotWaiters.length };
 }
-async function acquireTurnSlot(free: boolean): Promise<boolean> {
+async function acquireTurnSlot(free: boolean, isCancelled?: () => boolean): Promise<boolean> {
+  if (isCancelled?.()) return false;
   if (runningTurnSlots < maxConcurrentTurns() && turnSlotWaiters.length === 0) { runningTurnSlots += 1; return true; }
   if (turnSlotWaiters.length >= 20) return false;
   return await new Promise<boolean>((resolve) => {
-    const waiter = { free, resolve };
+    const waiter: TurnSlotWaiter = { free, resolve, isCancelled };
+    const deadline = Date.now() + TURN_SLOT_WAIT_MAX_MS;
+    // B09-M6: a queued waiter that is cancelled (or waits past the
+    // bound) leaves the queue instead of holding its place forever.
+    waiter.timer = setInterval(() => {
+      if (isCancelled?.() || Date.now() >= deadline) {
+        const i = turnSlotWaiters.indexOf(waiter);
+        if (i >= 0) turnSlotWaiters.splice(i, 1);
+        if (waiter.timer) clearInterval(waiter.timer);
+        resolve(false);
+      }
+    }, 1000);
+    waiter.timer.unref?.();
     // Non-free ahead of queued free turns (owner priority lane).
     if (!free) {
       const i = turnSlotWaiters.findIndex((w) => w.free);
@@ -740,9 +764,16 @@ async function acquireTurnSlot(free: boolean): Promise<boolean> {
   });
 }
 function releaseTurnSlot(): void {
-  const next = turnSlotWaiters.shift();
-  if (next) next.resolve(true); // slot transfers
-  else runningTurnSlots = Math.max(0, runningTurnSlots - 1);
+  runningTurnSlots = Math.max(0, runningTurnSlots - 1);
+  // B04-L4: honour the CURRENT cap (a lowered TURN_MAX_CONCURRENT
+  // shrinks concurrency) and skip waiters cancelled while queued.
+  while (runningTurnSlots < maxConcurrentTurns() && turnSlotWaiters.length > 0) {
+    const next = turnSlotWaiters.shift()!;
+    if (next.timer) clearInterval(next.timer);
+    if (next.isCancelled?.()) { next.resolve(false); continue; }
+    runningTurnSlots += 1;
+    next.resolve(true);
+  }
 }
 
 const detachedTurnJobsById = new Map<string, DetachedTurnJob>();
@@ -811,17 +842,23 @@ export async function waitForDetachedTurnActive(
   turnId: string,
   timeoutMs?: number,
 ): Promise<ActiveTurn | null> {
-  // A09-L4: default waits until registration or settle, not a 10s window.
-  const deadline = timeoutMs === undefined ? Number.POSITIVE_INFINITY : Date.now() + timeoutMs;
+  // B04-H3: bounded by default — a queued turn must not hold the HTTP
+  // route (and its admission/free slot) open indefinitely; the caller
+  // falls through to the pollable queued outcome. Callers that truly
+  // need longer pass an explicit timeout.
+  const deadline = Date.now() + (timeoutMs === undefined ? 15_000 : timeoutMs);
+  let delayMs = 25;
   for (;;) {
     const active = getTurnById(turnId);
     if (active) return active;
     // A04-L1: a job that already settled pre-registration (identity
-    // failure) will never register — fail fast instead of polling 10s.
+    // failure) will never register — fail fast instead of polling.
     const job = detachedTurnJobsById.get(turnId);
     if (job && job.status !== 'running') return null;
-    if (Date.now() >= deadline) return null;
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return null;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(delayMs, remaining)));
+    delayMs = Math.min(500, delayMs * 2);
   }
 }
 
@@ -846,16 +883,68 @@ export async function waitForDetachedTurnActive(
 // a 512MB instance. Boot resume routes through the same gate.
 export const MAX_CONCURRENT_DETACHED_TURNS = 4;
 export const MAX_CONCURRENT_DETACHED_TURNS_PER_OWNER = 2;
+/** B04-H3/B09-H2: the admission queue itself is bounded — each queued
+ * entry retains its full request (messages/image) on a 512MB box. */
+export const MAX_QUEUED_DETACHED_TURNS = 16;
+export const MAX_QUEUED_DETACHED_TURNS_PER_OWNER = 6;
+export const DETACHED_QUEUE_MAX_WAIT_MS = 30 * 60_000;
 let detachedTurnsExecuting = 0;
 const detachedExecutingByOwner = new Map<string, number>();
-const detachedAdmissionQueue: Array<{ ownerKey: string; launch: () => void }> = [];
+interface DetachedQueueEntry {
+  ownerKey: string;
+  turnId: string;
+  sessionId: string;
+  jobId?: string;
+  enqueuedAt: number;
+  launch: (counted?: boolean) => void;
+  settleQueued: (status: DetachedTurnStatus, error?: string) => void;
+  timer?: ReturnType<typeof setTimeout>;
+}
+const detachedAdmissionQueue: DetachedQueueEntry[] = [];
+
+export function detachedAdmissionStatsForTests(): { executing: number; queued: number; owners: number } {
+  return { executing: detachedTurnsExecuting, queued: detachedAdmissionQueue.length, owners: detachedExecutingByOwner.size };
+}
+
+/** B04-L2/B09-L1: a job cancel flag is protected while its turn is
+ * queued or executing, so a cancel flood cannot evict it. */
+function jobCancelFlagProtected(jobId: string): boolean {
+  if (detachedAdmissionQueue.some((e) => e.jobId === jobId)) return true;
+  for (const job of detachedTurnJobsById.values()) {
+    if (job.status !== 'running') continue;
+    const active = getTurnById(job.turnId);
+    if (active?.record.jobId === jobId) return true;
+  }
+  return false;
+}
+
+/** Settle matching QUEUED detached turns immediately (cancel/revoke),
+ * removing them from the admission queue. Executing turns are untouched
+ * (their cancel flags stop them at the next boundary). */
+function settleQueuedDetachedTurns(
+  match: (e: DetachedQueueEntry) => boolean,
+  status: DetachedTurnStatus,
+  error?: string,
+): number {
+  let settledCount = 0;
+  for (let i = detachedAdmissionQueue.length - 1; i >= 0; i--) {
+    const entry = detachedAdmissionQueue[i];
+    if (!match(entry)) continue;
+    detachedAdmissionQueue.splice(i, 1);
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.settleQueued(status, error);
+    settledCount++;
+  }
+  if (settledCount > 0) pumpDetachedAdmission();
+  return settledCount;
+}
 
 let detachedAdmissionStopped = false;
 /** A09-M6: shutdown — no new detached turns launch; queued settle error. */
 export function stopDetachedAdmission(): void {
   detachedAdmissionStopped = true;
   const queued = detachedAdmissionQueue.splice(0);
-  for (const e of queued) e.launch();
+  for (const e of queued) { if (e.timer) clearTimeout(e.timer); e.launch(false); }
 }
 function pumpDetachedAdmission(): void {
   if (detachedAdmissionStopped) return;
@@ -865,13 +954,14 @@ function pumpDetachedAdmission(): void {
     if ((detachedExecutingByOwner.get(entry.ownerKey) ?? 0) >= MAX_CONCURRENT_DETACHED_TURNS_PER_OWNER) continue;
     detachedAdmissionQueue.splice(i, 1);
     i--;
+    if (entry.timer) clearTimeout(entry.timer);
     detachedTurnsExecuting++;
     detachedExecutingByOwner.set(entry.ownerKey, (detachedExecutingByOwner.get(entry.ownerKey) ?? 0) + 1);
     entry.launch();
   }
 }
 
-export function startDetachedChatTurn(req: OrchestratedChatRequest): DetachedTurnJob {
+export function startDetachedChatTurn(req: OrchestratedChatRequest, hooks?: { onLaunch?: () => void }): DetachedTurnJob {
   const sessionId = req.sessionId || 'default';
   const turnId = req.turnId ?? `turn_${crypto.randomUUID().replace(/-/g, '')}`;
   const startedAt = Date.now();
@@ -945,6 +1035,7 @@ export function startDetachedChatTurn(req: OrchestratedChatRequest): DetachedTur
   const settle = (status: DetachedTurnStatus, error?: string): void => {
     if (settled) return;
     settled = true;
+    job.queued = false;
     job.status = status;
     job.finishedAt = Date.now();
     if (error !== undefined) job.error = error;
@@ -965,58 +1056,94 @@ export function startDetachedChatTurn(req: OrchestratedChatRequest): DetachedTur
     settle('error', 'This browser pairing was revoked by the owner.');
   } else {
     const ownerKey = ownerKeyForPairing(req.pairingId ?? null);
-    const launch = (): void => {
+    // B09-M6: admission is released exactly once — by the watchdog
+    // settlement if the turn hangs, else by the turn's own finally.
+    let admissionReleased = false;
+    let admissionCounted = true;
+    const releaseAdmissionOnce = (): void => {
+      if (admissionReleased || !admissionCounted) return;
+      admissionReleased = true;
+      detachedTurnsExecuting = Math.max(0, detachedTurnsExecuting - 1);
+      const remaining = (detachedExecutingByOwner.get(ownerKey) ?? 1) - 1;
+      // B04-M8: delete zeroed owner entries instead of leaking one
+      // map entry per distinct owner forever.
+      if (remaining <= 0) detachedExecutingByOwner.delete(ownerKey);
+      else detachedExecutingByOwner.set(ownerKey, remaining);
+      pumpDetachedAdmission();
+    };
+    let watchdogSettled = false;
+    const launch = (counted = true): void => {
+      admissionCounted = counted;
+      job.queued = false;
       if (detachedAdmissionStopped) {
         settle('error', 'Server is shutting down — turn not started.');
+        releaseAdmissionOnce();
         return;
       }
       if (isTurnCancelledFor({ sessionId, turnId, jobId: req.jobId })) {
         clearTurnCancellationForFinishedTurn(sessionId, turnId, req.jobId);
         settle('cancelled');
-        detachedTurnsExecuting = Math.max(0, detachedTurnsExecuting - 1);
-        detachedExecutingByOwner.set(ownerKey, Math.max(0, (detachedExecutingByOwner.get(ownerKey) ?? 1) - 1));
-        pumpDetachedAdmission();
+        releaseAdmissionOnce();
         return;
       }
-      // A09-H2 watchdog: a turn hung inside a tool/verify/save never
-      // reaches a cancel boundary. After a cancel with no checkpoint
-      // progress for 2 min (or 60 min with no progress at all),
-      // force-finalize so the session frees; zombie-settle guards
-      // prevent the hung turn clobbering a newer record.
-      let cancelSeenAt = 0;
-      const watchdog = setInterval(() => {
-        if (job.status !== 'running') { clearInterval(watchdog); return; }
-        const active = getTurnById(turnId);
-        const lastProgress = active?.record.updatedAt ?? startedAt;
-        const cancelled = isTurnCancelledFor({ sessionId, turnId, jobId: req.jobId });
-        if (cancelled && cancelSeenAt === 0) cancelSeenAt = Date.now();
-        const hungAfterCancel = cancelled && cancelSeenAt > 0
-          && Date.now() - cancelSeenAt >= 120_000 && lastProgress <= cancelSeenAt;
-        const hungNoProgress = Date.now() - lastProgress >= 60 * 60_000;
-        if (hungAfterCancel || hungNoProgress) {
-          clearInterval(watchdog);
-          void forceFinalizeStuckTurn(sessionId, req.jobId,
-            hungAfterCancel ? 'Turn stopped — force-finalized after hanging past Stop with no progress.' : 'Turn force-finalized after 60 minutes with no progress.')
-            .catch(() => false)
-            .then(() => settle(hungAfterCancel ? 'cancelled' : 'error',
-              hungAfterCancel ? undefined : 'Turn force-finalized after 60 minutes with no progress.'));
-        }
-      }, 30_000);
-      watchdog.unref();
+      // B04-M8: launch-time hook (boot resume marks/counts here, not
+      // at enqueue, so a queued-cancelled resume suppresses nothing).
+      try { hooks?.onLaunch?.(); } catch { /* hook must not kill the turn */ }
+      let watchdog: ReturnType<typeof setInterval> | undefined;
       void (async (): Promise<void> => {
-        const acquired = await acquireTurnSlot((req as { freeTier?: boolean }).freeTier === true);
-        if (!acquired) throw new Error('Server busy: too many concurrent turns. Try again shortly.');
+        const free = (req as { freeTier?: boolean }).freeTier === true
+          || Boolean(req.freeTierSlotId) || req.useFreeLanes === true;
+        const acquired = await acquireTurnSlot(free, () => watchdogSettled
+          || isTurnCancelledFor({ sessionId, turnId, jobId: req.jobId }));
+        if (!acquired) {
+          if (isTurnCancelledFor({ sessionId, turnId, jobId: req.jobId })) {
+            clearTurnCancellationForFinishedTurn(sessionId, turnId, req.jobId);
+            settle('cancelled');
+            return;
+          }
+          throw new Error('Server busy: too many concurrent turns. Try again shortly.');
+        }
+        // B04-H2: a watchdog-settled job must never start executing.
+        if (watchdogSettled) { releaseTurnSlot(); return; }
+        // A09-H2 watchdog, clock starting at EXECUTION (B04-H2: queue
+        // time is not "no progress"). After a cancel with no checkpoint
+        // progress for 2 min (or 60 min with no progress at all),
+        // force-finalize ONLY this turnId so the session frees.
+        const executionStartedAt = Date.now();
+        let cancelSeenAt = 0;
+        watchdog = setInterval(() => {
+          if (job.status !== 'running') { if (watchdog) clearInterval(watchdog); return; }
+          const active = getTurnById(turnId);
+          const lastProgress = active?.record.updatedAt ?? executionStartedAt;
+          const cancelled = isTurnCancelledFor({ sessionId, turnId, jobId: req.jobId });
+          if (cancelled && cancelSeenAt === 0) cancelSeenAt = Date.now();
+          const hungAfterCancel = cancelled && cancelSeenAt > 0
+            && Date.now() - cancelSeenAt >= 120_000 && lastProgress <= cancelSeenAt;
+          const hungNoProgress = Date.now() - lastProgress >= 60 * 60_000;
+          if (hungAfterCancel || hungNoProgress) {
+            if (watchdog) clearInterval(watchdog);
+            watchdogSettled = true;
+            // Flag the zombie cancelled so it stops at its next
+            // boundary instead of writing on beside a newer turn.
+            cancelTurn(sessionId, turnId);
+            void forceFinalizeStuckTurn(sessionId, req.jobId,
+              hungAfterCancel ? 'Turn stopped — force-finalized after hanging past Stop with no progress.' : 'Turn force-finalized after 60 minutes with no progress.',
+              turnId)
+              .catch(() => false)
+              .then(() => {
+                settle(hungAfterCancel ? 'cancelled' : 'error',
+                  hungAfterCancel ? undefined : 'Turn force-finalized after 60 minutes with no progress.');
+                releaseAdmissionOnce();
+              });
+          }
+        }, 30_000);
+        watchdog.unref();
         try {
-          await handleOrchestratedChat({ ...req, turnId }, headlessRes);
+          await handleOrchestratedChat({ ...req, turnId, turnSlotHeld: true }, headlessRes);
         } finally { releaseTurnSlot(); }
       })().then(
     async () => {
-      // Prefer the checkpoint's own terminal status (it distinguishes
-      // 'exhausted'/'cancelled' from a bare SSE 'error' event). The
-      // record is in recentFinalizedBySession by the time the run
-      // promise resolves (finalizeActiveTurn registers it before the
-      // run returns). Fall back to the terminal event the headless
-      // sink saw, then to 'done' for a clean return.
+      if (watchdogSettled) return;
       let status: DetachedTurnStatus | null = null;
       let error: string | undefined;
       try {
@@ -1035,25 +1162,42 @@ export function startDetachedChatTurn(req: OrchestratedChatRequest): DetachedTur
       settle(status, error);
     },
     (err: unknown) => {
-      // A throw out of the turn (e.g. identity resolution before the
-      // record was created) is an 'error' outcome, never a rejection:
-      // the route and any poller must see a settled job, not a hang.
+      if (watchdogSettled) return;
       const message = err instanceof Error ? err.message : String(err);
       settle('error', message.slice(0, 500) || 'Turn failed.');
     },
       ).finally(() => {
-        clearInterval(watchdog);
-        detachedTurnsExecuting = Math.max(0, detachedTurnsExecuting - 1);
-        detachedExecutingByOwner.set(ownerKey, Math.max(0, (detachedExecutingByOwner.get(ownerKey) ?? 1) - 1));
-        pumpDetachedAdmission();
+        if (watchdog) clearInterval(watchdog);
+        releaseAdmissionOnce();
       });
     };
     if (isTurnCancelledFor({ sessionId, turnId, jobId: req.jobId })) {
       settle('cancelled');
     } else if (detachedAdmissionStopped) {
       settle('error', 'Server is shutting down — turn not started.');
+    } else if (detachedAdmissionQueue.length >= MAX_QUEUED_DETACHED_TURNS
+      || (!isOwnerKey(ownerKey)
+        && detachedAdmissionQueue.filter((e) => e.ownerKey === ownerKey).length >= MAX_QUEUED_DETACHED_TURNS_PER_OWNER)) {
+      // B04-H3: bounded queue — excess settles honestly as busy
+      // instead of retaining unbounded requests. Owner queueing is
+      // exempt from the per-owner cap (owner priority unchanged).
+      settle('error', 'Server busy: too many queued turns. Please try again shortly.');
     } else {
-      detachedAdmissionQueue.push({ ownerKey, launch });
+      job.queued = true;
+      const entry: DetachedQueueEntry = {
+        ownerKey, turnId, sessionId, jobId: req.jobId,
+        enqueuedAt: Date.now(), launch,
+        settleQueued: (status, error) => {
+          if (status === 'cancelled') clearTurnCancellationForFinishedTurn(sessionId, turnId, req.jobId);
+          settle(status, error);
+        },
+      };
+      entry.timer = setTimeout(() => {
+        settleQueuedDetachedTurns((e) => e === entry, 'error',
+          'Server busy: this turn waited too long in the queue and was not started. Please try again.');
+      }, DETACHED_QUEUE_MAX_WAIT_MS);
+      entry.timer.unref?.();
+      detachedAdmissionQueue.push(entry);
       pumpDetachedAdmission();
     }
   }
@@ -3638,7 +3782,8 @@ export async function executeToolWithLiveEvents(
     if (persistedPlan && !persistedPlan.sanity.ok) {
       console.warn(`[omo] plan sanity check flagged: ${persistedPlan.sanity.issues.join('; ')}`);
     }
-    const pb = await tryRunParallelBuild({
+    // B04-M4: Stop during plan persistence must not launch coders.
+    const pb = isTurnCancelledFor(execCtx) ? null : await tryRunParallelBuild({
       planText,
       task: strField(argsObj, 'task') || '',
       sessionId: execCtx.sessionId,
@@ -3660,9 +3805,10 @@ export async function executeToolWithLiveEvents(
       // main agent not to rewrite them and the verify gates check them.
       // Fail-soft: a scaffold failure must never fail the turn.
       let scaffoldCreated: string[] = [];
+      // B04-M4: re-check before scaffold (coders may have run long).
       let scaffoldCorruptNote = '';
       const scaffoldDir = sessionDirFor(execCtx.sessionId);
-      if (scaffoldDir && execCtx.sessionId) {
+      if (scaffoldDir && execCtx.sessionId && !isTurnCancelledFor(execCtx)) {
         try {
           let corruptSurfaced = false;
           const scaffold = await ensureScaffold({
@@ -3701,7 +3847,10 @@ export async function executeToolWithLiveEvents(
       // the existing max-3 repair rounds); a pass tells it not to
       // re-run compile_applet unless it changes files. The verdict
       // is also on execCtx.lastCompileVerdict → the checkpoint.
-      const postCoderCompile = await runDeterministicCompileCheck(sendEvent, execCtx);
+      // B04-M4: Stop during coders/scaffold must not spend a compile.
+      const postCoderCompile = isTurnCancelledFor(execCtx)
+        ? { ok: false, brief: 'Compile check skipped — the turn was stopped.', timedOut: false }
+        : await runDeterministicCompileCheck(sendEvent, execCtx);
       const compileNote = postCoderCompile.ok
         ? ' Deterministic server-side compile check passed after the coders finished — do not re-run compile_applet unless you change files.'
         : ` Deterministic server-side compile check FAILED after the coders finished: ${postCoderCompile.brief} Fix these errors with the file tools, then verify again — do not claim the build works until a later verification passes.`;
@@ -3769,6 +3918,7 @@ export async function executeToolWithLiveEvents(
             isLoginUrl = isLoginPage(execCtx.liveSessionUrl || '', page.text);
           } catch { /* text unavailable — fall through to frame vision */ }
         }
+        if (isTurnCancelledFor(execCtx)) throw new Error('cancelled');
         const [snapRes, secondaryRes] = await Promise.allSettled([
           getLiveSnapshot(liveId),
           isLoginUrl
@@ -3782,6 +3932,7 @@ export async function executeToolWithLiveEvents(
         let attached = false;
         if (isLoginUrl && secondaryRes.status === 'fulfilled') {
           try {
+            if (isTurnCancelledFor(execCtx)) throw new Error('cancelled');
             const page = secondaryRes.value as { text: string };
             const desc = await describeLivePageText(page.text, execCtx.browserWork.task, { ownerKey: ownerKeyForPairing(execCtx.pairingId ?? null), googleSub: execCtx.googleSub ?? null });
             execCtx.liveViewCount = (execCtx.liveViewCount || 0) + 1;
@@ -3810,7 +3961,7 @@ export async function executeToolWithLiveEvents(
             : await getLiveFrame(liveId).catch(() => null);
           const b64 = (frame?.image || '').replace(/^data:image\/\w+;base64,/, '');
           const byteLen = Math.floor(b64.length * 0.75);
-          if (b64 && byteLen <= LIVE_VIEW_MAX_FRAME_BYTES) {
+          if (b64 && byteLen <= LIVE_VIEW_MAX_FRAME_BYTES && !isTurnCancelledFor(execCtx)) {
             try {
               const view = await describeLiveView(b64, execCtx.browserWork.task, { ownerKey: ownerKeyForPairing(execCtx.pairingId ?? null), googleSub: execCtx.googleSub ?? null });
               execCtx.liveViewCount = (execCtx.liveViewCount || 0) + 1;
@@ -3824,6 +3975,7 @@ export async function executeToolWithLiveEvents(
             } catch {
               // Vision refused or failed (e.g. unlisted sign-in URL): fall back to DOM page text.
               try {
+                if (isTurnCancelledFor(execCtx)) throw new Error('cancelled');
                 const page = await livePageText(liveId);
                 const desc = await describeLivePageText(page.text, execCtx.browserWork.task, { ownerKey: ownerKeyForPairing(execCtx.pairingId ?? null), googleSub: execCtx.googleSub ?? null });
                 execCtx.liveViewCount = (execCtx.liveViewCount || 0) + 1;
@@ -4434,6 +4586,16 @@ export function convertToOpenAIMessages(
 /** A04-M7: elide executed write_to_file argument bodies from the
  * in-memory history so later rounds do not resend every prior file
  * body. Keeps path + char count; the tool result records the outcome. */
+/** B04-M2: repeat-detection key without retaining tool argument
+ * bodies (file contents) in memory/checkpoint. Hashed keys also
+ * round-trip through the disk sanitiser's 500-char cap, unlike the
+ * old full-args keys whose counts silently reset after restart. */
+export function toolCallCountKey(toolName: string, args: Record<string, unknown>): string {
+  let serialized = '';
+  try { serialized = JSON.stringify(args) ?? ''; } catch { serialized = ''; }
+  return `${toolName}:${crypto.createHash('sha256').update(serialized).digest('hex').slice(0, 32)}`;
+}
+
 export function elideExecutedWriteArgs(messages: OpenAIMessage[]): void {
   const WRITE_TOOLS = new Set(['write_to_file', 'fileWrite', 'replace_file_content', 'fileEdit', 'multi_replace_file_content']);
   for (const m of messages) {
@@ -4442,7 +4604,7 @@ export function elideExecutedWriteArgs(messages: OpenAIMessage[]): void {
       for (const tc of m.tool_calls) {
         if (!WRITE_TOOLS.has(tc.function.name)) continue;
         const args = String(tc.function.arguments ?? '');
-        if (args.length <= 2000) continue;
+        if (args.length <= 500) continue;
         let target = '';
         try {
           const parsed = JSON.parse(args) as Record<string, unknown>;
@@ -4455,7 +4617,13 @@ export function elideExecutedWriteArgs(messages: OpenAIMessage[]): void {
         });
       }
     }
-    if (typeof m.content === 'string' && m.content.length > 4000 && /write_to_file|replace_file_content/.test(m.content)) {
+    // B04-L1: mere mention of a write tool in a long legitimate
+    // summary must not truncate it — only tool-call-shaped content.
+    if (typeof m.content === 'string' && m.content.length > 4000
+      && /write_to_file|replace_file_content/.test(m.content)
+      && (/"(?:name|tool)"\s*:\s*"(?:write_to_file|replace_file_content)"/.test(m.content)
+        || m.content.includes('<tool_call>')
+        || /```[\s\S]{2000,}```/.test(m.content))) {
       m.content = `${m.content.slice(0, 500)}\n…[executed write tool-call elided from history (${String(m.content.length)} chars); the file is on disk]`;
     }
   }
@@ -5330,6 +5498,7 @@ export interface TurnCheckpoint {
   verificationFailedThisTurn: boolean;
   repairBriefOutstanding: boolean;
   repairMeteringActive: boolean;
+  verifyEscalationParked?: string;
   failedToolCalls: number;
   consecutiveToolFailures: number;
   lastToolFailedName?: string;
@@ -5373,6 +5542,7 @@ export function newTurnCheckpoint(): TurnCheckpoint {
     verificationFailedThisTurn: false,
     repairBriefOutstanding: false,
     repairMeteringActive: false,
+    verifyEscalationParked: '',
     failedToolCalls: 0,
     consecutiveToolFailures: 0,
     toolCallCounts: {},
@@ -5669,6 +5839,13 @@ export async function verifyProjectBuildAndTests(
       skipped.push(`${toolName}: no ${toolName === 'run_build' ? 'build' : 'test'} script in package.json`);
       continue;
     }
+    if (result.success === true && Array.isArray(result.advisory) && result.advisory.length > 0) {
+      // B19-M1: advisory remote success (fidelity drops) is NOT a clean
+      // deterministic pass — record as skipped so buildTestSkipped,
+      // the cache gate and the delivered note all see it.
+      skipped.push(`${toolName}: advisory remote pass (drops: ${result.advisory.filter((a): a is string => typeof a === 'string').join(', ')}) — not deterministic`);
+      continue;
+    }
     if (result.success !== true) {
       const message = strField(result, 'message') || `${toolName} failed`;
       const output = strField(result, 'output') || '';
@@ -5896,7 +6073,7 @@ export async function verifyBuiltSite(
   targetUrl: string,
   sendEvent: SseSendEvent,
   execCtx: ToolExecutionContext
-): Promise<{ ok: boolean; brief: string; visualQaSkipped?: string; buildTestSkipped?: string; deterministicFailure?: boolean; skipped?: string }> {
+): Promise<{ ok: boolean; brief: string; visualQaSkipped?: string; buildTestSkipped?: string; gatesSkipped?: string; deterministicFailure?: boolean; skipped?: string }> {
   // ORC-L3: the turn deadline — a verify that starts past it must not
   // run (its build/test/visual steps would overrun the 10-min cap). A
   // timeout here is NOT deterministic: no repair round is spent on it.
@@ -5905,6 +6082,9 @@ export async function verifyBuiltSite(
       ? { ok: false, brief: 'verification stopped — turn time budget spent (10 min)', deterministicFailure: false }
       : null;
   try {
+    // B19-L6: a stale skip reason from an earlier verify must not
+    // survive an early failure return into checkpoint/cache gate.
+    delete execCtx.buildTestSkipped;
     const spentAtStart = deadlineSpent();
     if (spentAtStart) return spentAtStart;
     // Multi-page (shop phase, 2026-12-02): when the session holds more
@@ -6071,8 +6251,11 @@ export async function verifyBuiltSite(
         // A19-H1: Sandpack returns early — name everything that did NOT
         // run (build/test scripts, visual QA, unchecked pages) through
         // the same honesty channels as the normal path.
-        if (uncheckedPages.length > 0) {
-          return { ok: false, brief: `unchecked pages (past the ${String(pagesCheckedVal ?? 0)}-page check cap — verify them separately): ${uncheckedPages.join(', ')}`, deterministicFailure: true };
+        const sandpackUncheckedPages = Array.isArray(result.uncheckedPages)
+          ? result.uncheckedPages.filter((u): u is string => typeof u === 'string')
+          : uncheckedPages;
+        if (sandpackUncheckedPages.length > 0) {
+          return { ok: false, brief: `unchecked pages (past the page check cap — verify them separately): ${sandpackUncheckedPages.join(', ')}`, deterministicFailure: true };
         }
         const checkedFiles = numField(result, 'sandpackFilesChecked') ?? scriptsCheckedVal;
         let sandpackScripts: string[] = [];
@@ -6080,9 +6263,13 @@ export async function verifyBuiltSite(
           const pkg = JSON.parse(await fs.readFile(path.join(sessionDir, 'package.json'), 'utf-8')) as { scripts?: Record<string, unknown> };
           sandpackScripts = ['build', 'test'].filter((k) => typeof pkg.scripts?.[k] === 'string');
         } catch { /* no package.json — no scripts to name */ }
-        const sandpackBuildTestSkipped = sandpackScripts.length > 0
+        const sandpackUnchecked = numField(result, 'sandpackFilesUnchecked') ?? 0;
+        const sandpackTruncationNote = sandpackUnchecked > 0
+          ? `; ${String(sandpackUnchecked)} file(s) past the Sandpack check cap were NOT syntax/placeholder-checked`
+          : '';
+        const sandpackBuildTestSkipped = (sandpackScripts.length > 0
           ? `Sandpack preview (no node_modules) — ${sandpackScripts.map((k) => `npm run ${k}`).join(' and ')} did not run`
-          : 'Sandpack preview (no node_modules) — no build/test script ran';
+          : 'Sandpack preview (no node_modules) — no build/test script ran') + sandpackTruncationNote;
         execCtx.buildTestSkipped = sandpackBuildTestSkipped;
         const sandpackAdvisoryParts = [
           ...seoIssues.map((x) => `SEO: ${x}`),
@@ -6097,6 +6284,7 @@ export async function verifyBuiltSite(
           brief: `React/TypeScript Sandpack project verified (${String(checkedFiles)} TSX/TS/JS files parsed cleanly with esbuild, ready for in-browser Sandpack runtime) — build/test NOT verified: ${sandpackBuildTestSkipped}; visual QA was skipped (Sandpack preview — not rendered).${sandpackAdvisory}`,
           visualQaSkipped: 'Sandpack preview — not rendered',
           buildTestSkipped: sandpackBuildTestSkipped,
+          ...(gatesSkippedNote ? { gatesSkipped: gatesSkippedNote } : {}),
           skipped: sandpackBuildTestSkipped,
         };
       }
@@ -6187,7 +6375,7 @@ export async function verifyBuiltSite(
       const visualNote = visual.ran
         ? ` — visual QA passed (above-fold viewports only; below-fold content was not visually checked)${visualQaSkipped ? `; skipped: ${visualQaSkipped}` : ''}.${axeSuffix}`
         : ` — ${visual.brief}`;
-      return { ok: true, brief: `Preview OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes, ${String(scriptsCheckedVal)} inline scripts, ${String(assetsCheckedVal)} assets${pagesNote}${perfTotal !== null ? `, page weight ${String(perfTotal)} bytes (${String(perfImages ?? 0)} image bytes)` : ''}${unknownBytesNote}${uncheckedAssetsNote})${visualNote}${advisoryNote}${buildTestNote}`, visualQaSkipped, buildTestSkipped, skipped: buildTest.skipped };
+      return { ok: true, brief: `Preview OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes, ${String(scriptsCheckedVal)} inline scripts, ${String(assetsCheckedVal)} assets${pagesNote}${perfTotal !== null ? `, page weight ${String(perfTotal)} bytes (${String(perfImages ?? 0)} image bytes)` : ''}${unknownBytesNote}${uncheckedAssetsNote})${visualNote}${advisoryNote}${buildTestNote}`, visualQaSkipped, buildTestSkipped, ...(gatesSkippedNote ? { gatesSkipped: gatesSkippedNote } : {}), skipped: buildTest.skipped };
     }
     const problems: string[] = [];
     const errStr = strField(result, 'error');
@@ -6768,6 +6956,7 @@ export async function streamOpenAICompatible(
     checkpoint.verificationFailedThisTurn = verificationFailedThisTurn;
     checkpoint.repairBriefOutstanding = repairBriefOutstanding;
     checkpoint.repairMeteringActive = repairMeteringActive;
+    checkpoint.verifyEscalationParked = verifyEscalationParked;
     checkpoint.failedToolCalls = failedToolCalls;
     checkpoint.consecutiveToolFailures = consecutiveToolFailures;
     checkpoint.lastToolFailedName = lastToolFailed?.name;
@@ -6891,8 +7080,13 @@ export async function streamOpenAICompatible(
    * same call 3 times (R1 C1 — never Hydrogen). */
   const noteToolCall = (toolName: string, args: Record<string, unknown>, toolResult: Record<string, unknown>): void => {
     if (usageLedger) addToolCall(usageLedger, false);
-    const key = `${toolName}:${JSON.stringify(args)}`;
+    const key = toolCallCountKey(toolName, args);
     toolCallCounts.set(key, (toolCallCounts.get(key) || 0) + 1);
+    while (toolCallCounts.size > 200) {
+      const oldest = toolCallCounts.keys().next().value;
+      if (oldest === undefined || oldest === key) break;
+      toolCallCounts.delete(oldest);
+    }
     const failed = Boolean(toolResult.error || toolResult.success === false);
     consecutiveToolFailures = failed ? consecutiveToolFailures + 1 : 0;
     // Analyze-phase death watch (see above): only the LAST call's outcome
@@ -7038,7 +7232,7 @@ export async function streamOpenAICompatible(
    * a wasted repair attempt even though no verify round dispatched it. */
   const checkRepairBudget = (deterministicFailure: boolean, prospectiveVerifyFailures: number): RepairBudgetCheck =>
     repairBudgetCheck(
-      { repairRounds, verifyFailures: prospectiveVerifyFailures, repairOutputTokens, turnStartedAtMs: isTurnTimeLimitEnforced(execCtx) ? turnStartedAtMs : 0 },
+      { repairRounds: repairRounds + (execCtx.repeatedCompileFailures ?? 0), verifyFailures: prospectiveVerifyFailures, repairOutputTokens, turnStartedAtMs: isTurnTimeLimitEnforced(execCtx) ? turnStartedAtMs : 0 },
       { nowMs: Date.now(), deterministicFailure },
     );
   /** Record a cap hit: live event now, clear note in the delivered text
@@ -7065,10 +7259,16 @@ export async function streamOpenAICompatible(
   // so a no-script project used to deliver "Preview OK" with nothing
   // saying the build/tests never ran. Appended once per turn.
   let buildTestSkippedNoted = false;
+  let gatesSkippedNoted = false;
+  const noteGatesSkipped = (verification: { gatesSkipped?: string }): void => {
+    if (!verification.gatesSkipped || gatesSkippedNoted) return;
+    gatesSkippedNoted = true;
+    committedText += `\n\n[Note: ${verification.gatesSkipped} — "verified" does not include those code-quality gates.]`;
+  };
   const noteBuildTestSkipped = (verification: { buildTestSkipped?: string }): void => {
     if (!verification.buildTestSkipped || buildTestSkippedNoted) return;
     buildTestSkippedNoted = true;
-    committedText += `\n\n[Note: build/test NOT verified (${verification.buildTestSkipped}) — the preview loads, but no build or test script ran, so the build was not verified.]`;
+    committedText += `\n\n[Note: build/test NOT verified (${verification.buildTestSkipped}) — the preview loads, but that part of verification did not run deterministically, so the build was not fully verified.]`;
   };
   // R1 H1/M5: verify-gated escalation state, counted SEPARATELY from the
   // shared repair budget (repairRounds) — the escalation decision keys on
@@ -7081,8 +7281,9 @@ export async function streamOpenAICompatible(
   // could not switch on this key — it is named in the final note.
   let verifyFailures = checkpoint?.verifyFailures ?? 0;
   let repairMeteringActive = checkpoint?.repairMeteringActive ?? false;
+  let repairMeteringRounds = 0; // B19-L5: metering ends after 3 rounds with no verdict
   let repairBriefOutstanding = checkpoint?.repairBriefOutstanding ?? false;
-  let verifyEscalationParked = ''; // '' = none parked (empty-string sentinel: a `string | null = null` here is assigned only inside applyVerifyEscalation, which the linter narrows to never at the read site)
+  let verifyEscalationParked = checkpoint?.verifyEscalationParked ?? ''; // B19-L5: persisted across rotation/restart
   // R1 M1: stuck-loop detection (Qwen's loop detection, agentLoop.ts).
   // Two repeats above the escalation guard's threshold: the guard always
   // gets first say on cheap models (it escalates / throws there), and an
@@ -7185,7 +7386,12 @@ export async function streamOpenAICompatible(
       break;
     }
     await paceAndTrackKeyRound(trackedKey, round, sendEvent);
-    if (checkpoint) checkpoint.roundsCompleted++; // A04-L3: count only rounds that pass cancel/time gates
+    // B04-L5: count the round only once its stream is established —
+    // a pre-stream auth/network failure must not consume round budget.
+    let roundCounted = false;
+    const countRoundOnce = (): void => {
+      if (!roundCounted && checkpoint) { checkpoint.roundsCompleted++; roundCounted = true; }
+    };
     elideExecutedWriteArgs(openAiMessages); // A04-M7
     if (!freeTierLoop) noteModelAttempt(targetModel, trackedKey?.id);
     // STEP 15 (c): the final round is the summary round — like the Gemini
@@ -7437,6 +7643,7 @@ The server will execute it immediately and send back the result so you can conti
         }
 
         const reader = res.body?.getReader();
+        countRoundOnce();
         if (!reader) throw new Error("No response stream available");
 
         const decoder = new TextDecoder();
@@ -7748,7 +7955,10 @@ The server will execute it immediately and send back the result so you can conti
       noteKeyRoundDelivered(trackedKey);
       const toolCallTokens = estimateTokens(JSON.stringify(nativeCalls)) + estimateTokens(JSON.stringify(textParsedCalls));
       const roundCompletionTokens = streamUsage ? streamUsage.completionTokens : estimateTokens(roundText) + toolCallTokens;
-      if (roundIsRepairRound) repairOutputTokens += roundCompletionTokens;
+      if (roundIsRepairRound) {
+        repairOutputTokens += roundCompletionTokens;
+        if (++repairMeteringRounds >= 3) repairMeteringActive = false;
+      }
       if (!usageLedger) return;
       const toolsSentThisRound = sendToolsThisRound;
       if (streamUsage) {
@@ -7814,6 +8024,7 @@ The server will execute it immediately and send back the result so you can conti
         verifyFailures = 0; // A19-H2: consecutive-failure count resets on a pass
         noteVisualQaSkipped(verification);
         noteBuildTestSkipped(verification);
+        noteGatesSkipped(verification);
         if (teamEnabled && !teamTesterDone) {
           teamTesterDone = true;
           sendEvent({ type: 'agent_status', agent: 'tester', status: 'done' });
@@ -7844,7 +8055,7 @@ The server will execute it immediately and send back the result so you can conti
       const escalated = applyVerifyEscalation() === 'escalated';
       repairRounds++;
       grantRoundExtension(); // R2 F-02: one tool round for the repair + the summary round
-      repairBriefOutstanding = true; repairMeteringActive = true; // R1 M5 + A19-M4: brief outstanding until a tool executes; metering until the next verify/reviewer verdict
+      repairBriefOutstanding = true; repairMeteringActive = true; repairMeteringRounds = 0; // R1 M5 + A19-M4: brief outstanding until a tool executes; metering until the next verify/reviewer verdict
       openAiMessages.push({ role: 'assistant', content: roundText || 'Verifying build.' });
       openAiMessages.push({ role: 'user', content: verifyRepairPrompt(verification.brief, repairRounds, MAX_REPAIR_ROUNDS, escalated, verifyFailures) });
       sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
@@ -8260,7 +8471,7 @@ The server will execute it immediately and send back the result so you can conti
           // on. +2 gives one tool round for the repair plus the
           // summary round.
           if (round === maxRounds - 1) grantRoundExtension();
-          repairBriefOutstanding = true; repairMeteringActive = true; // R1 M5 + A19-M4: brief outstanding until a tool executes; metering until the next verify/reviewer verdict
+          repairBriefOutstanding = true; repairMeteringActive = true; repairMeteringRounds = 0; // R1 M5 + A19-M4: brief outstanding until a tool executes; metering until the next verify/reviewer verdict
           openAiMessages.push({ role: 'assistant', content: roundText || 'Verifying build.' });
           openAiMessages.push({ role: 'user', content: verifyRepairPrompt(verification.brief, repairRounds, MAX_REPAIR_ROUNDS, escalated, verifyFailures) });
           sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
@@ -8270,6 +8481,7 @@ The server will execute it immediately and send back the result so you can conti
         verifyFailures = 0; // A19-H2: consecutive-failure count resets on a pass
         noteVisualQaSkipped(verification);
         noteBuildTestSkipped(verification);
+        noteGatesSkipped(verification);
         if (teamEnabled && !teamTesterDone) {
           teamTesterDone = true;
           sendEvent({ type: 'agent_status', agent: 'tester', status: 'done' });
@@ -8323,7 +8535,7 @@ The server will execute it immediately and send back the result so you can conti
               noteRepairCap(budgetCheck, `Reviewer: ${review.findings.slice(0, 500)}`);
             } else {
               repairRounds++;
-              repairBriefOutstanding = true; repairMeteringActive = true; // R1 M5 + A19-M4: reviewer brief outstanding; metering until the next verdict
+              repairBriefOutstanding = true; repairMeteringActive = true; repairMeteringRounds = 0; // R1 M5 + A19-M4: reviewer brief outstanding; metering until the next verdict
             // R3 M3 (reviewer-gate M40): the in-loop verify already
             // passed, so verificationDone is true — but the reviewer
             // just found a real defect the verify does not check (e.g.
@@ -8407,6 +8619,7 @@ The server will execute it immediately and send back the result so you can conti
       if (!alreadyVerified) {
         noteVisualQaSkipped(verification);
         noteBuildTestSkipped(verification);
+        noteGatesSkipped(verification);
       }
     } else {
       // A real compile failure overrides an earlier verifyBuiltSite
@@ -8661,6 +8874,7 @@ export async function runGeminiAgentLoop(
     checkpoint.verificationFailedThisTurn = verificationFailedThisTurn;
     checkpoint.repairBriefOutstanding = repairBriefOutstanding;
     checkpoint.repairMeteringActive = repairMeteringActive;
+    checkpoint.verifyEscalationParked = verifyEscalationParked;
     checkpoint.failedToolCalls = failedToolCalls;
     checkpoint.consecutiveToolFailures = geminiConsecutiveFailures;
     checkpoint.lastToolFailedName = lastToolFailed?.name;
@@ -8703,7 +8917,7 @@ export async function runGeminiAgentLoop(
   // executeToolWithLiveEvents) — same rule as the OpenAI loop's gate.
   const checkRepairBudget = (deterministicFailure: boolean, prospectiveVerifyFailures: number): RepairBudgetCheck =>
     repairBudgetCheck(
-      { repairRounds, verifyFailures: prospectiveVerifyFailures, repairOutputTokens, turnStartedAtMs: isTurnTimeLimitEnforced(execCtx) ? turnStartedAtMs : 0 },
+      { repairRounds: repairRounds + (execCtx.repeatedCompileFailures ?? 0), verifyFailures: prospectiveVerifyFailures, repairOutputTokens, turnStartedAtMs: isTurnTimeLimitEnforced(execCtx) ? turnStartedAtMs : 0 },
       { nowMs: Date.now(), deterministicFailure },
     );
   const noteRepairCap = (check: RepairBudgetCheck, brief: string): void => {
@@ -8726,10 +8940,16 @@ export async function runGeminiAgentLoop(
   // so a no-script project used to deliver "Preview OK" with nothing
   // saying the build/tests never ran. Appended once per turn.
   let buildTestSkippedNoted = false;
+  let gatesSkippedNoted = false;
+  const noteGatesSkipped = (verification: { gatesSkipped?: string }): void => {
+    if (!verification.gatesSkipped || gatesSkippedNoted) return;
+    gatesSkippedNoted = true;
+    committedText += `\n\n[Note: ${verification.gatesSkipped} — "verified" does not include those code-quality gates.]`;
+  };
   const noteBuildTestSkipped = (verification: { buildTestSkipped?: string }): void => {
     if (!verification.buildTestSkipped || buildTestSkippedNoted) return;
     buildTestSkippedNoted = true;
-    committedText += `\n\n[Note: build/test NOT verified (${verification.buildTestSkipped}) — the preview loads, but no build or test script ran, so the build was not verified.]`;
+    committedText += `\n\n[Note: build/test NOT verified (${verification.buildTestSkipped}) — the preview loads, but that part of verification did not run deterministically, so the build was not fully verified.]`;
   };
   // R1 H1/M5: verify-gated escalation state — same shape as the OpenAI
   // loop (verifyFailures counted separately from the shared repair
@@ -8738,12 +8958,13 @@ export async function runGeminiAgentLoop(
   // escalation for the final note).
   let verifyFailures = checkpoint?.verifyFailures ?? 0;
   let repairMeteringActive = checkpoint?.repairMeteringActive ?? false;
+  let repairMeteringRounds = 0; // B19-L5: metering ends after 3 rounds with no verdict
   // VER-M5: the last verify/reviewer failure, recorded as a lesson when
   // a later repair round fixes it (mirror of the OpenAI loop — the
   // Gemini loop never recorded lessons, so its fixes taught nothing).
   let lastFailureForLesson = '';
   let repairBriefOutstanding = checkpoint?.repairBriefOutstanding ?? false;
-  let verifyEscalationParked = ''; // '' = none parked (empty-string sentinel: a `string | null = null` here is assigned only inside applyVerifyEscalation, which the linter narrows to never at the read site)
+  let verifyEscalationParked = checkpoint?.verifyEscalationParked ?? ''; // B19-L5: persisted across rotation/restart
   // ORC-M1: A20-M21 final-round extensions this turn (capped at
   // MAX_FINAL_ROUND_EXTENSIONS = 1) — the OpenAI loop holds its own.
   // R2-P2-S01-M5: seeded from the checkpoint so the cap is per turn.
@@ -8781,8 +9002,13 @@ export async function runGeminiAgentLoop(
   };
   const noteGeminiToolCall = (toolName: string, args: Record<string, unknown>, toolResult: Record<string, unknown>): void => {
     if (usageLedger) addToolCall(usageLedger, false);
-    const key = `${toolName}:${JSON.stringify(args)}`;
+    const key = toolCallCountKey(toolName, args);
     geminiToolCallCounts.set(key, (geminiToolCallCounts.get(key) || 0) + 1);
+    while (geminiToolCallCounts.size > 200) {
+      const oldest = geminiToolCallCounts.keys().next().value;
+      if (oldest === undefined || oldest === key) break;
+      geminiToolCallCounts.delete(oldest);
+    }
     const failed = Boolean(toolResult.error || toolResult.success === false);
     geminiConsecutiveFailures = failed ? geminiConsecutiveFailures + 1 : 0;
     // R1 M5: a tool execution answers the outstanding repair brief.
@@ -8912,7 +9138,7 @@ export async function runGeminiAgentLoop(
       break;
     }
     await paceAndTrackKeyRound(trackedKey, round, sendEvent);
-    if (checkpoint) checkpoint.roundsCompleted++; // A04-L3: count only rounds that pass cancel/time gates
+    let roundCounted = false; // B04-L5: count after stream established
     const isFinalRound = allowTools && round === maxRounds - 1;
     let roundText = '';
     let roundReasoning = '';
@@ -8950,6 +9176,7 @@ export async function runGeminiAgentLoop(
       };
       try {
         const currentResult = await chat.sendMessageStream({ message: nextPayload, config: roundConfig });
+        if (!roundCounted && checkpoint) { checkpoint.roundsCompleted++; roundCounted = true; }
 
         // H4: manual async-iterator pull (not for await) so each chunk races a
         // 60 s stall timer and Stop aborts the in-flight stream at once via
@@ -9099,7 +9326,10 @@ export async function runGeminiAgentLoop(
     const roundRepairCompletionTokens = roundReported
       ? roundCompletionTokens
       : estimateTokens(roundText) + estimateTokens(JSON.stringify(functionCalls));
-    if (repairBriefOutstanding || repairMeteringActive) repairOutputTokens += roundRepairCompletionTokens;
+    if (repairBriefOutstanding || repairMeteringActive) {
+      repairOutputTokens += roundRepairCompletionTokens;
+      if (++repairMeteringRounds >= 3) repairMeteringActive = false;
+    }
     // H4: the stream phase is over — release the abort timers. A Stop
     // pressed mid-stream ends the turn here, before any tool call from
     // the half-read round is executed.
@@ -9168,6 +9398,7 @@ export async function runGeminiAgentLoop(
         verifyFailures = 0; // A19-H2: consecutive-failure count resets on a pass
         noteVisualQaSkipped(verification);
         noteBuildTestSkipped(verification);
+        noteGatesSkipped(verification);
         // VER-M5: learning from mistakes — a repair round fixed a real
         // failure (mirror of the OpenAI loop's verifyFinalToolRound).
         if (lastFailureForLesson && repairRounds > 0) {
@@ -9193,7 +9424,7 @@ export async function runGeminiAgentLoop(
       const escalated = applyVerifyEscalation() === 'escalated';
       repairRounds++;
       grantRoundExtension(); // R2 F-02: one tool round for the repair + the summary round
-      repairBriefOutstanding = true; repairMeteringActive = true; // R1 M5 + A19-M4: brief outstanding until a tool executes; metering until the next verify/reviewer verdict
+      repairBriefOutstanding = true; repairMeteringActive = true; repairMeteringRounds = 0; // R1 M5 + A19-M4: brief outstanding until a tool executes; metering until the next verify/reviewer verdict
       sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
       return verifyRepairPrompt(verification.brief, repairRounds, MAX_REPAIR_ROUNDS, escalated, verifyFailures);
     };
@@ -9632,7 +9863,7 @@ export async function runGeminiAgentLoop(
           // is the new final round and offers NO tools, so +1 handed
           // the model a repair prompt it could not act on.
           if (round === maxRounds - 1) grantRoundExtension();
-          repairBriefOutstanding = true; repairMeteringActive = true; // R1 M5 + A19-M4: brief outstanding until a tool executes; metering until the next verify/reviewer verdict
+          repairBriefOutstanding = true; repairMeteringActive = true; repairMeteringRounds = 0; // R1 M5 + A19-M4: brief outstanding until a tool executes; metering until the next verify/reviewer verdict
           nextPayload = verifyRepairPrompt(verification.brief, repairRounds, MAX_REPAIR_ROUNDS, escalated, verifyFailures);
           sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
           continue;
@@ -9641,6 +9872,7 @@ export async function runGeminiAgentLoop(
         verifyFailures = 0; // A19-H2: consecutive-failure count resets on a pass
         noteVisualQaSkipped(verification);
         noteBuildTestSkipped(verification);
+        noteGatesSkipped(verification);
         // VER-M5: learning from mistakes — a repair round fixed a real
         // failure (mirror of the OpenAI loop's in-loop hook).
         if (lastFailureForLesson && repairRounds > 0) {
@@ -9691,7 +9923,7 @@ export async function runGeminiAgentLoop(
               noteRepairCap(budgetCheck, `Reviewer: ${review.findings.slice(0, 500)}`);
             } else {
               repairRounds++;
-              repairBriefOutstanding = true; repairMeteringActive = true; // R1 M5 + A19-M4: reviewer brief outstanding; metering until the next verdict
+              repairBriefOutstanding = true; repairMeteringActive = true; repairMeteringRounds = 0; // R1 M5 + A19-M4: reviewer brief outstanding; metering until the next verdict
               // R3 M3 (reviewer-gate M40): see the OpenAI loop — a
               // reviewer rejection after a passing verify must clear
               // verificationDone, or the final check (gated on
@@ -9755,6 +9987,7 @@ export async function runGeminiAgentLoop(
       if (!alreadyVerified) {
         noteVisualQaSkipped(verification);
         noteBuildTestSkipped(verification);
+        noteGatesSkipped(verification);
       }
     } else {
       // A real compile failure overrides an earlier verifyBuiltSite pass.
@@ -9961,6 +10194,8 @@ export interface OrchestratedChatRequest {
   useFreeLanes?: boolean;
   /** Whether route admission already charged the build budget. */
   freeTierIsBuild?: boolean;
+  /** Internal: detached launcher already holds a global turn slot. */
+  turnSlotHeld?: boolean;
   /** Raw Firebase ID token for this turn, set server-side from the
    * chat request's Authorization: Bearer header — never accepted from
    * the chat body/query. The turn's uid is resolved from this token
@@ -10758,6 +10993,43 @@ function repoWorkSummaryText(state: RepoWorkState): string {
 export async function handleOrchestratedChat(
   req: OrchestratedChatRequest,
   res: OrchestratedChatResponse
+): Promise<void> {
+  // B04-M5/M6: EVERY entry (detached, job pump, voice, direct) runs
+  // inside its own identity context (never inheriting a previous
+  // turn's via enterWith bleed) and under the global turn semaphore
+  // (jobs/voice used to bypass it, so real concurrency exceeded the
+  // 512MB budget). The detached launcher already holds a slot and
+  // passes turnSlotHeld to avoid double-acquiring.
+  const preliminaryIdentity = {
+    ownerKey: (req.resumeFromRestart && req.resumeCheckpoint?.ownerKey)
+      ? req.resumeCheckpoint.ownerKey
+      : ownerKeyForPairing(req.pairingId ?? null),
+    googleSub: req.googleSub ?? null,
+    isOwnerOrAdmin: isOwnerPairing(req.pairingId ?? null),
+  };
+  return runWithTurnIdentity(preliminaryIdentity, async () => {
+    if (req.turnSlotHeld) return handleOrchestratedChatInner(req, res);
+    const free = req.freeTier === true || Boolean(req.freeTierSlotId) || req.useFreeLanes === true;
+    const acquired = await acquireTurnSlot(free, () => isTurnCancelledFor({
+      sessionId: req.sessionId, turnId: req.turnId ?? req.resumeCheckpoint?.turnId, jobId: req.jobId,
+    }));
+    if (!acquired) {
+      if (isTurnCancelledFor({ sessionId: req.sessionId, turnId: req.turnId, jobId: req.jobId })) {
+        throw new Error('Turn cancelled before it started.');
+      }
+      throw new Error('Server busy: too many concurrent turns. Try again shortly.');
+    }
+    try {
+      return await handleOrchestratedChatInner(req, res);
+    } finally {
+      releaseTurnSlot();
+    }
+  });
+}
+
+async function handleOrchestratedChatInner(
+  req: OrchestratedChatRequest,
+  res: OrchestratedChatResponse
 ) {
   const {
     messages: rawMessages,
@@ -10826,7 +11098,7 @@ export async function handleOrchestratedChat(
     releaseImportUse?.();
     throw err;
   }
-  enterTurnIdentity({ ownerKey: turnOwnerKey, googleSub: turnGoogleSub, isOwnerOrAdmin: isOwnerPairing(req.pairingId ?? null) });
+  updateTurnIdentity({ ownerKey: turnOwnerKey, googleSub: turnGoogleSub, isOwnerOrAdmin: isOwnerPairing(req.pairingId ?? null) });
 
   // FreeAI keyless free tier (S1): eligibility decided ONCE here, at
   // turn start after identity resolution (R03 §1.4). Candidate only
@@ -10867,6 +11139,7 @@ export async function handleOrchestratedChat(
           if (req.freeTierSlotId) {
             freeTierAdmitted = true;
             freeTierSlotId = req.freeTierSlotId;
+            ensureFreeHeartbeat();
             if (isBuild && !req.freeTierIsBuild) {
               const escalation = recordFreeBuildEscalation({
                 pairingId: req.pairingId ?? null,
@@ -10903,6 +11176,7 @@ export async function handleOrchestratedChat(
           if (admission.ok) {
             freeTierAdmitted = true;
             freeTierSlotId = admission.slotId ?? null;
+            if (freeTierSlotId) ensureFreeHeartbeat();
             return true;
           }
           freeTierRefusalCode = admission.code ?? null;
@@ -10918,10 +11192,23 @@ export async function handleOrchestratedChat(
     }
     return freeAdmissionPromise;
   };
-  const freeHeartbeat = setInterval(() => { if (freeTierSlotId) touchFreeSlot(freeTierSlotId); if (req.freeTierSlotId) touchFreeSlot(req.freeTierSlotId); }, 30_000);
-  freeHeartbeat.unref?.();
+  // B04-H1: created lazily only when a free slot actually exists and
+  // cleared on every settle path (finishTurn/record/release) — the old
+  // unconditional interval leaked on almost every turn, retaining the
+  // whole request closure and firing forever on the 512MB instance.
+  let freeHeartbeat: ReturnType<typeof setInterval> | null = null;
+  const ensureFreeHeartbeat = (): void => {
+    if (freeHeartbeat) return;
+    freeHeartbeat = setInterval(() => { if (freeTierSlotId) touchFreeSlot(freeTierSlotId); if (req.freeTierSlotId) touchFreeSlot(req.freeTierSlotId); }, 30_000);
+    freeHeartbeat.unref?.();
+  };
+  const stopFreeHeartbeat = (): void => {
+    if (freeHeartbeat) clearInterval(freeHeartbeat);
+    freeHeartbeat = null;
+  };
   let freeUsageRecorded = false;
   const recordFreeUsageOnce = async (tokens: number): Promise<void> => {
+    stopFreeHeartbeat();
     if (!freeTierAdmitted || freeUsageRecorded) return;
     freeUsageRecorded = true;
     try {
@@ -10939,7 +11226,7 @@ export async function handleOrchestratedChat(
   // Slot release for settle paths that never reach a usage record
   // (unhandled error, empty casual reply). Idempotent.
   const releaseFreeSlotOnce = (): void => {
-    clearInterval(freeHeartbeat);
+    stopFreeHeartbeat();
     if (freeTierSlotId) {
       try { releaseFreeSlot(freeTierSlotId); } catch { /* idempotent */ }
     }
@@ -11042,6 +11329,19 @@ export async function handleOrchestratedChat(
     return promptFallback;
   })();
 
+  // B04-M7: validate checkpoint ownership BEFORE createActiveTurn +
+  // turn-start save overwrite that session's checkpoint file. A turn
+  // that does not own the prior checkpoint must not destroy the real
+  // owner's saved progress before being refused the resume.
+  if (priorCheckpointAtEntry
+    && priorCheckpointAtEntry.turnId !== (req.turnId ?? req.resumeCheckpoint?.turnId)
+    && !(priorCheckpointAtEntry.googleSub && turnGoogleSub && priorCheckpointAtEntry.googleSub === turnGoogleSub)
+    && !ownerMatches(priorCheckpointAtEntry.ownerKey, turnOwnerKey)) {
+    stopFreeHeartbeat();
+    releaseImportUse?.();
+    throw new Error('This chat belongs to another browser or account — sign in with that account or start a new chat.');
+  }
+
   let activeTurn: ActiveTurn;
   try {
     activeTurn = createActiveTurn({
@@ -11070,10 +11370,12 @@ export async function handleOrchestratedChat(
   } catch (err) {
     // A04-H1: TURN_ALREADY_RUNNING (duplicate send) must not leak the
     // import-clone in-use mark.
+    stopFreeHeartbeat();
     releaseImportUse?.();
     throw err;
   }
   const turnId = activeTurn.record.turnId;
+  if (req.freeTierSlotId) ensureFreeHeartbeat();
 
   // BVF plan §5 step 5 (2026-12-06): memory instrumentation FIRST —
   // the 04:08 double-break + proxy 502 left no memory evidence, so log
@@ -11115,6 +11417,7 @@ export async function handleOrchestratedChat(
   }) => {
     if (finalized) return;
     finalized = true;
+    stopFreeHeartbeat();
     // BVF plan §5 step 5: turn-finish memory line — the matching half
     // of the turn-start line above. Logged before finalize so the line
     // exists even if finalization itself fails.
@@ -11700,14 +12003,21 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
     (loadedSavedCheckpoint.status === 'running' || loadedSavedCheckpoint.status === 'exhausted' || loadedSavedCheckpoint.status === 'error')
       ? loadedSavedCheckpoint
       : null;
+  // B04-M1: status alone is not progress — an empty failed checkpoint
+  // (no files/plan/rounds) must not poison the next unrelated turn
+  // into a "resume". Restart resumes of the same turn always count.
+  const priorCheckpointHasProgress = Boolean(validPriorCheckpoint && (
+    (validPriorCheckpoint.pendingFiles?.length ?? 0) > 0 ||
+    (validPriorCheckpoint.doneFiles?.length ?? 0) > 0 ||
+    (validPriorCheckpoint.failedFiles?.length ?? 0) > 0 ||
+    (validPriorCheckpoint.checkpoint?.mutatedFiles?.length ?? 0) > 0 ||
+    (validPriorCheckpoint.checkpoint?.roundsCompleted ?? 0) > 0 ||
+    validPriorCheckpoint.checkpoint?.planCompleted === true ||
+    validPriorCheckpoint.checkpoint?.calledAnyTool === true ||
+    Boolean(validPriorCheckpoint.committedText)
+  ));
   const hasIncompleteCheckpoint = Boolean(
-    validPriorCheckpoint && (
-      validPriorCheckpoint.status === 'running' ||
-      validPriorCheckpoint.status === 'exhausted' ||
-      (validPriorCheckpoint.pendingFiles?.length ?? 0) > 0 ||
-      (validPriorCheckpoint.doneFiles?.length ?? 0) > 0 ||
-      (validPriorCheckpoint.checkpoint?.mutatedFiles?.length ?? 0) > 0
-    )
+    validPriorCheckpoint && (req.resumeFromRestart || priorCheckpointHasProgress)
   );
 
   // STEP 13 (P1): prompt/build response cache — an exact repeat of a build
@@ -12516,7 +12826,7 @@ When modifying or adding features to the current session app, FIRST inspect the 
   // STEP 15 (a): one checkpoint for the whole turn — every key attempt
   // resumes from it, and reload/restart/exhaustion persist & resume from it.
   const turnCheckpoint = newTurnCheckpoint();
-  if (validPriorCheckpoint) {
+  if (validPriorCheckpoint && hasIncompleteCheckpoint) {
     const savedCp = validPriorCheckpoint.checkpoint;
     const candidateFiles = [
       ...(validPriorCheckpoint.doneFiles ?? []),
@@ -12534,8 +12844,10 @@ When modifying or adding features to the current session app, FIRST inspect the 
       turnCheckpoint.calledAnyTool = true;
     }
     if (savedCp) {
-      turnCheckpoint.planCompleted = Boolean(savedCp.planCompleted);
-      turnCheckpoint.skillsRead = [...(savedCp.skillsRead ?? [])];
+      // B04-M1: plan/skills/compile state is same-turn state — a fresh
+      // follow-up must not skip PLAN-FIRST or inherit a stale verdict.
+      turnCheckpoint.planCompleted = req.resumeFromRestart ? Boolean(savedCp.planCompleted) : false;
+      turnCheckpoint.skillsRead = req.resumeFromRestart ? [...(savedCp.skillsRead ?? [])] : [];
       // A04-M3: a fresh follow-up turn (not a restart resume of the
       // same turn) gets fresh repair/review/verify budgets — restoring
       // spent repairRounds/reviewed/verificationDone denied repairs
@@ -12546,7 +12858,7 @@ When modifying or adding features to the current session app, FIRST inspect the 
       // verdict (and buildExecCtx seeds execCtx.lastCompileVerdict
       // from it), so the loops do not re-run a check that already
       // produced a verdict.
-      turnCheckpoint.compileVerdict = savedCp.compileVerdict;
+      turnCheckpoint.compileVerdict = req.resumeFromRestart ? savedCp.compileVerdict : undefined;
       turnCheckpoint.reviewed = req.resumeFromRestart ? Boolean(savedCp.reviewed) : false;
       turnCheckpoint.repairRounds = req.resumeFromRestart ? (savedCp.repairRounds ?? 0) : 0;
       turnCheckpoint.repairOutputTokens = req.resumeFromRestart ? (savedCp.repairOutputTokens ?? 0) : 0;
@@ -12555,6 +12867,7 @@ When modifying or adding features to the current session app, FIRST inspect the 
         turnCheckpoint.verificationFailedThisTurn = Boolean(savedCp.verificationFailedThisTurn);
         turnCheckpoint.repairBriefOutstanding = Boolean(savedCp.repairBriefOutstanding);
         turnCheckpoint.repairMeteringActive = Boolean(savedCp.repairMeteringActive);
+        turnCheckpoint.verifyEscalationParked = savedCp.verifyEscalationParked ?? '';
         turnCheckpoint.failedToolCalls = savedCp.failedToolCalls ?? 0;
         turnCheckpoint.consecutiveToolFailures = savedCp.consecutiveToolFailures ?? 0;
         turnCheckpoint.lastToolFailedName = savedCp.lastToolFailedName;
@@ -12594,7 +12907,7 @@ When modifying or adding features to the current session app, FIRST inspect the 
         }
       }
     }
-    if (validPriorCheckpoint.failedFiles?.length) {
+    if (req.resumeFromRestart && validPriorCheckpoint.failedFiles?.length) {
       turnCheckpoint.failedFiles = [...validPriorCheckpoint.failedFiles];
     }
     const resumeSummaryLines = [
@@ -12658,6 +12971,7 @@ When modifying or adding features to the current session app, FIRST inspect the 
       verificationFailedThisTurn: cp.verificationFailedThisTurn,
       repairBriefOutstanding: cp.repairBriefOutstanding,
       repairMeteringActive: cp.repairMeteringActive,
+      verifyEscalationParked: cp.verifyEscalationParked,
       failedToolCalls: cp.failedToolCalls,
       consecutiveToolFailures: cp.consecutiveToolFailures,
       lastToolFailedName: cp.lastToolFailedName,
@@ -12788,84 +13102,8 @@ When modifying or adding features to the current session app, FIRST inspect the 
   // drive budget, live-view count, compile-failure charge, etc., and
   // the fallback copy lost turnId/googleSub/onAskQuestion/live state.
   let sharedExecCtx: ToolExecutionContext | null = null;
-  const reserveKeyDailyUse = (key: KeyConfig): Promise<boolean> =>
-    key.googleSub
-      ? persistReserveDailyUse(key.provider, key.apiKey, key.googleSub)
-      : persistReserveDailyUse(key.provider, key.apiKey);
-  const settleAttemptReservation = async (): Promise<void> => {
-    if (!attemptReserved || succeeded) return;
-    const pending = attemptReserved;
-    attemptReserved = null;
-    // R2-P2-S05-M2: refund only units that never delivered — rounds
-    // that already replied stay counted.
-    await settleKeyAttemptAccounting(pending.key, false).catch(() => 0);
-  };
-
-  while (attempts < maxAttempts && !succeeded) {
-    attempts++;
-    // Settle the previous attempt's reservation before selecting the
-    // next key, so a failed attempt's held use is freed promptly.
-    await settleAttemptReservation();
-
-    // Select the best key: prioritizes remembered working key, otherwise rotates through every remaining active key.
-    // A parked tool-failure escalation overrides the provider preference:
-    // the next attempt must land on an OpenRouter key (selectBestKey falls
-    // back to the unfiltered pool when no OpenRouter key exists).
-    const { key, reason: selectionReason } = selectBestKey(activePool, effectivePreferredProvider, excludedKeyIds, reqStickyKeyId ?? getLastSuccessfulKeyId(turnGoogleSub ?? turnOwnerKey));
-
-    if (key) {
-      excludedKeyIds.add(key.id);
-      getOrCreateStats(key.id, key.googleSub);
-      // SEC-M1: reserve one daily use BEFORE any send on this key. When
-      // the budget is already exhausted the key is skipped (like the
-      // router path's `continue`) instead of sending past the cap.
-      const reserved = isFreeTierKeyId(key.id) ? true : await reserveKeyDailyUse(key).catch(() => false);
-      if (!reserved) {
-        sawDailyFreeLimit = true;
-        sendEvent({ type: 'action', action: `⏳ ${key.name}: daily budget reached — trying the next key...` });
-        continue;
-      }
-      beginKeyAttemptAccounting(key);
-      attemptReserved = { key };
-      if (selectionReason) {
-        sendEvent({ type: "action", action: `🔑 ${selectionReason}: ${key.name}` });
-      }
-      // R1 F2: the displayed model must be the one the turn will
-      // actually attempt first — the head of the gated Gemini chain —
-      // not the raw explicit id. An excluded explicit id (e.g. a stored
-      // gemini-3.1-pro) is dropped by the chain gate, so naming it here
-      // would tell the user they got a model they never get.
-      const activeModel = key.provider === 'gemini'
-        ? (buildGeminiModelChain(explicitGeminiModel || normalizeModelName('gemini', key.model))[0] ?? 'gemini-3.8-flash')
-        : (key.model || 'default');
-      sendEvent({
-        type: "key_active",
-        keyId: key.id,
-        keyName: key.name,
-        provider: key.provider,
-        model: activeModel,
-        isCustomKey: key.id !== 'studio_primary_key'
-      });
-      sendEvent({
-        type: "action",
-        action: `Routing via ${key.name} (${key.provider.toUpperCase()} • ${activeModel})...`
-      });
-      // M15: this step must not claim "Connected" before any
-      // connection exists — no network call has happened yet. Emit
-      // it as a running "Selected key" step and upgrade it to
-      // "Connected" only after the first successful model round on
-      // this key (recordKeySuccess, both provider branches below);
-      // a key that never serves a round is marked error in the
-      // catch below, so it never spins forever.
-      let keyConnected = false;
-      const keyStepId = emitActionStep(
-        sendEvent,
-        'command',
-        `Selected key ${key.name} (${activeModel})`,
-        `${key.provider.toUpperCase()} • ${activeModel}`,
-        { status: 'running' }
-      );
-
+  // B04-M3: builder hoisted out of the attempt loop so the studio
+  // fallback (no attempt ran) gets the same live-session/budget ctx.
       const buildExecCtx = (): ToolExecutionContext => {
         if (sharedExecCtx) return sharedExecCtx;
         // Multi-tab: seed the turn's live tabs from the Browser tab so the
@@ -12994,6 +13232,84 @@ When modifying or adding features to the current session app, FIRST inspect the 
         sharedExecCtx = ctx;
         return ctx;
       };
+
+  const reserveKeyDailyUse = (key: KeyConfig): Promise<boolean> =>
+    key.googleSub
+      ? persistReserveDailyUse(key.provider, key.apiKey, key.googleSub)
+      : persistReserveDailyUse(key.provider, key.apiKey);
+  const settleAttemptReservation = async (): Promise<void> => {
+    if (!attemptReserved || succeeded) return;
+    const pending = attemptReserved;
+    attemptReserved = null;
+    // R2-P2-S05-M2: refund only units that never delivered — rounds
+    // that already replied stay counted.
+    await settleKeyAttemptAccounting(pending.key, false).catch(() => 0);
+  };
+
+  while (attempts < maxAttempts && !succeeded) {
+    attempts++;
+    // Settle the previous attempt's reservation before selecting the
+    // next key, so a failed attempt's held use is freed promptly.
+    await settleAttemptReservation();
+
+    // Select the best key: prioritizes remembered working key, otherwise rotates through every remaining active key.
+    // A parked tool-failure escalation overrides the provider preference:
+    // the next attempt must land on an OpenRouter key (selectBestKey falls
+    // back to the unfiltered pool when no OpenRouter key exists).
+    const { key, reason: selectionReason } = selectBestKey(activePool, effectivePreferredProvider, excludedKeyIds, reqStickyKeyId ?? getLastSuccessfulKeyId(turnGoogleSub ?? turnOwnerKey));
+
+    if (key) {
+      excludedKeyIds.add(key.id);
+      getOrCreateStats(key.id, key.googleSub);
+      // SEC-M1: reserve one daily use BEFORE any send on this key. When
+      // the budget is already exhausted the key is skipped (like the
+      // router path's `continue`) instead of sending past the cap.
+      const reserved = isFreeTierKeyId(key.id) ? true : await reserveKeyDailyUse(key).catch(() => false);
+      if (!reserved) {
+        sawDailyFreeLimit = true;
+        sendEvent({ type: 'action', action: `⏳ ${key.name}: daily budget reached — trying the next key...` });
+        continue;
+      }
+      beginKeyAttemptAccounting(key);
+      attemptReserved = { key };
+      if (selectionReason) {
+        sendEvent({ type: "action", action: `🔑 ${selectionReason}: ${key.name}` });
+      }
+      // R1 F2: the displayed model must be the one the turn will
+      // actually attempt first — the head of the gated Gemini chain —
+      // not the raw explicit id. An excluded explicit id (e.g. a stored
+      // gemini-3.1-pro) is dropped by the chain gate, so naming it here
+      // would tell the user they got a model they never get.
+      const activeModel = key.provider === 'gemini'
+        ? (buildGeminiModelChain(explicitGeminiModel || normalizeModelName('gemini', key.model))[0] ?? 'gemini-3.8-flash')
+        : (key.model || 'default');
+      sendEvent({
+        type: "key_active",
+        keyId: key.id,
+        keyName: key.name,
+        provider: key.provider,
+        model: activeModel,
+        isCustomKey: key.id !== 'studio_primary_key'
+      });
+      sendEvent({
+        type: "action",
+        action: `Routing via ${key.name} (${key.provider.toUpperCase()} • ${activeModel})...`
+      });
+      // M15: this step must not claim "Connected" before any
+      // connection exists — no network call has happened yet. Emit
+      // it as a running "Selected key" step and upgrade it to
+      // "Connected" only after the first successful model round on
+      // this key (recordKeySuccess, both provider branches below);
+      // a key that never serves a round is marked error in the
+      // catch below, so it never spins forever.
+      let keyConnected = false;
+      const keyStepId = emitActionStep(
+        sendEvent,
+        'command',
+        `Selected key ${key.name} (${activeModel})`,
+        `${key.provider.toUpperCase()} • ${activeModel}`,
+        { status: 'running' }
+      );
 
       try {
         if (key.provider === 'gemini') {
@@ -13668,43 +13984,7 @@ When modifying or adding features to the current session app, FIRST inspect the 
         // usage ledger, coder engine, compile verdict). sharedExecCtx
         // is built by the first attempt; if no attempt ran, build the
         // same shape here.
-        const fbExecCtx: ToolExecutionContext = sharedExecCtx ?? {
-          sessionId,
-          pairingId: req.pairingId ?? null,
-          jobId: req.jobId,
-          turnId,
-          googleSub: turnGoogleSub ?? null,
-          origin: req.origin,
-          browserWork: browserWork ? { site: browserWork.site, url: browserWork.url, task: browserWork.action } : undefined,
-          coderEngine: req.coderEngine,
-          usageLedger,
-          lastCompileVerdict: turnCheckpoint.compileVerdict,
-          repeatedCompileFailures: turnCheckpoint.repeatedCompileFailures,
-          buildTestSkipped: turnCheckpoint.buildTestSkipped,
-          isCancelled: () => isTurnCancelledFor({ sessionId, jobId: req.jobId, turnId }),
-          onAskQuestion: (questions) => {
-            const questionId = `q_${String(Date.now())}_${Math.random().toString(36).slice(2, 10)}${Math.random().toString(36).slice(2, 10)}`;
-            return new Promise((resolve) => {
-              const timer = setTimeout(() => {
-                if (pendingQuestionResolvers.delete(questionId)) {
-                  clearPendingQuestionFromTurn(sessionId, questionId);
-                  resolve({ answers: {}, skipped: true, notes: 'Timed out waiting for response.' });
-                }
-              }, 120000);
-              pendingQuestionResolvers.set(questionId, { resolve, timer, ownerKey: ownerKeyForPairing(req.pairingId ?? null), sessionId, jobId: req.jobId });
-              sendEvent({ type: 'ask_question', questionId, questions });
-            });
-          },
-          onAgentStep: (agentStep) => {
-            emitActionStep(sendEvent, agentStep.kind, agentStep.label, agentStep.detail, {
-              id: agentStep.id,
-              status: agentStep.status,
-              durationSec: agentStep.durationSec,
-              isError: agentStep.status === 'error',
-              output: agentStep.output,
-            });
-          },
-        };
+        const fbExecCtx: ToolExecutionContext = buildExecCtx();
         sharedExecCtx = fbExecCtx;
 
         const fullText = await runGeminiAgentLoop(
@@ -14156,7 +14436,6 @@ export async function resumeInterruptedChatTurns(): Promise<number> {
   for (let i = 0; i < toResume.length; i++) {
     const cp = toResume[i];
     console.log(`[turnState] Resuming interrupted turn ${cp.turnId} for session ${cp.sessionId}`);
-    markSessionResumeStarted(cp.sessionId);
     const job = startDetachedChatTurn({
       messages: [{ role: 'user', parts: [{ text: cp.prompt || 'Continue from saved checkpoint.' }] }],
       sessionId: cp.sessionId,
@@ -14177,8 +14456,14 @@ export async function resumeInterruptedChatTurns(): Promise<number> {
       jobId: cp.jobId,
       resumeCheckpoint: cp,
       resumeFromRestart: true,
+    }, {
+      // B04-M8: mark resume-started at launch, not enqueue — a resume
+      // cancelled/settled in queue must not suppress checkpoint reads.
+      onLaunch: () => markSessionResumeStarted(cp.sessionId),
     });
-    resumed++;
+    // Count only accepted resumes (queued or launched), not ones the
+    // bounded admission queue refused as busy.
+    if (job.status === 'running') resumed++;
     void job.promise.finally(() => {
       markSessionResumeFinished(cp.sessionId);
     });

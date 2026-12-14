@@ -27,7 +27,7 @@
 
 import fs from 'fs';
 import path from 'path';
-import type { CloudMirror } from './cloudMirror.ts';
+import { CoalescingMirrorSaver, type CloudMirror, type MirrorFlushStatus } from './cloudMirror.ts';
 
 export interface BrowseJobRecord {
   jobId: string;
@@ -60,6 +60,13 @@ let browseJobs = new Map<string, BrowseJobRecord>();
 let browseJobsMirror: CloudMirror<Record<string, BrowseJobRecord>> | null = null;
 export function setBrowseJobsMirror(mirror: CloudMirror<Record<string, BrowseJobRecord>> | null): void {
   browseJobsMirror = mirror;
+}
+// B09-H1: coalescing serial cloud saver (no racing whole-doc saves).
+const browseJobsSaver = new CoalescingMirrorSaver<Record<string, BrowseJobRecord>>();
+/** B09-M5: shutdown flush. */
+export async function flushBrowseJobsToCloud(timeoutMs = 5000): Promise<MirrorFlushStatus> {
+  await saveBrowseJobsChain.catch(() => undefined);
+  return browseJobsSaver.flush(timeoutMs);
 }
 export async function hydrateBrowseJobsFromCloud(): Promise<{ settled: boolean; fromCloud: boolean }> {
   if (!browseJobsMirror) return { settled: true, fromCloud: false };
@@ -102,7 +109,19 @@ function pruneBrowseJobs(nowMs = Date.now()): void {
   }
 }
 function validWorkerUrl(u: string): boolean {
-  return u.length <= 512 && /^https?:\/\/[A-Za-z0-9.-]+(?::\d+)?$/.test(u); // bare host, no path/creds; URL came from server env at record time
+  // B09-M2: aligned with configured-worker validation
+  // (validateWorkerBaseUrl): path allowed, IPv6 loopback allowed,
+  // no credentials/query/fragment. Pinning to configured workers
+  // still happens at resume.
+  if (u.length > 512) return false;
+  let parsed: URL;
+  try { parsed = new URL(u); } catch { return false; }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) return false;
+  const host = parsed.hostname.toLowerCase();
+  const loopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+  const deployed = process.env.RENDER === 'true' || Boolean(process.env.RENDER_EXTERNAL_URL);
+  const testHost = !deployed && (host.endsWith('.test') || host.endsWith('.example'));
+  return parsed.protocol === 'https:' || (parsed.protocol === 'http:' && (loopback || testHost));
 }
 
 async function loadBrowseJobs(): Promise<void> {
@@ -199,7 +218,7 @@ async function doSaveBrowseJobs(): Promise<void> {
     const tmp = `${file}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
     await fs.promises.writeFile(tmp, JSON.stringify(snapshot, null, 2), 'utf-8');
     await fs.promises.rename(tmp, file);
-    if (browseJobsMirror) void browseJobsMirror.save(snapshot, Date.now()).catch(() => {});
+    if (browseJobsMirror) browseJobsSaver.enqueue(browseJobsMirror, snapshot, Date.now());
   } catch (err: unknown) {
     console.error('[browse-jobs] Failed to persist browse-jobs.json (resumes may fail closed until the job is recreated):', err);
   }
@@ -208,12 +227,17 @@ async function doSaveBrowseJobs(): Promise<void> {
 /** Record a job at creation (browse_job). Overwrites a same-id record
  * (a worker re-issuing an id is the same job); oldest records drop
  * past the cap. */
-export async function recordBrowseJob(jobId: string, pairingId: string | null, workerUrl: string): Promise<void> {
-  if (!jobId || jobId.length > 256 || !validWorkerUrl(workerUrl)) return;
+export async function recordBrowseJob(jobId: string, pairingId: string | null, workerUrl: string): Promise<boolean> {
+  // B09-M2: same ID shape the loader accepts (128 chars, charset) —
+  // recording an id the loader would drop promised a resume that
+  // could never work. Returns success so callers can warn honestly.
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(jobId) || !validWorkerUrl(workerUrl)) return false;
+  if (pairingId !== null && !/^[A-Za-z0-9_-]{1,128}$/.test(pairingId)) return false;
   await loadBrowseJobs();
   browseJobs.set(jobId, { jobId, pairingId: pairingId ?? null, workerUrl, createdAtMs: Date.now() });
   pruneBrowseJobs();
   await saveBrowseJobs();
+  return browseJobs.has(jobId);
 }
 
 /** The record for a job id, or null when this server never created it
