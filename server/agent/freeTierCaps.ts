@@ -727,9 +727,11 @@ export function noteFreeTierOwnerActivity(nowMs: number = Date.now()): void {
 const SLOT_TTL_MS = 30 * 60_000; // H2: leaked slots/owner count reap
 
 function reapStaleSlots(nowMs: number): void {
+  let reaped = false;
   for (const [id, slot] of activeSlots) {
-    if (nowMs - slot.lastHeartbeatMs > SLOT_TTL_MS) activeSlots.delete(id);
+    if (nowMs - slot.lastHeartbeatMs > SLOT_TTL_MS) { activeSlots.delete(id); reaped = true; }
   }
+  if (reaped && activeSlots.size < freeTierCapsConfig().concurrency) slotFreeSinceMs = nowMs; // C11-M6
   if (ownerActiveCount > 0 && nowMs - lastOwnerActivityMs > SLOT_TTL_MS) {
     ownerActiveCount = 0;
   }
@@ -774,12 +776,12 @@ function concurrencyRefusal(
     }
     return refuse('FREE_TIER_BUSY', 30);
   }
-  if (slotFreeSinceMs === null) slotFreeSinceMs = nowMs;
+  // C11-M6: grace clock starts at release/reap, not competitor arrival.
   if (freeWaiters.size > 0) {
     const oldestWaiter = freeWaiters.keys().next().value as string;
     if (oldestWaiter !== wKey) {
       // Grace: oldest waiter had 10s after slot freed to return.
-      if (nowMs - slotFreeSinceMs <= 10_000) {
+      if (slotFreeSinceMs !== null && nowMs - slotFreeSinceMs <= 10_000) {
         if (!freeWaiters.has(wKey)) freeWaiters.set(wKey, { sinceMs: nowMs, ip: hashed.ip });
         return refuse('FREE_TIER_BUSY', 15);
       }
@@ -804,6 +806,7 @@ function takeSlot(hashed: HashedIdentity, isBuild: boolean, nowMs: number, cfg: 
   freeWaiters.delete(waiterKey(hashed));
   const slotId = crypto.randomBytes(12).toString('hex');
   const wasIdle = activeSlots.size === 0;
+  slotFreeSinceMs = null;
   activeSlots.set(slotId, {
     pairing: hashed.pairing,
     ip: hashed.ip,
@@ -864,6 +867,7 @@ export function releaseFreeSlot(
   }
   if (!slotId || !activeSlots.has(slotId)) return false;
   activeSlots.delete(slotId);
+  if (activeSlots.size < freeTierCapsConfig().concurrency) slotFreeSinceMs = nowMs; // C11-M6
   if (activeSlots.size === 0) {
     closeAwakeSegment(nowMs, true, freeTierCapsConfig());
   }
@@ -1106,6 +1110,8 @@ export function freeTierVisitorStatus(
 ): {
   available: boolean;
   busy: boolean;
+  chatAvailable: boolean;
+  codingAvailable: boolean;
   dailyLimit: null;
   remainingToday: null;
   resetsAt: null;
@@ -1113,12 +1119,13 @@ export function freeTierVisitorStatus(
   void identity;
   const nowMs = opts?.nowMs ?? Date.now();
   loadState(nowMs);
-  const available = freeTierEnabled()
-    && !(mirrorConfigured && !mirrorHydrated)
-    && hasAvailableFreeLane(process.env, 'chat', nowMs)
+  const chatAvailable = freeTierEnabled() && !(mirrorConfigured && !mirrorHydrated)
+    && hasAvailableFreeLane(process.env, 'chat', nowMs);
+  const codingAvailable = freeTierEnabled() && !(mirrorConfigured && !mirrorHydrated)
     && hasAvailableFreeLane(process.env, 'coding', nowMs);
+  const available = chatAvailable || codingAvailable; // C11-L6
   const busy = activeSlots.size >= freeTierCapsConfig().concurrency;
-  return { available, busy, dailyLimit: null, remainingToday: null, resetsAt: null };
+  return { available, busy, chatAvailable, codingAvailable, dailyLimit: null, remainingToday: null, resetsAt: null };
 }
 
 /** Test-only: drop all in-memory state so the next call reloads

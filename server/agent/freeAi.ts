@@ -24,7 +24,6 @@
 // This module imports nothing from the orchestrator (no cycles); the
 // synthetic key shape is structural and assignable to KeyConfig.
 
-import { cancelResponseBody, readCappedJson } from './cappedBody.ts';
 
 /** Default FreeAI OpenAI-compatible base (R01). The loop's endpoint
  * normalisation appends /chat/completions to a /v1 base. */
@@ -91,22 +90,6 @@ export function isFreeAiKeyId(id: string | null | undefined): boolean {
   return typeof id === 'string' && id.startsWith(FREEAI_KEY_ID_PREFIX);
 }
 
-/** Structural twin of the orchestrator's KeyConfig (provider 'custom'
- * + baseUrl is the existing generic OpenAI-compatible slot — the same
- * shape buildEnvFreeLLMAPIKey uses, so the whole streaming tool loop
- * runs unchanged). */
-export interface FreeAiKeyConfig {
-  id: string;
-  provider: 'custom';
-  name: string;
-  apiKey: string;
-  model: string;
-  baseUrl: string;
-  isActive: boolean;
-  rpmLimit: number;
-  status: 'healthy';
-}
-
 type EnvLike = Record<string, string | undefined>;
 
 /** The server token, or ''. NOT exported: callers get configured-ness
@@ -145,34 +128,6 @@ export function freeAiBaseUrl(env: EnvLike = process.env): string {
 export function freeAiChatCompletionsUrl(env: EnvLike = process.env): string {
   const base = freeAiBaseUrl(env);
   return base.endsWith('/v1') ? `${base}/chat/completions` : `${base}/v1/chat/completions`;
-}
-
-/** One synthetic entry per chain model (attempt rotation = model
- * failover). Empty when not configured — the caller then takes the
- * exact old no-keys path. Entries carry no googleSub/addedBy stamp:
- * they are never persisted, never listed in the Keys tab, and their
- * in-memory stats are shared (one token = one cooldown/breaker). */
-export function buildFreeAiKeyConfigs(
-  task: FreeAiTask = 'coding',
-  env: EnvLike = process.env,
-): FreeAiKeyConfig[] {
-  if (!isFreeAiConfigured(env)) return [];
-  const token = freeAiToken(env);
-  const baseUrl = freeAiBaseUrl(env);
-  return freeAiChain(task).map((model, i) => ({
-    id: `${FREEAI_KEY_ID_PREFIX}${String(i + 1)}`,
-    provider: 'custom' as const,
-    name: 'FreeAI free tier',
-    apiKey: token,
-    model,
-    baseUrl,
-    isActive: true,
-    // Pacing only (paceAndTrackKeyRound): one shared token, keep the
-    // per-entry round rate gentle. Daily budgeting is the caps module,
-    // not keyState ('custom' has no daily budget by design).
-    rpmLimit: 30,
-    status: 'healthy' as const,
-  }));
 }
 
 // ---------------------------------------------------------------------------
@@ -295,6 +250,7 @@ export function isFreeTierExecCtx(ctx: object | null | undefined): boolean {
 // token, upstream name in errors, status codes, or abuse.
 // ---------------------------------------------------------------------------
 
+export const FREEAI_UNAVAILABLE_CODE = 'FREEAI_UNAVAILABLE';
 export const FREE_TIER_UNAVAILABLE_MESSAGE_BN =
   '⚠️ ফ্রি সার্ভিস এখন বন্ধ আছে — কখন আবার চালু হবে তা নিশ্চিত নয়। পরে আবার দেখুন, অথবা Keys ট্যাবে নিজের API key যোগ করে চালিয়ে যান (সেই key-এর নিজের ফ্রি সীমা থাকে)।';
 
@@ -306,146 +262,3 @@ export const FREE_TIER_VERIFY_SKIPPED_NOTE_BN =
  * deploy / browser tools that are withheld from free turns). */
 export const FREE_TIER_TURN_NOTE =
   '\n\n[FREE-TIER TURN: You are running on the free tier with a reduced tool set — file read/write tools inside this session project only. There is NO compile/verify, deploy, GitHub, browser, shell, install, web fetch, Gemini image generation, video generation, or parallel-coder tool in this turn, and no background jobs. Free image via generate_image_pollinations and web_search ARE available; web_search results are plain search, not Google Search grounding — say so when it matters. Video generation is unavailable on the free tier; say so honestly instead of pretending. Build with plain files (single-file HTML/CSS/JS or the existing project files), write complete working code directly with write_to_file / replace_file_content, and finish with a summary. Do not claim the build was verified.]';
-
-// ---------------------------------------------------------------------------
-// Direct chat completion (casual free turns; the task loop goes
-// through the synthetic keys + streamOpenAICompatible instead).
-// Non-streaming, walks the static chain. R01 recipe: these are
-// reasoning models — max_tokens >= 8000 and reasoning_effort 'low',
-// else the budget is spent thinking and content comes back empty
-// with finish_reason 'length' (retry once at 16000 then).
-// ---------------------------------------------------------------------------
-
-export const FREEAI_UNAVAILABLE_CODE = 'FREEAI_UNAVAILABLE';
-
-export interface FreeAiChatResult {
-  text: string;
-  model: string;
-  usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
-}
-
-type FetchFn = typeof fetch;
-
-function contentToText(content: unknown): string {
-  if (typeof content === 'string') return content;
-  if (Array.isArray(content)) {
-    return content
-      .map((part) => {
-        if (typeof part === 'string') return part;
-        if (part && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string') {
-          return (part as { text: string }).text;
-        }
-        return '';
-      })
-      .join('');
-  }
-  return '';
-}
-
-export async function freeAiChatOnce(opts: {
-  system?: string;
-  user: string;
-  task?: FreeAiTask;
-  maxTokens?: number;
-  timeoutMs?: number;
-  env?: EnvLike;
-  fetchFn?: FetchFn;
-  signal?: AbortSignal;
-}): Promise<FreeAiChatResult> {
-  const env = opts.env ?? process.env;
-  if (!isFreeAiConfigured(env)) {
-    const err = new Error(FREE_TIER_UNAVAILABLE_MESSAGE_BN) as Error & { code: string };
-    err.code = FREEAI_UNAVAILABLE_CODE;
-    throw err;
-  }
-  const fetchFn = opts.fetchFn ?? fetch;
-  const url = freeAiChatCompletionsUrl(env);
-  const token = freeAiToken(env);
-  const timeoutMs = Math.min(Math.max(opts.timeoutMs ?? 90_000, 1), 120_000);
-  const baseMaxTokens = Math.max(8000, Math.min(16000, Math.floor(opts.maxTokens ?? 8000))); // reasoning floor
-  const messages = [
-    ...(opts.system ? [{ role: 'system', content: opts.system }] : []),
-    { role: 'user', content: opts.user },
-  ];
-
-  let lastStatus: number | null = null;
-  let lastRetryAfterSeconds: number | undefined;
-  // Overall deadline across the chain walk: a casual answer must not
-  // stack per-model timeouts into minutes (R04 awake-time budget).
-  const deadlineMs = Date.now() + timeoutMs;
-  for (const model of freeAiChain(opts.task ?? 'cheap')) {
-    if (Date.now() >= deadlineMs) break;
-    if (!isFreeAiModel(model)) continue; // allowlist is the boundary
-    for (const maxTokens of [baseMaxTokens, 16_000]) {
-      let res: Response;
-      try {
-        res = await fetchFn(url, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            model,
-            messages,
-            stream: false,
-            max_tokens: maxTokens,
-            reasoning_effort: 'low',
-          }),
-          signal: opts.signal
-            ? AbortSignal.any([opts.signal, AbortSignal.timeout(Math.max(1, deadlineMs - Date.now()))])
-            : AbortSignal.timeout(Math.max(1, deadlineMs - Date.now())),
-        });
-      } catch {
-        lastStatus = null; // network/timeout — try next model, no detail leaks
-        break;
-      }
-      if (!res.ok) {
-        lastStatus = res.status;
-        const raRaw = res.headers.get('retry-after');
-        const raNum = Number(raRaw);
-        if (Number.isFinite(raNum) && raNum > 0) lastRetryAfterSeconds = Math.ceil(raNum);
-        else if (raRaw && !Number.isNaN(Date.parse(raRaw))) {
-          lastRetryAfterSeconds = Math.max(1, Math.ceil((Date.parse(raRaw) - Date.now()) / 1000));
-        }
-        // Drain without reading into any log/error (body may echo
-        // request material). 401/403 = token problem: every model
-        // will fail the same way, so stop walking the chain.
-        await cancelResponseBody(res);
-        if (res.status === 401 || res.status === 403) {
-          const err = new Error(FREE_TIER_UNAVAILABLE_MESSAGE_BN) as Error & { code: string; status: number };
-          err.code = FREEAI_UNAVAILABLE_CODE;
-          err.status = res.status;
-          throw err;
-        }
-        break; // next model
-      }
-      const data: unknown = await readCappedJson(res);
-      const choice = (data as { choices?: Array<{ message?: { content?: unknown }; finish_reason?: unknown }> } | null)
-        ?.choices?.[0];
-      const text = contentToText(choice?.message?.content);
-      if (!text.trim()) {
-        // Reasoning budget ate the reply (R01): one retry at 16000,
-        // then move to the next model.
-        if (choice?.finish_reason === 'length' && maxTokens < 16_000) continue;
-        break;
-      }
-      const usageRaw = (data as { usage?: { prompt_tokens?: unknown; completion_tokens?: unknown; total_tokens?: unknown } } | null)?.usage;
-      const usage = usageRaw && typeof usageRaw.prompt_tokens === 'number'
-        ? {
-            prompt_tokens: Math.max(0, Math.min(10_000_000, Math.floor(usageRaw.prompt_tokens) || 0)),
-            completion_tokens: typeof usageRaw.completion_tokens === 'number' ? Math.max(0, Math.min(10_000_000, Math.floor(usageRaw.completion_tokens) || 0)) : 0,
-            total_tokens: typeof usageRaw.total_tokens === 'number'
-              ? Math.max(0, Math.min(20_000_000, Math.floor(usageRaw.total_tokens) || 0))
-              : Math.max(0, Math.floor(usageRaw.prompt_tokens) || 0),
-          }
-        : undefined;
-      return { text, model, ...(usage ? { usage } : {}) };
-    }
-  }
-  const err = new Error(FREE_TIER_UNAVAILABLE_MESSAGE_BN) as Error & { code: string; status?: number; retryAfterSeconds?: number };
-  err.code = FREEAI_UNAVAILABLE_CODE;
-  if (lastStatus !== null) err.status = lastStatus;
-  if (lastRetryAfterSeconds !== undefined) err.retryAfterSeconds = lastRetryAfterSeconds;
-  throw err;
-}

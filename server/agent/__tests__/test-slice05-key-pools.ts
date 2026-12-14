@@ -936,9 +936,9 @@ try {
 
   await check('L2+M4 source pins: dashboard load and transcribe use owner namespaces + reserve', async () => {
     const keysSrc = await fs.readFile(path.join(WORKTREE_ROOT, 'server', 'router', 'keys.ts'), 'utf-8');
-    assert.ok(keysSrc.includes('setProjectId(k.provider, k.key, k.projectId, k.googleSub ?? undefined)'),
+    assert.ok(keysSrc.includes('setProjectId(k.provider, k.key, k.projectId, keyStateOwnerFor(k))'),
       'doLoadKeys must push project labels in the key owner namespace');
-    assert.ok(keysSrc.includes('persistedOverlay(k.provider, k.key, { cooldownUntil: 0, uses: 0, invalid: false }, k.googleSub ?? undefined)'),
+    assert.ok(keysSrc.includes('persistedOverlay(k.provider, k.key, { cooldownUntil: 0, uses: 0, invalid: false }, keyStateOwnerFor(k))'),
       'doLoadKeys overlay must read the key owner namespace');
     const serverSrc = await fs.readFile(path.join(WORKTREE_ROOT, 'server.ts'), 'utf-8');
     const transcribe = serverSrc.slice(serverSrc.indexOf("/api/voice/transcribe"));

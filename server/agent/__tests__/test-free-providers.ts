@@ -99,7 +99,7 @@ await check('registry valid: 24 lanes, spec fields, env names exact', () => {
   for (const id of ['nscale', 'novita', 'publicai', 'inferencenet', 'bytez', 'morph', 'longcat']) {
     assert.equal(fp.freeProviderById(id)?.freeKind, 'starter', id);
   }
-  for (const id of ['xkiro', 'nara', 'tokenharbor']) {
+  for (const id of ['xkiro', 'nara', 'tokenharbor', 'agnes']) {
     const lane = fp.freeProviderById(id);
     assert.equal(lane?.cautionLabel, true, id);
     assert.ok((lane?.priority ?? 0) > 60, `${id} behind Kilo`);
@@ -216,7 +216,7 @@ await check('coding entries: native only, lane priority, Kilo last+labelled, fal
   const laneOf = (id: string) => fp.freeProviderIdForKeyId(id);
   // Round-robin by lane priority: first entries are each lane's head.
   assert.deepEqual(keys.slice(0, 6).map((k) => laneOf(k.id)),
-    ['zai', 'freeai', 'agnes', 'requesty', 'cloudflare', 'kilo']);
+    ['zai', 'freeai', 'requesty', 'cloudflare', 'kilo', 'agnes']);
   for (const k of keys) {
     assert.equal(k.provider, 'custom');
     assert.ok(fp.isFreeTierKeyId(k.id), k.id);

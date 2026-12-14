@@ -23,10 +23,10 @@ await fs.promises.mkdir(path.join(tmpDir, 'projects'), { recursive: true });
 process.chdir(tmpDir);
 
 const {
-  isFreeAiConfigured, buildFreeAiKeyConfigs, freeAiChain, isFreeAiModel,
-  evaluateFreeTierEligibility, isFreeTierToolAllowed, freeAiChatOnce,
+  isFreeAiConfigured, freeAiChain, isFreeAiModel,
+  evaluateFreeTierEligibility, isFreeTierToolAllowed,
   markFreeTierExecCtx, isFreeTierExecCtx,
-  FREEAI_CODING_CHAIN, FREEAI_CHEAP_CHAIN, FREEAI_UNAVAILABLE_CODE,
+  FREEAI_CODING_CHAIN, FREEAI_CHEAP_CHAIN,
 } = await import('../freeAi.ts');
 const caps = await import('../freeTierCaps.ts');
 
@@ -43,13 +43,11 @@ const TOKEN_ENV = { FREEAI_API_TOKEN: 'test-token-not-real' };
 await check('token unset => not configured, no synthetic keys (old NO_PROVIDER_KEYS path)', () => {
   assert.equal(isFreeAiConfigured({}), false);
   assert.equal(isFreeAiConfigured({ FREE_TIER_ENABLED: '1' }), false);
-  assert.deepEqual(buildFreeAiKeyConfigs('coding', {}), []);
 });
 await check('token set => configured by default; kill switch wins', () => {
   assert.equal(isFreeAiConfigured(TOKEN_ENV), true);
   for (const off of ['0', 'false', 'off', 'no', ' OFF ']) {
     assert.equal(isFreeAiConfigured({ ...TOKEN_ENV, FREE_TIER_ENABLED: off }), false, off);
-    assert.deepEqual(buildFreeAiKeyConfigs('coding', { ...TOKEN_ENV, FREE_TIER_ENABLED: off }), []);
   }
 });
 
@@ -65,19 +63,6 @@ await check('chains are static allowlist, auto first, no catalog/paid ids', () =
   assert.equal(isFreeAiModel('auto:balanced'), false);
   assert.deepEqual(freeAiChain('cheap'), [...FREEAI_CHEAP_CHAIN]);
 });
-await check('synthetic keys: one per model, custom+baseUrl, env-freeai ids, no stamps', () => {
-  const keys = buildFreeAiKeyConfigs('coding', TOKEN_ENV);
-  assert.equal(keys.length, FREEAI_CODING_CHAIN.length);
-  keys.forEach((k, i) => {
-    assert.equal(k.id, `env-freeai-${String(i + 1)}`);
-    assert.equal(k.provider, 'custom');
-    assert.equal(k.baseUrl, 'https://www.freeai.com/api/v1');
-    assert.equal(k.model, FREEAI_CODING_CHAIN[i]);
-    assert.equal(k.isActive, true);
-    assert.ok(!('googleSub' in k) && !('addedBy' in k), 'synthetic key must carry no identity stamp');
-  });
-});
-
 // --- eligibility matrix -----------------------------------------------------
 await check('eligibility matrix', () => {
   const base = {
@@ -129,83 +114,6 @@ await check('caps stub is fail-closed (S3 replaces it)', async () => {
   delete process.env.FREE_TIER_ENABLED;
 });
 
-// --- direct chat: payload recipe + failover + no fallback -------------------
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
-}
-await check('freeAiChatOnce: max_tokens clamped 1000-8000, reasoning low, freeai endpoint only', async () => {
-  const calls: Array<{ url: string; body: Record<string, unknown>; auth: string }> = [];
-  const fetchFn = (async (url: string, init: RequestInit) => {
-    calls.push({
-      url: String(url),
-      body: JSON.parse(String(init.body)) as Record<string, unknown>,
-      auth: String((init.headers as Record<string, string>).Authorization || ''),
-    });
-    return jsonResponse({
-      choices: [{ message: { content: 'হ্যালো!' }, finish_reason: 'stop' }],
-      usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
-    });
-  }) as typeof fetch;
-  const out = await freeAiChatOnce({ user: 'hi', maxTokens: 800, env: TOKEN_ENV, fetchFn });
-  assert.equal(out.text, 'হ্যালো!');
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].url, 'https://www.freeai.com/api/v1/chat/completions');
-  assert.equal(calls[0].body.model, 'auto/chat:free');
-  assert.ok(Number(calls[0].body.max_tokens) >= 1000 && Number(calls[0].body.max_tokens) <= 8000);
-  assert.equal(calls[0].body.reasoning_effort, 'low');
-  assert.ok(calls[0].auth.startsWith('Bearer '));
-});
-await check('freeAiChatOnce: empty+length retries once at 16000', async () => {
-  const seen: number[] = [];
-  const fetchFn = (async (_url: string, init: RequestInit) => {
-    const body = JSON.parse(String(init.body)) as Record<string, unknown>;
-    seen.push(Number(body.max_tokens));
-    return seen.length === 1
-      ? jsonResponse({ choices: [{ message: { content: '' }, finish_reason: 'length' }] })
-      : jsonResponse({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] });
-  }) as typeof fetch;
-  const out = await freeAiChatOnce({ user: 'hi', env: TOKEN_ENV, fetchFn });
-  assert.equal(out.text, 'ok');
-  assert.deepEqual(seen, [8000, 16000]); // reasoning floor 8000
-});
-await check('freeAiChatOnce: 401 stops chain, coded Bengali error, token never in message', async () => {
-  let calls = 0;
-  const fetchFn = (async () => { calls += 1; return jsonResponse({ error: { message: 'bad token test-token-not-real' } }, 401); }) as typeof fetch;
-  await assert.rejects(
-    freeAiChatOnce({ user: 'hi', env: TOKEN_ENV, fetchFn }),
-    (err: unknown) => {
-      const e = err as Error & { code?: string };
-      assert.equal(e.code, FREEAI_UNAVAILABLE_CODE);
-      assert.ok(!e.message.includes('test-token-not-real'), 'token leaked into error');
-      assert.ok(/[\u0980-\u09FF]/.test(e.message), 'error is Bengali-first');
-      return true;
-    },
-  );
-  assert.equal(calls, 1, '401 must not walk the chain');
-});
-await check('freeAiChatOnce: 500 walks chain models, then succeeds; all-fail throws coded', async () => {
-  const models: string[] = [];
-  const fetchFn = (async (_url: string, init: RequestInit) => {
-    const body = JSON.parse(String(init.body)) as Record<string, unknown>;
-    models.push(String(body.model));
-    return models.length < 3
-      ? jsonResponse({ error: { message: 'busy' } }, 503)
-      : jsonResponse({ choices: [{ message: { content: 'done' }, finish_reason: 'stop' }] });
-  }) as typeof fetch;
-  const out = await freeAiChatOnce({ user: 'hi', env: TOKEN_ENV, fetchFn });
-  assert.equal(out.text, 'done');
-  assert.deepEqual(models, [...FREEAI_CHEAP_CHAIN]);
-  const failFn = (async () => jsonResponse({ error: { message: 'down' } }, 500)) as typeof fetch;
-  await assert.rejects(
-    freeAiChatOnce({ user: 'hi', env: TOKEN_ENV, fetchFn: failFn }),
-    (err: unknown) => (err as { code?: string }).code === FREEAI_UNAVAILABLE_CODE,
-  );
-  await assert.rejects(
-    freeAiChatOnce({ user: 'hi', env: {}, fetchFn: failFn }),
-    (err: unknown) => (err as { code?: string }).code === FREEAI_UNAVAILABLE_CODE,
-  );
-});
-
 // --- orchestrator seam (source wiring + live loop with stubbed fetch) -------
 const orchSrc = fs.readFileSync(new URL('../apiOrchestrator.ts', import.meta.url), 'utf8');
 await check('orchestrator wiring: seam, no-fallback guards, model pin', () => {
@@ -235,7 +143,7 @@ await check('stream loop on free key: tools filtered, payload floored, no MCP', 
     return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
   }) as typeof fetch;
   try {
-    const freeKey = buildFreeAiKeyConfigs('coding', TOKEN_ENV)[0];
+    const freeKey = { id: 'env-freeai-1', provider: 'custom' as const, name: 'FreeAI free tier', apiKey: 'test-token-not-real', model: FREEAI_CODING_CHAIN[0], baseUrl: 'https://www.freeai.com/api/v1', isActive: true, rpmLimit: 30, status: 'healthy' as const };
     const execCtx: Record<string, unknown> = { sessionId: 'freeai-s1-test', pairingId: 'a'.repeat(32) };
     markFreeTierExecCtx(execCtx);
     assert.ok(isFreeTierExecCtx(execCtx));

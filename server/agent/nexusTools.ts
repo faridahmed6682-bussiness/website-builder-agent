@@ -1069,7 +1069,7 @@ export const nexusTools: FunctionDeclaration[] = [
   },
   {
     name: 'web_search',
-    description: 'Live web search — searches the web (worker multi-provider chain, then SearXNG, DuckDuckGo, Wikipedia) and returns results with source URLs. Answer FROM these results, never from memory when results exist, and list the source URLs under a Sources: line. If it returns no results, say so honestly instead of inventing an answer.',
+    description: 'Live web search — searches the web (multi-provider chain where available, then SearXNG, DuckDuckGo, Wikipedia; free turns skip the worker leg and results are not Google grounding) and returns results with source URLs. Answer FROM these results, never from memory when results exist, and list the source URLs under a Sources: line. If it returns no results, say so honestly instead of inventing an answer.',
     parameters: { type: Type.OBJECT, properties: { query: S('Search query.') }, required: ['query'] },
   },
   {

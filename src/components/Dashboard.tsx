@@ -1101,7 +1101,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                   "nothing works". Hidden for the admin/owner, once
                   own keys exist, and when the server says the tier
                   is closed. */}
-              {keysLoaded && ownPoolKeys(keys).length === 0 && googleAuth?.user?.role !== 'admin'
+              {keysLoaded && (ownPoolKeys(keys).length === 0 || ownPoolKeys(keys).every((k) => k.status !== 'live')) && googleAuth?.user?.role !== 'admin'
                 && freeTierStatus?.available === true && (
                 <p className="text-[11px] text-emerald-200/90 bg-emerald-500/10 border border-emerald-500/30 rounded-lg px-3 py-2 mb-3 leading-relaxed">
                   <span className="font-bold">{freeTierBannerCopy(freeTierStatus ?? null, Boolean(googleAuth?.user)).title} — </span>
@@ -1110,7 +1110,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
               )}
               {googleAuth?.user && googleAuth.user.role !== 'admin'
                 && keysLoaded && ownPoolKeys(keys).length > 0
-                && freeTierStatus?.available === true && (
+                && (freeTierStatus?.available === true || useFreeLanes) && (
                 <div className="flex items-start justify-between gap-3 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 mb-3">
                   <p className="text-[11px] text-emerald-100/90 leading-relaxed">
                     <span className="font-bold">ফ্রি সার্ভিস ব্যবহার করুন</span> — চালু করলে চ্যাট ও ওয়েবসাইট

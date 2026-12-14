@@ -821,7 +821,7 @@ export default function App() {
       timer = setTimeout(() => {
         if (document.visibilityState === 'visible') refreshFreeTierStatus();
         schedule();
-      }, 600_000 + Math.floor(Math.random() * 60_000));
+      }, 120_000 + Math.floor(Math.random() * 30_000));
     };
     schedule();
     const onVisible = () => { if (document.visibilityState === 'visible') refreshFreeTierStatus(); };
@@ -4166,6 +4166,7 @@ export default function App() {
     authLoading: googleAuth.loading,
     role: googleAuth.user?.role ?? null,
     activeKeysCount,
+    usableKeysCount: activeKeysCount,
     keysCountKnown,
     serverAvailable: freeTierStatus ? freeTierStatus.available : null,
   }) ? (

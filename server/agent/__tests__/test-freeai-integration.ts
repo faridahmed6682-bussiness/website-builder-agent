@@ -24,7 +24,8 @@ import {
   resetFreeTierCapsForTests,
   FREE_TIER_MESSAGES,
 } from '../freeTierCaps.ts';
-import { evaluateFreeTierEligibility, freeAiChatOnce, FREEAI_UNAVAILABLE_CODE } from '../freeAi.ts';
+import { evaluateFreeTierEligibility } from '../freeAi.ts';
+import { freeProviderChatOnce, FREE_TIER_UNAVAILABLE_CODE, resetFreeProvidersForTests } from '../freeProviders.ts';
 import { FREE_TIER_CODES, parseFreeTierStatus, parseFreeTierErrorFields } from '../../../src/lib/freeTier.ts';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
@@ -219,9 +220,10 @@ await check('FreeAI failure throws the unavailable code and only ever calls Free
     urls.push(String(url));
     return new Response('nope', { status: 503 });
   }) as typeof fetch;
+  resetFreeProvidersForTests();
   await assert.rejects(
-    freeAiChatOnce({ user: 'hi', env: { FREEAI_API_TOKEN: 'test-token-not-a-secret' }, fetchFn }),
-    (err: unknown) => (err as { code?: string }).code === FREEAI_UNAVAILABLE_CODE,
+    freeProviderChatOnce({ user: 'hi', env: { FREEAI_API_TOKEN: 'test-token-not-a-secret', FREE_PROVIDER_KILO_ENABLED: 'false', FREE_PROVIDER_UNCLOSEAI_ENABLED: 'false', FREE_PROVIDER_POLLINATIONS_ENABLED: 'false', FREE_PROVIDER_AIHORDE_ENABLED: 'false' }, fetchFn }),
+    (err: unknown) => (err as { code?: string }).code === FREE_TIER_UNAVAILABLE_CODE,
   );
   assert.ok(urls.length > 0);
   assert.ok(urls.every((u) => u.startsWith('https://www.freeai.com/api/v1/')), urls.join(','));
