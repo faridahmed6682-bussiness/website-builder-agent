@@ -485,10 +485,15 @@ export function findUnassignedScaffoldFiles(planText: string, parts: BuildPart[]
     const re = new RegExp(`(?:^|[^A-Za-z0-9_./-])((?:projects\\/[A-Za-z0-9_-]+\\/)?${escaped})(?![A-Za-z0-9_.-])`, 'g');
     let m: RegExpExecArray | null;
     while ((m = re.exec(planText))) {
+      // C18-L8: a foreign session's projects/<other>/… mention is not
+      // this session's unassigned file; preserve the plan's casing in
+      // the returned target (dedupe stays on the lowercased key).
+      const prefixed = /^projects\/([^/]+)\//.exec(m[1]);
+      if (prefixed && (!sessionId || prefixed[1] !== projectDirStem(sessionId))) continue;
       const target = sessionTargetKey(m[1], sessionId);
       if (assigned.has(target) || seen.has(target)) continue;
       seen.add(target);
-      found.push(target);
+      found.push(sessionFileTarget(m[1], sessionId));
     }
   }
   return found;
@@ -581,7 +586,26 @@ export function splitPlanIntoParts(planText: string, maxParts: number = PARALLEL
     }
     if (shared.length && chunked.length > 0) {
       const homeIdx = Math.max(0, chunked.findIndex((p) => p.files.some((f) => /(^|\/)index\.html$/i.test(f))));
-      shared.forEach((f) => chunked[homeIdx].files.push(f)); // M30: shared assets ride with index.html
+      // C18-L1: shared assets ride with index.html only up to the fair
+      // part size — 2 rest files + 20 shared assets used to make one
+      // 21-file part. Overflow deals round-robin to the other parts.
+      const fairSize = Math.ceil((rest.length + shared.length) / chunked.length);
+      // M30: home always has room for the shared js+css pair.
+      const homeCap = Math.max(fairSize, chunked[homeIdx].files.length + 2);
+      const capFor = (idx: number): number => idx === homeIdx ? homeCap : fairSize;
+      let dealIdx = homeIdx;
+      // M30 cohesion first: shared .js/.css ride with index.html
+      // before other shared assets fill the fair size.
+      const orderedShared = [...shared].sort((a, b) =>
+        Number(/\.(?:js|css)$/i.test(b)) - Number(/\.(?:js|css)$/i.test(a)));
+      for (const f of orderedShared) {
+        let guard = 0;
+        while (chunked[dealIdx].files.length >= capFor(dealIdx) && guard++ < chunked.length) {
+          dealIdx = (dealIdx + 1) % chunked.length;
+        }
+        chunked[dealIdx].files.push(f);
+        if (chunked[dealIdx].files.length >= capFor(dealIdx)) dealIdx = (dealIdx + 1) % chunked.length;
+      }
       for (const part of chunked) part.title = `Part ${String(chunked.indexOf(part) + 1)}: ${part.files.join(', ')}`;
     }
     return chunked;
@@ -625,7 +649,7 @@ export function splitPlanIntoParts(planText: string, maxParts: number = PARALLEL
   // huge missing-file union part) — waves reuse keys.
   const sizes = deduped.map((p) => p.files.length);
   const skew = Math.max(...sizes) - Math.min(...sizes);
-  if (deduped.length >= 3 && Math.max(...sizes) >= 6 && skew >= 3) return balanceParts(deduped, deduped.length, true); // 2-part scaffold plans keep part identity (BVF-1)
+  if ((deduped.length >= 3 && Math.max(...sizes) >= 6 && skew >= 3) || (deduped.length === 2 && Math.max(...sizes) >= 8 && skew >= 3)) return balanceParts(deduped, deduped.length, true); // C18-L1: 2-part 10/1 rebalances; 6-file scaffold part keeps identity (BVF-1)
   return deduped;
 }
 
@@ -671,13 +695,17 @@ export async function assignDistinctKeys(partCount: number, holder: string = par
   const geminiList = await listOrEmpty('gemini');
   const assigned: RouterKey[] = [];
   const seen = new Set<string>();
+  // C18-L4: dedupe by key VALUE fingerprint, not id — the same key as
+  // env + pool entries (different ids) must never go to two coders.
+  const seenFingerprints = new Set<string>();
   const usedGroups = new Set<string>();
   const usedUnits = new Set<string>();
 
   while (assigned.length < partCount) {
-    const chosen = await pickLeasableKey(geminiList, 'gemini', seen, usedUnits, holder, usedGroups);
+    const chosen = await pickLeasableKey(geminiList, 'gemini', seen, usedUnits, holder, usedGroups, seenFingerprints);
     if (chosen) {
       seen.add(chosen.id);
+      seenFingerprints.add(keyFingerprint(chosen.key));
       usedGroups.add(routerKeyGroup(chosen));
       usedUnits.add(routerKeyUnit(chosen));
       assigned.push(chosen);
@@ -686,7 +714,11 @@ export async function assignDistinctKeys(partCount: number, holder: string = par
     }
   }
 
-  if (assigned.length > 0) {
+  // C18-L2: exactly one Gemini key + other providers supplements to the
+  // parallel minimum (2) instead of silently staying serial. With >=2
+  // Gemini keys, waves reuse them — non-Gemini keys are never taken
+  // while Gemini keys can carry the run (standing Gemini-first rule).
+  if (assigned.length >= 2 || assigned.length >= partCount) {
     return assigned;
   }
   // B18-M9: Antigravity leases Gemini only — never assign Groq/
@@ -699,11 +731,12 @@ export async function assignDistinctKeys(partCount: number, holder: string = par
   // Fallback ONLY when zero Gemini keys are available: Groq first, then OpenRouter.
   let fallbackProviderUsed: string | null = null;
   const fallbackProviders: RouterProvider[] = ['groq', 'openrouter'];
+  const fallbackTarget = assigned.length === 1 ? Math.min(partCount, 2) : partCount;
   for (const provider of fallbackProviders) {
-    if (assigned.length >= partCount) break;
+    if (assigned.length >= fallbackTarget) break;
     const list = await listOrEmpty(provider);
-    while (assigned.length < partCount) {
-      const chosen = await pickLeasableKey(list, provider, seen, usedUnits, holder, usedGroups);
+    while (assigned.length < fallbackTarget) {
+      const chosen = await pickLeasableKey(list, provider, seen, usedUnits, holder, usedGroups, seenFingerprints);
       if (chosen) {
         // PAR-L1: the fallback provider is recorded ONLY when a key is
         // actually leased. A non-empty list whose keys are all unleasable
@@ -712,6 +745,7 @@ export async function assignDistinctKeys(partCount: number, holder: string = par
         // the key that actually leased came from openrouter.
         if (!fallbackProviderUsed) fallbackProviderUsed = provider;
         seen.add(chosen.id);
+        seenFingerprints.add(keyFingerprint(chosen.key));
         usedGroups.add(routerKeyGroup(chosen));
         assigned.push(chosen);
       } else {
@@ -750,13 +784,14 @@ async function pickLeasableKey(
   usedUnits: Set<string>,
   holder: string,
   usedGroups: Set<string> = new Set(),
+  seenFingerprints: Set<string> = new Set(),
 ): Promise<RouterKey | undefined> {
   const freshGroupAndUnit: RouterKey[] = [];
   const freshGroupOnly: RouterKey[] = [];
   const sameGroupFreshUnit: RouterKey[] = [];
   const fallbackSameBoth: RouterKey[] = [];
   for (const k of list) {
-    if (seen.has(k.id)) continue;
+    if (seen.has(k.id) || seenFingerprints.has(keyFingerprint(k.key))) continue; // C18-L4
     const freshGroup = !usedGroups.has(routerKeyGroup(k));
     const freshUnit = provider !== 'gemini' || !usedUnits.has(routerKeyUnit(k));
     if (freshGroup && freshUnit) freshGroupAndUnit.push(k);
@@ -847,6 +882,8 @@ export type CoderFn = (opts: {
    */
   keyId?: string;
   provider?: string;
+  /** C18-L8: group of the key actually used (name only). */
+  groupName?: string;
 }>;
 
 /** Coder engine for a parallel build: plain chat coders on the coding
@@ -1008,9 +1045,13 @@ export async function assignSpareKeys(
   // 2026-12-06: the caller's Firebase uid — without it listRouterKeys
   // never reads the Firestore pool and spares are always empty.
   googleSub?: string | null,
+  // C18-L4: fingerprints of assigned/supplied keys — a spare must never
+  // be the same key VALUE as an assigned key under a different id.
+  excludeFingerprints: Set<string> = new Set(),
 ): Promise<RouterKey[]> {
   const spares: RouterKey[] = [];
   const pickedIds = new Set<string>(excludeIds);
+  const pickedFingerprints = new Set<string>(excludeFingerprints);
   const pickedGroups = new Set<string>();
   const providers: RouterProvider[] = ['gemini', 'groq', 'openrouter'];
   // F11: same per-provider isolation as assignDistinctKeys — a pool READ
@@ -1036,7 +1077,7 @@ export async function assignSpareKeys(
       const freshAmongSpares: RouterKey[] = [];
       const lastResort: RouterKey[] = [];
       for (const k of list) {
-        if (pickedIds.has(k.id)) continue;
+        if (pickedIds.has(k.id) || pickedFingerprints.has(keyFingerprint(k.key))) continue; // C18-L4
         const g = routerKeyGroup(k);
         const notFailedGroup = !excludeGroups.has(g);
         const notPickedGroup = !pickedGroups.has(g);
@@ -1055,6 +1096,7 @@ export async function assignSpareKeys(
       }
       if (!chosen) break;
       pickedIds.add(chosen.id);
+      pickedFingerprints.add(keyFingerprint(chosen.key));
       pickedGroups.add(routerKeyGroup(chosen));
       spares.push(chosen);
     }
@@ -1098,6 +1140,19 @@ function resolveAllowedPath(raw: string, allowedFiles: string[]): string | null 
   if (!f) return null;
   const lower = f.toLowerCase();
   for (const a of allowedFiles) if (a.toLowerCase() === lower) return a;
+  // C18-H1: prompt files are session-prefixed, merge parses against bare
+  // part files — resolve by path suffix (either direction) before the
+  // basename fallback, or duplicate basenames both resolve to null and
+  // the retry fails identically. Longest suffix wins; tie = ambiguous.
+  const suffixHits = allowedFiles.filter((a) => {
+    const al = a.toLowerCase();
+    return lower.endsWith(`/${al}`) || al.endsWith(`/${lower}`);
+  });
+  if (suffixHits.length > 0) {
+    suffixHits.sort((x, y) => y.length - x.length);
+    if (suffixHits.length === 1 || suffixHits[0].length > suffixHits[1].length) return suffixHits[0];
+    return null;
+  }
   const base = lower.split('/').pop() || lower;
   const hits = allowedFiles.filter((a) => (a.toLowerCase().split('/').pop() || a.toLowerCase()) === base);
   return hits.length === 1 ? hits[0] : null;
@@ -1280,7 +1335,16 @@ export function parseCoderOutput(text: string, allowedFiles: string[]): Map<stri
     // L32: scan back up to ~3 non-empty lines for the attribution — a
     // `File: x` line two lines above the fence (blank line + prose in
     // between) used to be missed by the single-line lookup.
-    const beforeLines = t.slice(0, fence.start).split('\n').filter((l) => l.trim()).slice(-3).reverse();
+    // C18-L6: binary-search the precomputed line offsets instead of
+    // copying/splitting the whole prefix per fence (O(n^2) on large
+    // coder output inside the merge).
+    let lo = 0;
+    let hi = lineOffsets.length - 1;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (lineOffsets[mid] <= fence.start) lo = mid; else hi = mid - 1;
+    }
+    const beforeLines = lines.slice(0, lo + 1).filter((l) => l.trim()).slice(-3).reverse();
     if (!file) {
       for (const before of beforeLines) {
         const cleaned = before.trim().replace(/^#{1,6}\s*/, '').replace(/^\*{1,2}|\*{1,2}$/g, '').replace(/^File\s*:\s*/i, '').trim();
@@ -1442,13 +1506,22 @@ export async function runParallelCoders(opts: {
   // R2-P2-S02-L3: keys handed in beyond the part count are excess —
   // released below instead of leaking to the lease TTL.
   const excessKeys = opts.keys.slice(keys.length);
-  const suppliedSpares = opts.spareKeys ?? [];
+  // C18-L4: caller-supplied spares deduped by fingerprint against the
+  // assigned keys and each other — a duplicate value is not a spare.
+  const suppliedSpares = (opts.spareKeys ?? []).filter((k, idx, arr) =>
+    !keys.some((a) => keyFingerprint(a.key) === keyFingerprint(k.key)) &&
+    arr.findIndex((x) => keyFingerprint(x.key) === keyFingerprint(k.key)) === idx);
   // B18-M8: a throwing cancellation callback must never crash a timer
   // or fail the turn — treat a throw as not-cancelled consistently.
   const safeIsCancelled = (): boolean => {
     try { return opts.isCancelled?.() ?? false; } catch { return false; }
   };
   const leaseHolder = opts.leaseHolder ?? parallelBuildLeaseHolder(opts.sessionId);
+  // C18-L9: a throwing sendEvent must degrade, never fail the turn
+  // (mirrors emitCoderStep's never-throw contract).
+  const safeSendEvent = (data: Record<string, unknown>): void => {
+    try { opts.sendEvent?.(data); } catch { /* UI callback fault */ }
+  };
   /** The key a part runs on: rotation over the handed keys, so parts
    * beyond the key count reuse keys in later waves (M3). */
   const keyForPart = (i: number): RouterKey => keys[i % keys.length];
@@ -1490,15 +1563,10 @@ export async function runParallelCoders(opts: {
   // "parallel" run that never launched, and a run cancelled between key
   // assignment and entry. R2-P2-S02-L8: a throwing event callback must
   // not leak the handed leases.
-  try {
-    opts.sendEvent?.({
-      type: 'action',
-      action: `⚡ Launching ${String(n)} parallel coders across ${String(parts.reduce((sum, p) => sum + p.files.length, 0))} files...`,
-    });
-  } catch (err) {
-    await releaseHandedKeys();
-    throw err;
-  }
+  safeSendEvent({
+    type: 'action',
+    action: `⚡ Launching ${String(n)} parallel coders across ${String(parts.reduce((sum, p) => sum + p.files.length, 0))} files...`,
+  });
 
   // Phase 6: lease each coder's key for this run under one holder, so no
   // other parallel run shares a key while these coders are live.
@@ -1529,7 +1597,7 @@ export async function runParallelCoders(opts: {
   let lastLeaseRefreshAt = 0;
   const refreshLeases = async (list?: RouterKey[], force = false): Promise<void> => {
     // B18-L10: skip sequential disk I/O while leases are far from TTL.
-    if (!force && !list && Date.now() - lastLeaseRefreshAt < KEY_LEASE_TTL_MS / 2) return; // timer only; wave refresh is explicit, before reserving
+    if (!force && Date.now() - lastLeaseRefreshAt < KEY_LEASE_TTL_MS / 2) return; // C18-L3: explicit wave lists honour the TTL/2 skip too
     lastLeaseRefreshAt = Date.now();
     const targets = list ?? [...keys, ...leasedKeys, ...suppliedSpares];
     const seen = new Set<string>();
@@ -1611,6 +1679,21 @@ export async function runParallelCoders(opts: {
     // per-part title is added by coderUserPrompt's YOUR PART tail, not
     // by the slice.
     const sliceContracts = opts.planText ? extractFileContracts(opts.planText) : null;
+    // C18-L8: contract keys may be session-prefixed while part files are
+    // bare (or vice versa / case variants) — resolve by target, not by
+    // exact plan spelling only.
+    const contractFor = (f: string): string | undefined => {
+      if (!sliceContracts) return undefined;
+      const direct = sliceContracts.get(f) ?? sliceContracts.get(sessionTargetFile(f));
+      if (direct) return direct;
+      const stripped = f.replace(/^projects\/[^/]+\//, '');
+      const target = sessionTargetFile(f).toLowerCase();
+      for (const [k, v] of sliceContracts) {
+        if (k.replace(/^projects\/[^/]+\//, '').toLowerCase() === stripped.toLowerCase()) return v;
+        if (sessionTargetFile(k).toLowerCase() === target) return v;
+      }
+      return undefined;
+    };
     const partArchitectures = parts.map((part) => {
       const base = opts.architecture?.trim()
         ? opts.architecture
@@ -1619,7 +1702,7 @@ export async function runParallelCoders(opts: {
           : opts.architecture;
       if (!sliceContracts || !base) return base;
       const contractLines = part.files.map((f) => {
-        const c = sliceContracts.get(f);
+        const c = contractFor(f);
         return c ? `- ${f}: ${c}` : null;
       }).filter((x): x is string => !!x);
       return contractLines.length
@@ -1691,7 +1774,7 @@ export async function runParallelCoders(opts: {
       const states = perFileStateByPart[i];
       return part.files.map((f) => {
         const st = states.get(f);
-        const contract = sliceContracts?.get(f);
+        const contract = contractFor(f);
         const what = contract ? ` — ${contract}` : '';
         if (st?.status === 'done') {
           const lines = st.lines !== undefined ? ` (${String(st.lines)} lines)` : '';
@@ -1981,15 +2064,22 @@ export async function runParallelCoders(opts: {
       const parsed = new Map<string, string>();
       if (structuredFiles?.length) {
         for (const sf of structuredFiles) {
-          if (typeof sf.content !== 'string' || !sf.content) continue;
+          // C18-M4: an explicit empty structured file is a written
+          // empty placeholder (mirrors the explicit-empty FILE block).
+          if (typeof sf.content !== 'string') continue;
           const r = resolveAllowedPath(sf.rel, files);
           if (!r) continue;
           const prev = parsed.get(r);
           if (prev === undefined || sf.content.length > prev.length) parsed.set(r, sf.content);
         }
       }
-      if (parsed.size === 0) {
-        for (const [k, v] of parseCoderOutput(safeText, files)) parsed.set(k, v);
+      // C18-M4: partial structured hits must not block the text parse
+      // for the files they do not cover.
+      const uncovered = files.filter((f) => !parsed.has(f));
+      if (uncovered.length > 0) {
+        for (const [k, v] of parseCoderOutput(safeText, uncovered)) {
+          if (!parsed.has(k)) parsed.set(k, v);
+        }
       }
       const aiderByFile = new Map<string, AiderEdit[]>();
       for (const e of parseAiderEdits(safeText, files)) {
@@ -2054,7 +2144,7 @@ export async function runParallelCoders(opts: {
               const viewed = await executeServerTool(
                 'view_file',
                 { AbsolutePath: sessionTargetFile(f), EndLine: AIDER_MERGE_VIEW_END_LINE },
-                (a) => opts.sendEvent?.({ type: 'action', action: a }),
+                (a) => safeSendEvent({ type: 'action', action: a }),
                 opts.execCtx,
               );
               if (typeof viewed === 'string' && /\[\.\.\. \d+ more lines/.test(viewed)) {
@@ -2121,7 +2211,7 @@ export async function runParallelCoders(opts: {
           const res = await executeServerTool(
             'write_to_file',
             { TargetFile: sessionTargetFile(f), CodeContent: content, Overwrite: true },
-            (a) => opts.sendEvent?.({ type: 'action', action: a }),
+            (a) => safeSendEvent({ type: 'action', action: a }),
             opts.execCtx,
           );
           const resObj = isRecord(res) ? res : null;
@@ -2162,7 +2252,7 @@ export async function runParallelCoders(opts: {
         }
       }
       const wroteCount = writtenSet.size - writtenBefore;
-      const activeGroupName = groupNameOverride ?? keyForPart(i)?.group;
+      const activeGroupName = groupNameOverride === '' ? undefined : (groupNameOverride ?? keyForPart(i)?.group);
       emitCoderStep(
         i,
         wroteAny
@@ -2181,6 +2271,7 @@ export async function runParallelCoders(opts: {
       usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number };
       keyId?: string;
       provider?: string;
+      groupName?: string;
       files?: Array<{ rel: string; content: string }>;
       userPrompt: string;
       startedAt: number;
@@ -2227,7 +2318,10 @@ export async function runParallelCoders(opts: {
         cachedTokens: v.usage?.cached_tokens,
         estimated: !v.usage,
         keyName: v.keyId ?? keyForPart(i).id,
-        ...(keyForPart(i).group ? { groupName: keyForPart(i).group } : {}),
+        // C18-L8: group of the key ACTUALLY used; when a fallback key
+        // ran without reporting its group, omit rather than mislabel.
+        ...((v.groupName ?? (!v.keyId || v.keyId === keyForPart(i).id ? keyForPart(i).group : undefined))
+          ? { groupName: v.groupName ?? keyForPart(i).group } : {}),
       };
     };
     const dropFullText = (i: number): void => {
@@ -2261,11 +2355,18 @@ export async function runParallelCoders(opts: {
           mergeDoneResolvers[i] = resolve;
         }),
     );
-    let mergeChain: Promise<void> = Promise.resolve();
-    const withMergeLock = <T>(fn: () => Promise<T>): Promise<T> => {
-      const next = mergeChain.then(fn, fn);
-      mergeChain = next.then(() => undefined, () => undefined);
-      return next;
+    // C18-L5: no global merge lock — overlap deps already order the
+    // parts that share a target; disjoint parts merge concurrently.
+    // A finished coder also releases its wave slot before merging
+    // (releaseWaveSlotFor below), so merge waits never hold memory
+    // reservations hostage.
+    let waveSlotsRemaining = 0;
+    const waveSlotReleasedFor = new Set<number>();
+    const releaseWaveSlotFor = (i: number): void => {
+      if (waveSlotReleasedFor.has(i) || waveSlotsRemaining <= 0) return;
+      waveSlotReleasedFor.add(i);
+      waveSlotsRemaining -= 1;
+      releaseWaveSlots(1);
     };
 
     const readExistingSeeds = (files: string[]): Promise<ExistingFileSeed[]> =>
@@ -2329,7 +2430,8 @@ export async function runParallelCoders(opts: {
           if (overlapDeps[i].length > 0) {
             await Promise.all(overlapDeps[i].map((j) => mergeDonePromises[j]));
           }
-          await withMergeLock(async () => {
+          releaseWaveSlotFor(i); // C18-L5: slot freed before merge
+          await (async () => {
             const key = keyForPart(i);
             const item = settled[i];
             const fulfilled = item.status === 'fulfilled' ? item.value : null;
@@ -2339,7 +2441,8 @@ export async function runParallelCoders(opts: {
               files: part.files,
               keyId: fulfilled?.keyId ?? key.id,
               provider: fulfilled?.provider ?? key.provider,
-              ...(key.group ? { groupName: key.group } : {}),
+              ...((fulfilled?.groupName ?? (!fulfilled?.keyId || fulfilled.keyId === key.id ? key.group : undefined))
+                ? { groupName: fulfilled?.groupName ?? key.group } : {}),
               model: fulfilled ? fulfilled.model : 'unknown',
               status: 'failed',
               durationMs,
@@ -2396,14 +2499,14 @@ export async function runParallelCoders(opts: {
                 withGroup(`Coder call failed: ${reasonMsg.slice(0, 200)}\n${renderCompletionOutput(i, 1)}`, key.group),
                 Math.max(0.1, durationMs / 1000),
               );
-              opts.sendEvent?.({
+              safeSendEvent({
                 type: 'action',
                 action: `⚠️ Parallel coder ${String(i + 1)}/${String(n)} failed (${part.title})`,
               });
               return;
             }
             const text = item.value.text;
-            const merged = await mergePart(i, text, 1, durationMs, undefined, undefined, fulfilled?.files);
+            const merged = await mergePart(i, text, 1, durationMs, undefined, fulfilled?.groupName ?? (fulfilled?.keyId && fulfilled.keyId !== key.id ? '' : undefined), fulfilled?.files);
             const wroteAny = merged.wroteAny;
             // L3: every file already written by an overlapping coder —
             // the part is done (its files are on disk), not failed.
@@ -2422,12 +2525,17 @@ export async function runParallelCoders(opts: {
               console.warn(`[parallel-build] coder ${String(i + 1)}/${String(n)} (${key.id}, ${fulfilled?.model ?? 'unknown'}) wrote nothing — ${merged.writeError ?? diagnosis?.hint ?? 'coder wrote nothing'}`);
             }
             const firstReasons = [...new Set(Object.values(merged.perFileErrors))];
+            const missingAfterMerge = part.files.filter((f) => !isWritten(f));
             partResults[i] = {
               ...base,
               // M5: cancelled mid-merge with nothing written is skipped
               // (like cancelled-before-merge), not failed.
               status: done ? 'done' : merged.cancelledMidMerge && !wroteAny ? 'skipped' : 'failed',
-              ...(done ? {} : {
+              // C18-L8: a partial part (1 of 10 written) reports its
+              // missing files in failureReason, not a clean 'done'.
+              ...(done && missingAfterMerge.length > 0 ? {
+                failureReason: `partial: wrote ${String(part.files.length - missingAfterMerge.length)}/${String(part.files.length)} file(s); missing: ${missingAfterMerge.join(', ')}`,
+              } : done ? {} : {
                 failureReason: firstReasons.length > 0
                   ? firstReasons.join('; ')
                   : (merged.writeError ?? diagnosis?.hint ?? 'coder wrote nothing'),
@@ -2440,13 +2548,13 @@ export async function runParallelCoders(opts: {
             retainedByPart[i] = done ? null : { diagnosis, rawPreview: preview };
             dropFullText(i);
             const partDoneCount = part.files.filter((f) => isWritten(f)).length;
-            opts.sendEvent?.({
+            safeSendEvent({
               type: 'action',
               action: done
                 ? `✅ Parallel coder ${String(i + 1)}/${String(n)} finished (${String(partDoneCount)}/${String(part.files.length)} files)${doneElsewhere ? ' — files written by another coder' : ''}`
                 : `⚠️ Parallel coder ${String(i + 1)}/${String(n)} wrote 0/${String(part.files.length)} files — checking retry`,
             });
-          });
+          })();
         }
         } catch (err: unknown) {
           // M4: convert any merge/callback/prompt throw into this
@@ -2536,11 +2644,14 @@ export async function runParallelCoders(opts: {
           }
           break;
         }
+        waveSlotsRemaining = waveSize;
         try {
           const wave = parts.slice(w, w + waveSize);
           await Promise.allSettled(wave.map((part, k) => launchPart(part, w + k)));
         } finally {
-          releaseWaveSlots(waveSize);
+          // Parts that merged already released their own slot (C18-L5).
+          if (waveSlotsRemaining > 0) releaseWaveSlots(waveSlotsRemaining);
+          waveSlotsRemaining = 0;
         }
         w += waveSize;
       }
@@ -2647,6 +2758,7 @@ export async function runParallelCoders(opts: {
           runOwnerKey,
           new Set(keys.map((k) => routerKeyGroup(k))),
           runGoogleSub,
+          new Set([...keys, ...suppliedSpares].map((k) => keyFingerprint(k.key))),
         );
       } catch (err) {
         if (!isKeyPoolReadFailed(err)) throw err;
@@ -2942,7 +3054,7 @@ export async function runParallelCoders(opts: {
         const doneElsewhere = !wroteAny && merged.allWrittenElsewhere;
         const done = wroteAny || doneElsewhere;
         // S11: diagnose the retry output once, then drop its full text.
-        const diagnosis = done ? null : diagnoseCoderOutput(text, parts[i].files);
+        const diagnosis = done ? null : diagnoseCoderOutput(text, retryFilesByPart.get(i) ?? parts[i].files); // C18-M4
         if (!done) {
           console.warn(`[parallel-build] coder ${String(i + 1)}/${String(n)} retry (${keyForPart(i).id}, ${v.model}) wrote nothing — ${merged.writeError ?? diagnosis?.hint ?? 'coder wrote nothing'}`);
         }
@@ -2964,7 +3076,12 @@ export async function runParallelCoders(opts: {
           completionTokens: prev.completionTokens + (v.usage?.completion_tokens ?? estimateTokens(text)),
           estimated: prev.estimated || !v.usage,
           status: done ? 'done' : 'failed',
-          failureReason: done ? undefined : (prev.failureReason ? `first attempt: ${prev.failureReason}; retry: ${retryReason}` : retryReason),
+          // C18-L8: partial-after-retry names the still-missing files.
+          failureReason: done
+            ? (parts[i].files.some((f) => !isWritten(f))
+              ? `partial: wrote ${String(parts[i].files.filter((f) => isWritten(f)).length)}/${String(parts[i].files.length)} file(s); missing: ${parts[i].files.filter((f) => !isWritten(f)).join(', ')}`
+              : undefined)
+            : (prev.failureReason ? `first attempt: ${prev.failureReason}; retry: ${retryReason}` : retryReason),
           ...(Object.keys(mergedReasons).length > 0 ? { perFileReasons: mergedReasons } : {}),
           rawPreview: done ? undefined : rawPreviewOf(text),
         };
@@ -3060,11 +3177,29 @@ export async function runParallelCoders(opts: {
     // index.html, so no coder touched it during the run).
     let restoreContent = indexContent;
     if (restoreContent === undefined && !indexOwned && !runStopped() && !runAbort.signal.aborted) {
+      // C18-M5: same guards as the seed reader — lstat (no symlink),
+      // realpath containment inside the session dir, size ceiling —
+      // a planted symlink or multi-MB index must never be re-deployed.
       try {
-        const prevPath = opts.sessionId
-          ? path.join(process.cwd(), 'projects', projectDirStem(opts.sessionId), 'index.html')
-          : path.join(process.cwd(), 'projects', 'index.html');
-        restoreContent = await fs.readFile(prevPath, 'utf-8');
+        const sessionDirAbs = opts.sessionId
+          ? path.join(process.cwd(), 'projects', projectDirStem(opts.sessionId))
+          : path.join(process.cwd(), 'projects');
+        const prevPath = path.join(sessionDirAbs, 'index.html');
+        const st = await fs.lstat(prevPath);
+        if (st.isFile() && !st.isSymbolicLink() && st.size <= 2 * 1024 * 1024) {
+          const [realFile, realDir] = await Promise.all([
+            fs.realpath(prevPath).catch(() => null),
+            fs.realpath(sessionDirAbs).catch(() => sessionDirAbs),
+          ]);
+          if (realFile && (realFile === realDir || realFile.startsWith(`${realDir}${path.sep}`))) {
+            const handle = await fs.open(prevPath, 'r');
+            try {
+              const buf = Buffer.alloc(st.size);
+              const { bytesRead } = await handle.read(buf, 0, buf.length, 0);
+              restoreContent = new TextDecoder('utf-8', { fatal: true }).decode(buf.subarray(0, bytesRead));
+            } finally { await handle.close().catch(() => undefined); }
+          }
+        }
       } catch { /* no previous index — nothing to restore */ }
     }
     if (restoreContent !== undefined && !runStopped() && !runAbort.signal.aborted) {
@@ -3216,13 +3351,20 @@ export async function readExistingSeedsForFiles(
 ): Promise<ExistingFileSeed[]> {
   const out: ExistingFileSeed[] = [];
   let total = 0;
-  const safe = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  // C18-M1(a): root stem must match sessionFileTarget's projectDirStem
+  // (truncation + hash), or long/special ids lose every seed.
+  const safe = sessionId ? projectDirStem(sessionId) : '';
   const sessionRoot = path.resolve(rootDir, 'projects', ...(safe ? [safe] : []));
   const realSessionRoot = await fs.realpath(sessionRoot).catch(() => sessionRoot);
   for (const f of files) {
     const target = sessionFileTarget(f, sessionId);
     const full = path.resolve(rootDir, target);
-    const inside = full === sessionRoot || full.startsWith(`${sessionRoot}${path.sep}`);
+    // C18-M1(b): with no session id, an explicit projects/<seg>/… target
+    // names SOME session — never seed another session's file.
+    const explicitSessionPath = /^projects\/[^/]+\//.test(f.replace(/\\/g, '/').replace(/^\/+/, ''));
+    const inside = (!sessionId && explicitSessionPath)
+      ? false
+      : full === sessionRoot || full.startsWith(`${sessionRoot}${path.sep}`);
     let st;
     try { st = await fs.lstat(full); } catch { continue; /* new file */ }
     if (!inside || isSecretPath(target) || isSecretPath(f) || st.isSymbolicLink() || !st.isFile()) {
@@ -3250,10 +3392,33 @@ export async function readExistingSeedsForFiles(
           out.push({ file: f, content: '', omitted: true });
           continue;
         }
-        const raw = slice.toString('utf-8');
+        // C18-M1(c): fatal UTF-8 decode — a non-UTF-8 file, or a cap
+        // slice ending mid-sequence, must not be presented as a
+        // complete seed (whole-file replace would write garble back).
+        // A split trailing sequence trims to the valid prefix and is
+        // marked truncated; invalid bytes anywhere else omit the seed.
+        let raw: string | null = null;
+        let splitTail = false;
+        try {
+          raw = new TextDecoder('utf-8', { fatal: true }).decode(slice);
+        } catch {
+          if (bytesRead < st.size) {
+            for (let trim = 1; trim <= 3 && trim < slice.length; trim++) {
+              try {
+                raw = new TextDecoder('utf-8', { fatal: true }).decode(slice.subarray(0, slice.length - trim));
+                splitTail = true;
+                break;
+              } catch { /* keep trimming */ }
+            }
+          }
+        }
+        if (raw === null) {
+          out.push({ file: f, content: '', omitted: true });
+          continue;
+        }
         const content = raw.slice(0, cap);
         if (!content) continue;
-        out.push({ file: f, content, truncated: st.size > bytesRead || raw.length > cap });
+        out.push({ file: f, content, truncated: splitTail || st.size > bytesRead || raw.length > cap });
         total += content.length;
       } finally { await handle.close().catch(() => undefined); }
     } catch {
@@ -3303,6 +3468,9 @@ export async function tryRunParallelBuild(opts: {
   let ownershipTransferred = false;
   let statusWorking = false;
   const leaseHolder = parallelBuildLeaseHolder(opts.sessionId);
+  const safeSendEvent = (data: Record<string, unknown>): void => {
+    try { opts.sendEvent?.(data); } catch { /* C18-L9: degrade, never fail the turn */ }
+  };
   const releaseAssignedKeys = async (): Promise<void> => {
     await Promise.allSettled(assignedKeys.map((k) => releaseKey(k.provider, k.key, leaseHolder, k.googleSub ?? undefined)));
   };
@@ -3312,9 +3480,10 @@ export async function tryRunParallelBuild(opts: {
     const totalFiles = parts.reduce((sum, p) => sum + p.files.length, 0);
     const maxPartFiles = Math.max(...parts.map((p) => p.files.length));
     const minPartFiles = Math.min(...parts.map((p) => p.files.length));
-    const needsRebalance = maxPartFiles >= 7 || (maxPartFiles >= 6 && maxPartFiles - minPartFiles >= 3);
-    // B18-M7: rebalance whenever skew is large, even at the cap.
-    const desiredCoders = (needsRebalance || totalFiles >= 12)
+    const needsRebalance = maxPartFiles >= 6 && maxPartFiles - minPartFiles >= 3;
+    // C18-L1: a balanced 7/7 plan is NOT re-dealt into 3 parts; more
+    // coders only for skew or genuinely huge parts (>10 files each).
+    const desiredCoders = (needsRebalance || maxPartFiles > 10)
       ? Math.min(PARALLEL_CODERS_MAX, Math.max(parts.length, Math.ceil(totalFiles / 5)))
       : parts.length;
     // Phase 6: one holder for the whole run — assignDistinctKeys leases
@@ -3373,9 +3542,9 @@ export async function tryRunParallelBuild(opts: {
     // shared architecture carrying every part's contracts leaks cross-part
     // files into each coder's prompt.
     const architecture = opts.architecture || extractArchitecture(opts.planText);
-    opts.sendEvent?.({ type: 'agent_status', agent: 'planner', status: 'done' });
+    safeSendEvent({ type: 'agent_status', agent: 'planner', status: 'done' });
     statusWorking = true;
-    opts.sendEvent?.({
+    safeSendEvent({
       type: 'agent_status',
       agent: 'parallel-coder',
       status: 'working',
@@ -3411,7 +3580,7 @@ export async function tryRunParallelBuild(opts: {
       ? 'failed'
       : 'done';
     try {
-      opts.sendEvent?.({
+      safeSendEvent({
         type: 'agent_status',
         agent: 'parallel-coder',
         status: pcStatus,
@@ -3434,7 +3603,7 @@ export async function tryRunParallelBuild(opts: {
     // runParallelCoders' finally already released them.
     if (statusWorking) {
       try {
-        opts.sendEvent?.({ type: 'agent_status', agent: 'parallel-coder', status: 'failed', detail: '0 files' });
+        safeSendEvent({ type: 'agent_status', agent: 'parallel-coder', status: 'failed', detail: '0 files' });
       } catch { /* swallow repeat callback fault */ }
     }
     if (!ownershipTransferred) await releaseAssignedKeys();

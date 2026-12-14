@@ -176,6 +176,16 @@ export interface ToolExecutionContext {
    * checkpoint so the build-cache gate can refuse to cache a build
    * whose build/tests never ran. */
   buildTestSkipped?: string;
+  /** C19-L5: gate/QA skip channels (cache must not store advisory). */
+  visualQaSkipped?: string;
+  gatesSkipped?: string;
+  /** C19-M1: true while a verify dispatch is running its deterministic
+   * checks — repeat failures inside it are charged by the verify
+   * dispatch itself, not again per inner tool call. */
+  inVerifyDispatch?: boolean;
+  /** C19-L4: parallel-coder completion tokens to fold into the repair
+   * token budget at the next budget check / checkpoint sync. */
+  repairExtraOutputTokens?: number;
   /** D-slice (2026-12-10): the latest deterministic server-side
    * compile verdict this turn, set by runDeterministicCompileCheck in
    * apiOrchestrator.ts (which runs compile_applet directly after the
@@ -2648,7 +2658,7 @@ export async function listFilesWithExtension(
   dir: string,
   exts: string[],
   cap = 200,
-  opts?: { deadlineMs?: number; maxEntries?: number },
+  opts?: { deadlineMs?: number; maxEntries?: number; onBoundHit?: () => void },
 ): Promise<string[]> {
   const out: string[] = [];
   const root = path.resolve(dir);
@@ -2660,8 +2670,10 @@ export async function listFilesWithExtension(
   const maxEntries = opts?.maxEntries ?? 100_000;
   let visited = 0;
   const walk = async (d: string, ancestors: ReadonlySet<string>): Promise<void> => {
-    if (out.length >= cap || visited > maxEntries) return;
-    if (opts?.deadlineMs !== undefined && Date.now() > opts.deadlineMs) return;
+    if (out.length >= cap) return;
+    // C19-L6: bound/deadline truncation is signalled, never silent.
+    if (visited > maxEntries) { opts?.onBoundHit?.(); return; }
+    if (opts?.deadlineMs !== undefined && Date.now() > opts.deadlineMs) { opts?.onBoundHit?.(); return; }
     const realDir = await fs.realpath(d).catch(() => null);
     if (realDir === null || ancestors.has(realDir)) return;
     if (!isPathInside(root, realDir) && realDir !== root) {
@@ -2677,8 +2689,9 @@ export async function listFilesWithExtension(
       return;
     }
     for (const e of entries) {
-      if (out.length >= cap || visited > maxEntries) return;
-      if (++visited % 256 === 0 && opts?.deadlineMs !== undefined && Date.now() > opts.deadlineMs) return;
+      if (out.length >= cap) return;
+      if (visited > maxEntries) { opts?.onBoundHit?.(); return; }
+      if (++visited % 256 === 0 && opts?.deadlineMs !== undefined && Date.now() > opts.deadlineMs) { opts?.onBoundHit?.(); return; }
       const abs = path.join(d, e.name);
       let isDir = e.isDirectory();
       let isFile = e.isFile();
@@ -6166,24 +6179,44 @@ async function verifySandpackReactProject(
 
   const IGNORED_DIRS = new Set(['node_modules', 'dist', '.git', '.next', 'build']);
   const sourceFiles: Array<{ rel: string; abs: string }> = [];
-  // B19-M2: count past the 80-file cap; unchecked files/pages named.
+  // C19-L1: only checkable files count toward the cap/unchecked;
+  // symlink/dot/depth/bound skips are counted, never silent; React /
+  // entry presence is tracked over the FULL walk.
+  const CHECKABLE = /\.(?:tsx|ts|jsx|js|html|css)$/i;
   let totalSourceFiles = 0;
+  let walkUnchecked = 0;
+  let totalHtmlPages = 0;
+  let sawReactSource = false;
+  let sawEntryOrApp = false;
+  let sawNonSwScript = false;
   const allHtmlPages: string[] = [];
   const walk = async (dir: string, prefix: string, depth = 0): Promise<void> => {
-    if (depth > 32 || totalSourceFiles > 20000) return;
+    if (depth > 32) { walkUnchecked += 1; return; }
+    if (totalSourceFiles > 20000) { walkUnchecked += 1; return; }
     const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
-      if (entry.name.startsWith('.')) continue;
-      if (entry.isDirectory() && IGNORED_DIRS.has(entry.name)) continue;
       const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.name.startsWith('.')) {
+        if (CHECKABLE.test(entry.name) || !entry.name.includes('.')) walkUnchecked += 1;
+        continue;
+      }
+      if (entry.isSymbolicLink()) { walkUnchecked += 1; continue; }
+      if (entry.isDirectory() && IGNORED_DIRS.has(entry.name)) continue;
       if (isSecretRelativePath(`${sessionDirRel}/${rel}`)) continue;
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         await walk(full, rel, depth + 1);
       } else if (entry.isFile()) {
+        if (/\.html$/i.test(rel)) {
+          totalHtmlPages += 1;
+          if (allHtmlPages.length < 200) allHtmlPages.push(rel);
+        }
+        if (!CHECKABLE.test(rel)) continue;
         totalSourceFiles += 1;
-        if (/\.html$/i.test(rel) && allHtmlPages.length < 200) allHtmlPages.push(rel);
+        if (/\.(tsx|jsx)$/i.test(rel)) sawReactSource = true;
+        if (/^(?:src\/)?(?:App|main|index)\.(?:tsx|jsx)$/i.test(rel)) sawEntryOrApp = true;
+        if (/\.(tsx|jsx|ts|js)$/i.test(rel) && rel !== 'sw.js') sawNonSwScript = true;
         if (sourceFiles.length < 80) sourceFiles.push({ rel, abs: full });
       }
     }
@@ -6192,7 +6225,7 @@ async function verifySandpackReactProject(
   await walk(sessionDirAbs, '');
   if (sourceFiles.length === 0) return null;
 
-  const hasReactSource = sourceFiles.some((f) => /\.(tsx|jsx)$/i.test(f.rel));
+  const hasReactSource = sawReactSource;
   let hasReactPackage = false;
   let pkgJson: Record<string, unknown> | null = null;
   // L7: parse package.json ONCE and reuse the result (the old code
@@ -6201,7 +6234,16 @@ async function verifySandpackReactProject(
   let pkgParseError: string | null = null;
   // B19-M2: package.json read directly, never via capped walk.
   const pkgAbs = path.join(sessionDirAbs, 'package.json');
-  const pkgExists = await fs.lstat(pkgAbs).then((st) => st.isFile()).catch(() => false);
+  const pkgLstat = await fs.lstat(pkgAbs).catch(() => null);
+  // C19-L1: a symlinked package.json must not bypass the build-script
+  // gate — read it when it resolves inside the session, else fall
+  // through to normal verify (return null).
+  if (pkgLstat?.isSymbolicLink()) {
+    const real = await fs.realpath(pkgAbs).catch(() => null);
+    const realSession = await fs.realpath(sessionDirAbs).catch(() => sessionDirAbs);
+    if (!real || !(real === realSession || real.startsWith(`${realSession}${path.sep}`))) return null;
+  }
+  const pkgExists = pkgLstat !== null && (pkgLstat.isFile() || pkgLstat.isSymbolicLink());
   if (pkgExists) {
     try {
       pkgParsed = JSON.parse(await fs.readFile(pkgAbs, 'utf-8')) as Record<string, unknown>;
@@ -6228,7 +6270,7 @@ async function verifySandpackReactProject(
   const hasBuildScript = !!scripts && typeof scripts.build === 'string' && scripts.build.trim().length > 0;
   if (hasNodeModules || hasBuildScript) return null;
 
-  const hasNonSwScript = sourceFiles.some((f) => /\.(tsx|jsx|ts|js)$/i.test(f.rel) && f.rel !== 'sw.js');
+  const hasNonSwScript = sawNonSwScript;
   if (!hasReactSource && !(hasReactPackage && hasNonSwScript)) {
     return null;
   }
@@ -6277,9 +6319,7 @@ async function verifySandpackReactProject(
     }
   }
 
-  const hasEntryOrApp = sourceFiles.some((f) =>
-    /^(?:src\/)?(?:App|main|index)\.(?:tsx|jsx)$/i.test(f.rel)
-  );
+  const hasEntryOrApp = sawEntryOrApp;
   if (!hasEntryOrApp) {
     jsSyntaxErrors.push({
       url: `/${sessionDirRel}`,
@@ -6337,12 +6377,15 @@ async function verifySandpackReactProject(
   const uncheckedPages = allHtmlPages
     .filter((rel) => rel !== 'index.html' && rel !== 'public/index.html')
     .map((rel) => `/${sessionDirRel}/${rel}`);
+  if (totalHtmlPages > allHtmlPages.length) {
+    uncheckedPages.push(`(+${String(totalHtmlPages - allHtmlPages.length)} more HTML page(s) past the 200-page listing cap — unchecked)`);
+  }
   const ok = hasEntryOrApp && jsSyntaxErrors.length === 0 && placeholderMarkers.length === 0;
   return {
     ok,
     isSandpackReact: true,
     sandpackFilesChecked: scriptsChecked,
-    sandpackFilesUnchecked: Math.max(0, totalSourceFiles - sourceFiles.length),
+    sandpackFilesUnchecked: Math.max(0, totalSourceFiles - sourceFiles.length) + walkUnchecked,
     uncheckedPages,
     status: 0,
     url: rawTarget,
@@ -6430,6 +6473,11 @@ export interface ProjectScriptResult {
   repeatedFailure?: boolean;
   /** A19-M2: remote fidelity drops — success is advisory, not clean. */
   advisory?: string[];
+  /** C19-M5: false for infra failures (timeout/busy/install network)
+   * — never sent to the model as a code fix, never satisfies the
+   * deterministic-only repair gate. */
+  deterministic?: boolean;
+  timedOut?: boolean;
 }
 
 // ============================================================================
@@ -6880,6 +6928,9 @@ export function noteCompileFailure(
     }
     return true;
   }
+  // C19-M1: compile_applet/run_build between verifies repeating the
+  // failure the verify dispatch already counted is NOT a new charge.
+  if (prev.seenByVerify) return false;
   return true;
 }
 
@@ -7004,37 +7055,114 @@ function scriptExtraArgs(script: string, runner: string): string[] {
   return tokens.slice(idx + 1).filter((t) => !/^--watch(All)?(=.*)?$/.test(t));
 }
 
-/** B19-L3: watch-mode detection — --watch=false is not watch mode;
- * tsc -w, bare vite dev server, nodemon, tsx/node --watch hang. */
-export function scriptUsesWatchMode(script: string): boolean {
-  const cleaned = script.replace(/--watch(All)?=(?:false|0|no)\b/gi, '');
-  if (/(?:^|\s)--watch(All)?(?:=(?:true|1|yes))?(?:\s|$)/.test(cleaned)) return true;
-  for (const segment of cleaned.split(/&&|\|\||;|\|/)) {
-    const tokens = segment.trim().split(/\s+/).filter(Boolean);
-    if (!tokens.length) continue;
-    const first = (tokens[0].split('/').pop() ?? tokens[0]).replace(/\.(?:cmd|exe)$/, '');
-    const rest = tokens.slice(1);
-    if (first === 'nodemon') return true;
-    if (first === 'tsx' && rest[0] === 'watch') return true;
-    if (first === 'tsc' && (rest.includes('-w') || rest.includes('--watch'))) return true;
-    if (first === 'vite' && (rest.length === 0 || ['dev', 'serve', 'preview'].includes(rest[0]))) return true;
-    if ((first === 'npx' || first === 'bunx') && rest[0] === 'vite' && (rest.length === 1 || ['dev', 'serve', 'preview'].includes(rest[1]))) return true;
+/**
+ * C19-M6/L2: shell-segment parsing for script trust. A vite build /
+ * tsc / watch command only counts on the SUCCESS path: `vite build
+ * || true` swallows failure, `true || vite build` may never run it,
+ * and a pipe masks the exit status — none of those may verify clean.
+ * Segments split on &&, ||, ;, |, & with the preceding operator kept.
+ */
+interface ScriptSegment { op: string; text: string }
+function scriptSegments(script: string): ScriptSegment[] {
+  const out: ScriptSegment[] = [];
+  const re = /(\|\||&&|[;|&])/g;
+  let last = 0;
+  let op = '';
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(script))) {
+    out.push({ op, text: script.slice(last, m.index) });
+    op = m[1];
+    last = m.index + m[1].length;
   }
-  return false;
+  out.push({ op, text: script.slice(last) });
+  return out;
 }
-/** B19-L4: real vite build invocation, not `echo vite build`. */
-export function scriptInvokesViteBuild(script: string): boolean {
-  for (const segment of script.split(/&&|\|\||;|\|/)) {
-    const tokens = segment.trim().split(/\s+/).filter(Boolean);
-    const first = (tokens[0]?.split('/').pop() ?? '').replace(/\.(?:cmd|exe)$/, '');
-    if (first === 'vite' && tokens[1] === 'build') return true;
-    if ((first === 'npx' || first === 'bunx') && tokens[1] === 'vite' && tokens[2] === 'build') return true;
-    if ((first === 'pnpm' || first === 'yarn') && tokens[1] === 'exec' && tokens[2] === 'vite' && tokens[3] === 'build') return true;
-    if ((first === 'pnpm' || first === 'yarn') && tokens[1] === 'vite' && tokens[2] === 'build') return true;
+/** Strip env/cross-env prefixes and VAR=value assignments; return words. */
+function segmentWords(text: string): string[] {
+  let words = text.trim().split(/\s+/).filter(Boolean);
+  for (;;) {
+    if (words[0] === 'cross-env' || words[0] === 'env') { words = words.slice(1); continue; }
+    if (words[0] && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) { words = words.slice(1); continue; }
+    break;
   }
-  return false;
+  return words;
+}
+function segmentHead(text: string): string {
+  const w = segmentWords(text)[0] ?? '';
+  return w.replace(/^.*\//, '').replace(/\.(cmd|exe|bat)$/i, '');
+}
+/** True when segment i runs unconditionally-ish and its failure is not
+ * swallowed by a following || / pipe segment. */
+function segmentOnSuccessPath(segs: ScriptSegment[], i: number): boolean {
+  if (segs[i].op === '||' || segs[i].op === '|') return false;
+  const next = segs[i + 1];
+  if (next && (next.op === '||' || next.op === '|')) return false;
+  return true;
+}
+export function scriptInvokesViteBuild(script: string): boolean {
+  const segs = scriptSegments(script);
+  return segs.some((seg, i) => {
+    if (!segmentOnSuccessPath(segs, i)) return false;
+    const words = segmentWords(seg.text);
+    const head = segmentHead(seg.text);
+    if (head === 'vite') return words[1] === 'build';
+    if (head === 'npx' || head === 'bunx') {
+      const rest = words.slice(1).filter((w) => !w.startsWith('-'));
+      return (rest[0] ?? '').replace(/^.*\//, '') === 'vite' && rest[1] === 'build';
+    }
+    return false;
+  });
+}
+/** C19-L8: script actually invokes tsc as a command (not `echo tsc`). */
+export function scriptInvokesTsc(script: string): boolean {
+  const segs = scriptSegments(script);
+  return segs.some((seg, i) => {
+    if (!segmentOnSuccessPath(segs, i)) return false;
+    const words = segmentWords(seg.text);
+    const head = segmentHead(seg.text);
+    if (head === 'tsc') return true;
+    if (head === 'npx' || head === 'bunx') {
+      const rest = words.slice(1).filter((w) => !w.startsWith('-'));
+      return (rest[0] ?? '').replace(/^.*\//, '') === 'tsc';
+    }
+    if ((head === 'pnpm' || head === 'yarn') && words[1] === 'exec') {
+      return (words[2] ?? '').replace(/^.*\//, '') === 'tsc';
+    }
+    return false;
+  });
 }
 
+export function scriptUsesWatchMode(script: string): boolean {
+  script = script.replace(/--watch(All)?=(?:false|0|no)/gi, '');
+  // C19-L2: segment-head detection — cross-env prefixes stripped,
+  // npx tsc -w / vite --host / next dev / npm run dev caught, and
+  // `echo --watch` no longer refused.
+  for (const seg of scriptSegments(script)) {
+    const words = segmentWords(seg.text);
+    const head = segmentHead(seg.text);
+    const rest = words.slice(1);
+    const hasWatchFlag = rest.some((w) => w === '-w' || w === '--watch' || w.startsWith('--watch='));
+    if (head === 'tsc' && hasWatchFlag) return true;
+    if (head === 'npx' || head === 'bunx') {
+      const cmd = rest.filter((w) => !w.startsWith('-'));
+      if ((cmd[0] ?? '').replace(/^.*\//, '') === 'tsc' && hasWatchFlag) return true;
+      if ((cmd[0] ?? '').replace(/^.*\//, '') === 'vite' && cmd[1] !== 'build') return true;
+    }
+    if ((head === 'pnpm' || head === 'yarn') && words[1] === 'exec') {
+      const cmd = (words[2] ?? '').replace(/^.*\//, '');
+      if (cmd === 'tsc' && hasWatchFlag) return true;
+      if (cmd === 'vite' && words[3] !== 'build') return true;
+    }
+    if (head === 'vite' && rest[0] !== 'build') return true;
+    if ((head === 'next' || head === 'astro' || head === 'nuxt') && rest[0] === 'dev') return true;
+    if ((head === 'npm' || head === 'pnpm' || head === 'yarn') && rest[0] === 'run' && rest[1] === 'dev') return true;
+    if (head === 'nodemon') return true;
+    if (head === 'node' && hasWatchFlag) return true;
+    if (head === 'tsx' && (rest[0] === 'watch' || hasWatchFlag)) return true;
+    if (head === 'webpack' && hasWatchFlag) return true;
+  }
+  return false;
+}
 /** Resolve how to run the project's test/build script. Exported for tests. */
 export async function resolveProjectScriptRunner(
   kind: ProjectScriptKind,
@@ -8136,7 +8264,17 @@ export async function runProjectScript(
     if (remote.advisory?.length) remoteAdvisory = remote.advisory;
   } else {
     const hasLocalNodeModules = await fs.stat(path.join(projectDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
-    if (!hasLocalNodeModules || 'noRunner' in runner) {
+    // C19-L3: a declared dep added after an earlier install (partial
+    // node_modules) auto-installs too, instead of failing as code.
+    let declaredMissing = false;
+    if (hasLocalNodeModules && !('noRunner' in runner)) {
+      const declared = await readDeclaredPackageNames(projectDir, ['dependencies', 'devDependencies']).catch(() => new Set<string>());
+      for (const name of declared) {
+        const present = await fs.stat(path.join(projectDir, 'node_modules', name)).then((st) => st.isDirectory()).catch(() => false);
+        if (!present) { declaredMissing = true; break; }
+      }
+    }
+    if (!hasLocalNodeModules || 'noRunner' in runner || declaredMissing) {
       const inst = await ensureDepsInstalled(projectDir, execCtx?.sessionId, { queueTimeoutMs: opts?.queueTimeoutMs });
       if (!inst.success) {
         return {
@@ -8148,6 +8286,7 @@ export async function runProjectScript(
           output: tailProjectScriptOutput(inst.output ?? ''),
           exitCode: -1,
           durationMs: Date.now() - startedAt,
+          deterministic: false, // C19-M5: install/busy is infra
         };
       }
       if (!inst.skipped) autoInstalled = true;
@@ -8185,6 +8324,7 @@ export async function runProjectScript(
           exitCode: -1,
           durationMs: Date.now() - startedAt,
           command: commandLabel,
+          deterministic: false, // C19-M5
         };
       }
       const stdout = runErr instanceof Error && 'stdout' in runErr && typeof runErr.stdout === 'string' ? runErr.stdout : '';
@@ -8220,20 +8360,20 @@ export async function runProjectScript(
       const viteBin = path.join(projectDir, 'node_modules', '.bin', 'vite');
       const hasBin = await fs.stat(viteBin).then((st) => st.isFile()).catch(() => false);
       if (!hasBin) {
-        return { success: false, message: 'Cannot run build — vite is present (dependency/config) but no local vite binary was found and the build script does not invoke vite, so bundling is unverified. Run install_applet_dependencies first, then re-run run_build.', output: tailProjectScriptOutput(combined.trim()), exitCode: -1, durationMs: Date.now() - startedAt, command: commandLabel };
+        return { success: false, message: 'Cannot run build — vite is present (dependency/config) but no local vite binary was found and the build script does not invoke vite, so bundling is unverified. Run install_applet_dependencies first, then re-run run_build.', output: tailProjectScriptOutput(combined.trim()), exitCode: -1, durationMs: Date.now() - startedAt, command: commandLabel, deterministic: false }; // C19-M5
       }
       commandLabel = `${commandLabel} + vite build (forced)`;
       // B19-L4: forced vite shares the one script deadline.
       const viteTimeoutMs = timeoutMs - (Date.now() - startedAt);
       if (viteTimeoutMs <= 0) {
-        return { success: false, message: `Build timed out after ${String(timeoutMs)}ms before forced vite build could run`, output: tailProjectScriptOutput(combined.trim()), exitCode: -1, durationMs: Date.now() - startedAt, command: commandLabel };
+        return { success: false, message: `Build timed out after ${String(timeoutMs)}ms before forced vite build could run`, output: tailProjectScriptOutput(combined.trim()), exitCode: -1, durationMs: Date.now() - startedAt, command: commandLabel, deterministic: false }; // C19-M5
       }
       try {
         const v = await execHeavyChild(viteBin, ['build'], { cwd: projectDir, timeout: viteTimeoutMs, maxBuffer: RUN_SCRIPT_MAX_BUFFER_BYTES, env: projectScriptChildEnv(), queueTimeoutMs: opts?.queueTimeoutMs, label: 'run_build vite' });
         combined = `${combined}\n${v.stdout || ''}${v.stderr ? `\n${v.stderr}` : ''}`;
       } catch (viteErr: unknown) {
         if (isHeavyChildBusyError(viteErr)) {
-          return { success: false, message: `Cannot run build — ${viteErr instanceof Error ? viteErr.message : String(viteErr)}`, output: tailProjectScriptOutput(combined.trim()), exitCode: -1, durationMs: Date.now() - startedAt, command: commandLabel };
+          return { success: false, message: `Cannot run build — ${viteErr instanceof Error ? viteErr.message : String(viteErr)}`, output: tailProjectScriptOutput(combined.trim()), exitCode: -1, durationMs: Date.now() - startedAt, command: commandLabel, deterministic: false }; // C19-M5
         }
         const stdout = viteErr instanceof Error && 'stdout' in viteErr && typeof viteErr.stdout === 'string' ? viteErr.stdout : '';
         const stderr = viteErr instanceof Error && 'stderr' in viteErr && typeof viteErr.stderr === 'string' ? viteErr.stderr : '';
@@ -8247,8 +8387,10 @@ export async function runProjectScript(
     }
   }
   const durationMs = Date.now() - startedAt;
-  const success = exitCode === 0 && !timedOut;
   const counts = kind === 'test' ? parseScriptPassFail(combined) : {};
+  // C19-M6: `vitest run || true` exits 0 with failing tests — parsed
+  // failed counts are part of the verdict, not display-only.
+  const success = exitCode === 0 && !timedOut && !(counts.failed !== undefined && counts.failed > 0);
   const countsNote = counts.passed !== undefined || counts.failed !== undefined
     ? ` (${counts.passed !== undefined ? `${String(counts.passed)} passed` : ''}${counts.passed !== undefined && counts.failed !== undefined ? ', ' : ''}${counts.failed !== undefined ? `${String(counts.failed)} failed` : ''})`
     : '';
@@ -8261,8 +8403,11 @@ export async function runProjectScript(
 
   let repeatedFailure = false;
   const scriptTextForVerdict = isRecord(pkg.scripts) && typeof pkg.scripts[kind] === 'string' ? pkg.scripts[kind] : '';
-  if (success && !remoteAdvisory?.length && (kind === 'build' || /\btsc\b/.test(scriptTextForVerdict))) {
-    // B19-L7: only build / tsc-bearing success records compile verdict.
+  if (success && !remoteAdvisory?.length && scriptInvokesTsc(scriptTextForVerdict)) {
+    // C19-L8: only a script that actually invokes tsc (segment head,
+    // success path — not `echo tsc`, not vite-only build) records a
+    // clean TYPE verdict; a vite-only build leaves any earlier
+    // type-error verdict standing.
     clearCompileFailureTracking(projectDir);
     if (execCtx?.sessionId) {
       recordCompileVerdict(execCtx.sessionId, { ok: true, typeErrors: false, atMs: Date.now() });
@@ -8285,6 +8430,9 @@ export async function runProjectScript(
     ...counts,
     ...(repeatedFailure ? { repeatedFailure: true } : {}),
     ...(remoteAdvisory?.length ? { advisory: remoteAdvisory } : {}),
+    // C19-M5: timeout/output-kill/advisory are infra, not code.
+    ...(!success && (timedOut || outputExceeded || remoteAdvisory?.length) ? { deterministic: false } : {}),
+    ...(timedOut ? { timedOut: true } : {}),
   };
 }
 
@@ -8332,11 +8480,13 @@ async function runCompileAppletCheckInner(
   if ('error' in owned) return { success: false, message: owned.error };
   const projectDir = owned.dir;
   let tsFiles: string[] = [];
-  // R2-P2-S12-M4: uncapped + .mts/.cts — the 200 cap meant files past
-  // #200 were never passed to tsc in the no-tsconfig branch yet the
-  // branch reported success, and .mts/.cts-only projects reported
-  // "nothing to compile" as success.
-  try { tsFiles = await listFilesWithExtension(projectDir, ['.ts', '.tsx', '.mts', '.cts'], Number.POSITIVE_INFINITY); } catch { /* fall through */ }
+  let listBoundHit = false;
+  try { tsFiles = await listFilesWithExtension(projectDir, ['.ts', '.tsx', '.mts', '.cts'], Number.POSITIVE_INFINITY, { onBoundHit: () => { listBoundHit = true; } }); } catch { /* fall through */ }
+  if (listBoundHit) {
+    // C19-L6: partial file list = no verdict, never clean success.
+    if (execCtx?.sessionId) recordCompileVerdict(execCtx.sessionId, { ok: false, typeErrors: false, atMs: Date.now() });
+    return { success: false, message: 'Compile check did not complete — project file listing hit its bound; TypeScript was not fully verified.', output: '', timedOut: true };
+  }
   if (tsFiles.length === 0) {
     clearCompileFailureTracking(projectDir);
     if (execCtx?.sessionId) recordCompileVerdict(execCtx.sessionId, { ok: true, typeErrors: false, atMs: Date.now() });
@@ -8432,18 +8582,26 @@ async function runCompileAppletCheckInner(
       };
     }
     clearCompileFailureTracking(projectDir);
+    // C19-M2: suppressed uninstalled packages = advisory, not clean:
+    // no clean compile verdict (cache blocked), skip channel named.
+    const suppressedPkgs = checkRes.suppressedUninstalledPackages ?? [];
     if (execCtx?.sessionId) {
-      recordCompileVerdict(execCtx.sessionId, { ok: true, typeErrors: false, atMs: Date.now() });
+      recordCompileVerdict(execCtx.sessionId, suppressedPkgs.length > 0
+        ? { ok: false, typeErrors: false, atMs: Date.now() }
+        : { ok: true, typeErrors: false, atMs: Date.now() });
     }
-    // L8: zero files checked is "nothing to check", not a clean
-    // verification of zero files.
+    if (suppressedPkgs.length > 0 && execCtx) {
+      const note = `type gate: declared package(s) not installed locally (${suppressedPkgs.join(', ')}) — types degraded/substituted, not fully type-verified`;
+      execCtx.buildTestSkipped = execCtx.buildTestSkipped ? `${execCtx.buildTestSkipped}; ${note}` : note;
+    }
     if (checkRes.filesChecked === 0) {
       return { success: true, message: 'Nothing to check — the project has no checkable source files (only config/tool files).', stdout: '' };
     }
-    // M14: only claim TypeScript was verified when the type-check
-    // actually ran (no .ts/.tsx files means it did not).
     const tsClaim = checkRes.typeCheckRan ? ', TypeScript' : '';
-    return { success: true, message: `Build succeeded - verified ${String(checkRes.filesChecked)} files cleanly (imports, exports, dependencies${tsClaim})`, stdout: '' };
+    const suppressedNote = suppressedPkgs.length > 0
+      ? ` — NOT fully type-verified: declared package(s) not installed locally (${suppressedPkgs.join(', ')}), types degraded/substituted`
+      : '';
+    return { success: true, message: `Build succeeded - verified ${String(checkRes.filesChecked)} files cleanly (imports, exports, dependencies${tsClaim})${suppressedNote}`, stdout: '' };
   }
   // R2-P3-S12-L5/M2: runTscNoEmit owns argv bounding (temp tsconfig
   // past the budget), jsx flag, and tsconfig containment refusal.
@@ -10100,8 +10258,9 @@ export async function executeServerTool(
         if ('error' in ownedLint) return { success: false, message: ownedLint.error };
         const lintDir = ownedLint.dir;
         let tsFiles: string[] = [];
-        // R2-P2-S12-M4: uncapped + .mts/.cts (see compile_applet).
-        try { tsFiles = await listFilesWithExtension(lintDir, ['.ts', '.tsx', '.mts', '.cts'], Number.POSITIVE_INFINITY); } catch { /* fall through */ }
+        let listBoundHit = false;
+        try { tsFiles = await listFilesWithExtension(lintDir, ['.ts', '.tsx', '.mts', '.cts'], Number.POSITIVE_INFINITY, { onBoundHit: () => { listBoundHit = true; } }); } catch { /* fall through */ }
+        if (listBoundHit) return { success: false, message: 'Lint check did not complete — project file listing hit its bound; TypeScript was not fully verified.', output: '', timedOut: true };
         if (tsFiles.length === 0) return { success: true, message: 'No TypeScript files in this session project — nothing to lint.', output: '' };
         const hasLocalNodeModules = await fs.stat(path.join(lintDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
         if (!hasLocalNodeModules) {

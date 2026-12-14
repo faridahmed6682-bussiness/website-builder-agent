@@ -73,6 +73,8 @@ export interface TypeGateResult {
   timedOut?: boolean;
   /** R2-P2-S12-L4: true issue total when the list was capped. */
   totalIssues?: number;
+  /** C19-M2: declared-but-uninstalled packages — pass is advisory. */
+  suppressedUninstalledPackages?: string[];
 }
 
 /** Issues named in the repair brief — the checker already caps each
@@ -149,11 +151,15 @@ export async function runPostMergeTypeGate(sessionDir: string): Promise<TypeGate
  */
 export function typeGateResultFromCheck(result: ProjectCheckResult): TypeGateResult {
   if (result.ok) {
+    const suppressed = result.suppressedUninstalledPackages ?? [];
     return {
       ok: true,
-      brief: `Type gate passed — ${String(result.filesChecked)} file(s) checked, no import/export/type errors.`,
+      brief: suppressed.length > 0
+        ? `Type gate passed with degraded types — ${String(result.filesChecked)} file(s) checked, but declared package(s) not installed locally (${suppressed.join(', ')}): their types were suppressed/substituted, NOT fully type-verified.`
+        : `Type gate passed — ${String(result.filesChecked)} file(s) checked, no import/export/type errors.`,
       filesChecked: result.filesChecked,
       issues: [],
+      ...(suppressed.length > 0 ? { suppressedUninstalledPackages: suppressed } : {}),
     };
   }
   if (result.timedOut && result.issues.length === 0) {

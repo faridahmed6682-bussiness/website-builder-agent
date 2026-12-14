@@ -62,7 +62,7 @@ export const SNAPSHOT_DOWNLOAD_TIMEOUT_MS = 120000;
 /** Hard cap on the snapshot tar size — a runaway sandbox must not fill
  * the disk or spike memory (enforced while streaming, before the bytes
  * are extracted — see downloadSnapshot). */
-export const MAX_SNAPSHOT_BYTES = 200 * 1024 * 1024; // 200 MB
+export const MAX_SNAPSHOT_BYTES = 40 * 1024 * 1024; // C18-M6: extracted cap is 32MiB; 40MiB tar ceiling (was 200MiB pure disk/bandwidth burn)
 /** Timeout for extracting the snapshot tar. */
 export const TAR_TIMEOUT_MS = 60000;
 /** R2-P2-S20-M2: ceiling on total EXTRACTED bytes. MAX_SNAPSHOT_BYTES
@@ -522,18 +522,22 @@ async function listFilesRecursive(
   dir: string,
   base: string,
   depth = 0,
+  budget: { left: number; deadlineAt: number } = { left: 20000, deadlineAt: Date.now() + 10000 },
 ): Promise<AntigravitySnapshotFile[]> {
   // B18-L8: listing is advisory — depth/unreadable dirs skip, never
   // turn a good extracted snapshot into SNAPSHOT UNAVAILABLE.
-  if (depth > 32) return [];
+  // C18-M6: bounded by entry count AND deadline (was up to 20k
+  // sequential stats past the task budget for an unused list).
+  if (depth > 32 || budget.left <= 0 || Date.now() > budget.deadlineAt) return [];
   const out: AntigravitySnapshotFile[] = [];
   const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
   for (const entry of entries) {
+    if (budget.left-- <= 0 || Date.now() > budget.deadlineAt) break;
     const full = path.join(dir, entry.name);
     const rel = path.relative(base, full).split(path.sep).join("/");
     try {
       if (entry.isDirectory()) {
-        out.push(...(await listFilesRecursive(full, base, depth + 1)));
+        out.push(...(await listFilesRecursive(full, base, depth + 1, budget)));
       } else if (entry.isFile()) {
         const info = await stat(full);
         out.push({ path: rel, size: info.size });
@@ -725,7 +729,7 @@ async function downloadSnapshotInner(opts: {
     clearTimeout(downloadTimer);
     await rm(stageDir, { recursive: true, force: true });
   }
-  return listFilesRecursive(opts.snapshotDir, opts.snapshotDir);
+  return listFilesRecursive(opts.snapshotDir, opts.snapshotDir, 0, { left: 20000, deadlineAt: Math.min(Date.now() + 10000, opts.deadlineAt ?? Number.POSITIVE_INFINITY) });
 }
 
 /**
@@ -817,6 +821,14 @@ export async function startAntigravityTask(
   // to discard it and leak the sandbox).
   let environmentId: string | null = created.environment_id ?? null;
   let polls = 0;
+  // C18-M2: last polled interaction — timeout/poll-failure/abort errors
+  // carry its usage instead of dropping the expensive task's tokens.
+  let lastInteraction: AntigravityInteractionLike | undefined =
+    (created as AntigravityInteractionLike).usage ? (created as AntigravityInteractionLike) : undefined;
+  const withLastUsage = (err: Error): Error => {
+    if (lastInteraction?.usage) (err as Error & { usage?: AntigravityUsage }).usage = toUsage(lastInteraction.usage);
+    return err;
+  };
 
   const ownSnapshotDir = !opts.snapshotDir;
   const snapshotDir =
@@ -844,24 +856,46 @@ export async function startAntigravityTask(
     // delete even though the id was known from create/polls.
     const envId = interaction.environment_id ?? environmentId;
     let files: AntigravitySnapshotFile[] = [];
-    let snapshotError: string | undefined;
+    // C18-L9: no environment id = snapshot absence is REPORTED, never
+    // narration indistinguishable from an empty workspace.
+    let snapshotError: string | undefined = envId
+      ? undefined
+      : 'terminal payload carried no environment id — snapshot unavailable';
     if (envId) {
       try {
         throwIfAborted(signal);
-        files = await downloadSnapshot({
-          apiKey,
-          environmentId: envId,
-          snapshotDir,
-          fetchImpl,
-          signal,
-          deadlineAt: startedAt + timeoutMs,
-        });
+        try {
+          files = await downloadSnapshot({
+            apiKey,
+            environmentId: envId,
+            snapshotDir,
+            fetchImpl,
+            signal,
+            deadlineAt: startedAt + timeoutMs,
+          });
+        } catch (firstErr) {
+          // C18-L9: one retry for a transient download failure before
+          // the environment is deleted — the task already completed
+          // (and was paid for). Deterministic failures (too large,
+          // tar rejected, deadline, abort) do not retry.
+          const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+          if (signal?.aborted || /too large|rejected|deadline|busy/i.test(msg)) throw firstErr;
+          await abortableSleep(250, signal);
+          files = await downloadSnapshot({
+            apiKey,
+            environmentId: envId,
+            snapshotDir,
+            fetchImpl,
+            signal,
+            deadlineAt: startedAt + timeoutMs,
+          });
+        }
       } catch (err) {
         // R2-P2-S02-H1: an abort is not snapshot loss — clean up the
         // sandbox and propagate the cancellation.
         if (signal?.aborted) {
           await boundedDelete(envId);
-          throw abortError(signal);
+          throw withLastUsage(abortError(signal));
         }
         snapshotError = err instanceof Error ? err.message : String(err);
         // Snapshot loss must not turn a real agent result into a throw —
@@ -891,13 +925,13 @@ export async function startAntigravityTask(
     // and reject now, not at the wall-clock cap.
     if (signal?.aborted) {
       await cancelAndDelete();
-      throw abortError(signal);
+      throw withLastUsage(abortError(signal));
     }
     if (Date.now() - startedAt > timeoutMs) {
       await cancelAndDelete();
-      throw new Error(
+      throw withLastUsage(new Error(
         `Antigravity task ${interactionId} timed out after ${String(timeoutMs)}ms; interaction cancelled`,
-      );
+      ));
     }
     // PAR-M3 (server-core) + ERR-M4 (Phase 2): a transient poll failure
     // (network blip, 5xx) must not kill a minutes-long remote run —
@@ -918,7 +952,7 @@ export async function startAntigravityTask(
       } catch (err) {
         if (signal?.aborted) {
           await cancelAndDelete();
-          throw abortError(signal);
+          throw withLastUsage(abortError(signal));
         }
         pollError = err;
         if (attempt < 3) {
@@ -926,18 +960,19 @@ export async function startAntigravityTask(
             await abortableSleep(Math.max(0, Math.min(1000 * attempt, timeoutMs - (Date.now() - startedAt))), signal);
           } catch {
             await cancelAndDelete();
-            throw abortError(signal as AbortSignal);
+            throw withLastUsage(abortError(signal as AbortSignal));
           }
         }
       }
     }
     if (!current) {
       await cancelAndDelete();
-      throw new Error(
+      throw withLastUsage(new Error(
         `Antigravity task ${interactionId} poll failed after 3 attempts: ${pollError instanceof Error ? pollError.message : String(pollError)}`,
-      );
+      ));
     }
     polls += 1;
+    lastInteraction = current;
     if (current.environment_id) environmentId = current.environment_id;
     // R2-P2-S20-L13: a throwing progress callback must not leak the
     // run — it used to propagate out with the remote interaction
@@ -988,7 +1023,7 @@ export async function startAntigravityTask(
       await abortableSleep(Math.max(0, Math.min(pollMs, timeoutMs - (Date.now() - startedAt))), signal);
     } catch {
       await cancelAndDelete();
-      throw abortError(signal as AbortSignal);
+      throw withLastUsage(abortError(signal as AbortSignal));
     }
   }
   } catch (err) {

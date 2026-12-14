@@ -245,7 +245,9 @@ export async function collectSnapshotFiles(dir: string, base: string, assignedFi
       // throw (permission, vanishing file, dangling link) counts as
       // an omission instead of failing the entire collection.
       try {
-        if (SKIP_DIR_NAMES.has(entry.name)) continue;
+        // C18-L7: skip names apply to directories only — a plain file
+        // named dist/build/out/target is a real file.
+        if (entry.isDirectory() && SKIP_DIR_NAMES.has(entry.name)) continue;
         const full = path.join(d, entry.name);
         const rel = path.relative(base, full).split(path.sep).join("/");
         if (rel === ".." || rel.startsWith("../") || path.isAbsolute(rel)) continue;
@@ -315,7 +317,7 @@ export async function collectSnapshotFiles(dir: string, base: string, assignedFi
       if (cur.depth > 32) continue;
       const entries = await readdir(cur.dir, { withFileTypes: true }).catch(() => []);
       for (const entry of entries) {
-        if (SKIP_DIR_NAMES.has(entry.name) || isSecretDirName(entry.name)) continue;
+        if (entry.isDirectory() && (SKIP_DIR_NAMES.has(entry.name) || isSecretDirName(entry.name))) continue; // C18-L7
         const rel = cur.prefix ? `${cur.prefix}/${entry.name}` : entry.name;
         if (entry.isDirectory()) stack.push({ dir: path.join(cur.dir, entry.name), prefix: rel, depth: cur.depth + 1 });
         else if (entry.isFile()) rels.push(rel);
@@ -329,10 +331,24 @@ export async function collectSnapshotFiles(dir: string, base: string, assignedFi
     const wanted = relRaw.replace(/^\/+/, '').replace(/\\/g, '/');
     if (!wanted || wanted.split('/').includes('..')) continue;
     const stripped = wanted.replace(/^projects\/[^/]+\//, '');
-    const candidates = snapshotRels.filter((r) =>
-      r === wanted || r === stripped || r.endsWith(`/${wanted}`) || r.endsWith(`/${stripped}`) || wanted.endsWith(`/${r}`));
-    candidates.sort((a, b) => a.length - b.length);
-    const rel = candidates[0] ?? wanted;
+    // C18-M3: rank exact > session-stripped exact > suffix match >
+    // shorter-rel-is-a-suffix. A stray root App.tsx must never beat
+    // the assigned src/App.tsx.
+    const tiers: string[][] = [
+      snapshotRels.filter((r) => r === wanted),
+      snapshotRels.filter((r) => r === stripped),
+      snapshotRels.filter((r) => r.endsWith(`/${wanted}`) || r.endsWith(`/${stripped}`)),
+      snapshotRels.filter((r) => wanted.endsWith(`/${r}`) || stripped.endsWith(`/${r}`)),
+    ];
+    let rel = wanted;
+    for (let t = 0; t < tiers.length; t++) {
+      if (tiers[t].length === 0) continue;
+      // Suffix tiers: closest (shortest) for tier 2, most specific
+      // (longest) for the last-resort tier 3.
+      tiers[t].sort((a, b) => t === 3 ? b.length - a.length : a.length - b.length);
+      rel = tiers[t][0];
+      break;
+    }
     if (collectedRels.has(rel)) continue;
     const segments = rel.split('/');
     const full = path.join(base, rel);
@@ -341,7 +357,7 @@ export async function collectSnapshotFiles(dir: string, base: string, assignedFi
       if (!info.isFile() || info.isSymbolicLink()) { countSkipped(0); collectedRels.add(rel); continue; }
       const name = path.basename(rel);
       if (
-        segments.some((seg) => SKIP_DIR_NAMES.has(seg) || isSecretDirName(seg)) ||
+        segments.slice(0, -1).some((seg) => SKIP_DIR_NAMES.has(seg) || isSecretDirName(seg)) || // C18-L7 final segment may be a file named like a build dir
         isSecretPath(rel) || isSecretBasename(name) || /credentials/i.test(name) ||
         /^id_(rsa|ed25519|ecdsa|dsa)/i.test(name) || /\.(p12|pfx)$/i.test(name)
       ) { countSkipped(info.size); collectedRels.add(rel); continue; }
@@ -516,9 +532,10 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
 
     for (const leased of ordered) {
       if (opts.signal?.aborted) {
-        throw opts.signal.reason instanceof Error
+        // C18-M2: accumulated usage rides the abort error.
+        throw withUsage(opts.signal.reason instanceof Error
           ? opts.signal.reason
-          : new DOMException("Antigravity coder aborted", "AbortError");
+          : new DOMException("Antigravity coder aborted", "AbortError"));
       }
       const remainingMs = deadlineAt - Date.now();
       if (remainingMs <= 0) break;
@@ -561,10 +578,14 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
             signal: opts.signal,
           });
         } catch (err: unknown) {
+          // C18-M2: record usage BEFORE the abort check — an aborted
+          // expensive interaction still spent its tokens.
+          addUsage((err as { usage?: unknown } | null)?.usage);
           // R2-P2-S02-H1: cancellation is not a key failure — do not
           // record it against the key and do not try the next key.
-          if (opts.signal?.aborted) throw err;
-          addUsage((err as { usage?: unknown } | null)?.usage);
+          if (opts.signal?.aborted) {
+            throw err instanceof Error ? withUsage(err) : err;
+          }
           const errMsg = err instanceof Error ? err.message : String(err);
           const status = extractAntigravityErrorStatus(err, errMsg);
           lastErrorMessage = errMsg;
@@ -597,12 +618,20 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
           continue;
         }
         extractedDir = result.snapshotDir;
+        // C18-M2: usage recorded before collect — a collect throw must
+        // not drop the completed task's tokens. (Removed the later
+        // duplicate addUsage below.)
+        addUsage(result.usage);
         let collected: SnapshotCollection | undefined;
         if (result.snapshotDir) {
           // R2-P3-S20-L3: the walk is per-entry fault-tolerant and
           // counts omissions; no all-or-nothing catch that silently
           // degraded a completed build to narration text.
-          collected = await collectSnapshotFiles(result.snapshotDir, result.snapshotDir, opts.assignedFiles ?? []);
+          try {
+            collected = await collectSnapshotFiles(result.snapshotDir, result.snapshotDir, opts.assignedFiles ?? []);
+          } catch (collectErr: unknown) {
+            throw collectErr instanceof Error ? withUsage(collectErr) : collectErr;
+          }
         }
         const files = collected?.files ?? [];
         // M1 (audit slice 20): "incomplete" throws REGARDLESS of how many
@@ -612,7 +641,6 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
         // got to write (the old `files.length === 0` guard did exactly
         // that). The partial files are gone with the snapshot dir, which
         // is the price of an honest failure record.
-        addUsage(result.usage);
         if (result.status === "incomplete") {
           throw withUsage(new Error(
             `Antigravity task ${result.interactionId} incomplete: the ${String(budgetTokens)}-token budget (max_total_tokens) was exhausted before the part finished; the part is recorded as failed so the cheap-chain retry can run`,
@@ -648,6 +676,7 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
           ...(usage ? { usage } : {}),
           keyId: leased.id,
           provider: "gemini",
+          ...(leased.group ? { groupName: leased.group } : {}),
         };
       } finally {
         // Release the lease even when the task threw — a leaked lease
