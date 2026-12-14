@@ -210,7 +210,7 @@ await check('M-2 static: browse_resume no longer consults the background-job reg
   const toolsSrc = readFileSync(path.join(repoRoot, 'server', 'agent', 'nexusTools.ts'), 'utf8');
   assert.ok(!toolsSrc.includes('getJob(jobId)'), 'execBrowseResume must not look the job up in the background-job registry (it never contains browser-worker jobs)');
   assert.ok(toolsSrc.includes('getBrowseJob(jobId)'), 'execBrowseResume must check the pairing-stamped browse-job registry');
-  assert.ok(toolsSrc.includes('recordBrowseJob(result.jobId'), 'execBrowseJob must record the job at creation');
+  assert.ok(toolsSrc.includes('recordBrowseJob(jobId,'), 'execBrowseJob must record the job at creation');
   assert.ok(toolsSrc.includes('resumeBrowseJob(jobId, cookies, resumeWorkerUrl)'), 'execBrowseResume must pass the recorded worker URL to the resume');
   assert.ok(!toolsSrc.includes("from './jobs.ts'"), 'nexusTools must no longer import the background-job registry for browse jobs');
 });

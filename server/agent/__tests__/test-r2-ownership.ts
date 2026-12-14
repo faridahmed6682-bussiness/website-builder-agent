@@ -477,7 +477,7 @@ await check('source: OAuth start binds the state; callback uses the binding, not
   // C1b: start resolves the pairing once, refuses cookie-less/revoked
   // starts, and binds the state to that pairing.
   assert.ok(serverText.includes('const pairingId = resolvePairingId(req);'), 'oauth/start must resolve the pairing');
-  assert.ok(serverText.includes('newOAuthState(pairingId)'), 'oauth/start must bind the state to the pairing');
+  assert.ok(serverText.includes('newOAuthState(pairingId,'), 'oauth/start must bind the state to the pairing');
   assert.ok(serverText.includes('consumeOAuthStateOwner(state)'), 'oauth/callback must consume via the binding');
   assert.ok(serverText.includes('storeGitHubToken(token, \'oauth\', bound.pairingId)'), 'oauth/callback must store into the bound slot');
 });

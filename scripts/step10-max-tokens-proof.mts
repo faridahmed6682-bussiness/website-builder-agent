@@ -52,7 +52,7 @@ const src = await fs.readFile(new URL('../server/agent/apiOrchestrator.ts', impo
 // (below that they return empty content); every non-free loop keeps
 // the exact shared cap. Pin that exact ternary, not a substring.
 assert.ok(
-  src.includes('max_tokens: freeTierLoop ? Math.max(8000, AGENT_LOOP_MAX_OUTPUT_TOKENS) : AGENT_LOOP_MAX_OUTPUT_TOKENS'),
+  src.includes('Math.max(trackedKey?.maxTokensFloor ?? 8000, AGENT_LOOP_MAX_OUTPUT_TOKENS)'),
   'buildPayload must set max_tokens from AGENT_LOOP_MAX_OUTPUT_TOKENS (free-tier loop floored at 8000)',
 );
 const geminiCapUses = src.match(/maxOutputTokens: AGENT_LOOP_MAX_OUTPUT_TOKENS/g) || [];

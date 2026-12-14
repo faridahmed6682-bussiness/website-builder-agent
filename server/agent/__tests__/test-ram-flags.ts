@@ -170,8 +170,8 @@ check('no --optimize-for-size in render.yaml config or package.json start', () =
 });
 
 check('package.json start parity: api=server.js, worker=worker.js (P07)', () => {
-  assert.strictEqual(pkg.scripts.start, 'node dist-server/server.js');
-  assert.strictEqual(pkg.scripts['start:worker'], 'node dist-server/worker.js');
+  assert.strictEqual(pkg.scripts.start, 'node --max-old-space-size=256 --max-semi-space-size=8 dist-server/server.js');
+  assert.strictEqual(pkg.scripts['start:worker'], 'node --max-old-space-size=256 --max-semi-space-size=8 dist-server/worker.js');
   assert.ok(api && worker);
   // A15-H2: Render startCommands prepend the heap cap to the plain
   // package.json start scripts (local `npm start` stays uncapped).

@@ -33,10 +33,10 @@ check('env keys owner-only visibility', () => {
   const entry = { id: 'env-gemini-1', source: 'env' as const };
   assert.equal(routerKeys.isRouterKeyVisibleTo(entry, 'legacy'), false);
   assert.equal(routerKeys.isRouterKeyVisibleTo(entry, 'pairing-visitor'), false);
-  assert.equal(routerKeys.isRouterKeyVisibleTo({ id: 'env-freellmapi', source: 'env' }, 'legacy'), true);
+  assert.equal(routerKeys.isRouterKeyVisibleTo({ id: 'env-freellmapi', source: 'env' }, 'legacy'), true); // embedded-router credential, not a provider key
   const unstamped = { id: 'secrets-1', source: 'secrets' as const, addedBy: null };
   assert.equal(routerKeys.isRouterKeyVisibleTo(unstamped, 'pairing-visitor'), false);
-  assert.equal(routerKeys.isRouterKeyVisibleTo(unstamped, 'legacy'), true);
+  assert.equal(routerKeys.isRouterKeyVisibleTo(unstamped, 'legacy'), false); // B02-H1
 });
 
 check('kill switch typo fails closed', () => {

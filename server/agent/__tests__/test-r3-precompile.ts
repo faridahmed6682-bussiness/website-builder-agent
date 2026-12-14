@@ -146,7 +146,7 @@ await check('P2 package.json build runs the esbuild server bundle step', async (
   );
   assert.ok(buildServer.includes('--outfile=dist-server/server.js'), 'build:server must emit dist-server/server.js');
   assert.ok((pkg.scripts.build ?? '').includes('build:server'), '`npm run build` must invoke build:server');
-  assert.ok((pkg.scripts.start ?? '').includes('node dist-server/server.js'), '`npm start` must run plain node on the bundle');
+  assert.ok((pkg.scripts.start ?? '').includes('dist-server/server.js'), '`npm start` must run plain node on the bundle');
 });
 
 await check('P2 render.yaml starts plain node on the bundle', async () => {

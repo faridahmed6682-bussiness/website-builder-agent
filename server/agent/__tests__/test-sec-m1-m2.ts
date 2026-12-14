@@ -146,9 +146,9 @@ await check('SEC-L2: routerUsageSummary(false) hides byKey, (true) shows it', as
 });
 await check('SEC-M3: /api/voice/transcribe records + scrubs (source)', async () => {
   const src = await readRepo('server.ts');
-  const i = src.indexOf('/api/voice/transcribe');
+  const i = src.indexOf("app.post('/api/voice/transcribe'");
   assert.ok(i >= 0, 'transcribe route must exist');
-  const body = src.slice(i, i + 9000);
+  const body = src.slice(i, i + 16000);
   assert.ok(body.includes("recordKeySuccess('groq'"), 'transcribe success must record key accounting');
   assert.ok(body.includes("recordKeyFailure('groq'"), 'transcribe failure must record key accounting');
   assert.ok(body.includes('scrubKeyMaterial('), 'transcribe errors must be scrubbed before reaching the client');

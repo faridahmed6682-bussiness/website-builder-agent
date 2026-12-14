@@ -264,8 +264,8 @@ await check('M2: routeChatCompletion threads ownerKey into listRouterKeys', asyn
     'speakText signed-out path must still scope its pool by ownerKey',
   );
   assert.ok(!tts.includes('unfiltered'), 'speakText must never read the unfiltered pool');
-  assert.ok(tts.includes('speakText(text, { voice, ownerKey, googleSub })'), 'handleVoiceSpeak must pass the caller ownerKey + googleSub');
-  assert.ok(tts.includes('speakText(text, { voice, ownerKey })'), 'handleVoiceSpeak signed-out path must pass the caller ownerKey');
+  assert.ok(tts.includes('speakText(text, { voice, ownerKey, googleSub, signal: disconnect.signal })'), 'handleVoiceSpeak must pass the caller ownerKey + googleSub');
+  assert.ok(tts.includes('speakText(text, { voice, ownerKey, signal: disconnect.signal })'), 'handleVoiceSpeak signed-out path must pass the caller ownerKey');
   const live = await fs.readFile(path.join(REPO_ROOT, 'server', 'agent', 'voiceLive.ts'), 'utf-8');
   assert.ok(live.includes('readGeminiKeysFromStores(this.ownerKey)'), 'VoiceLiveSession must list its own owner’s keys');
 });

@@ -272,7 +272,7 @@ await check('W2/W4 legacy-adoption + throttle hard caps wired in server.ts', () 
   const guardsText = fs.readFileSync(path.join(repoRoot, 'server', 'agent', 'auditPass1Guards.ts'), 'utf-8');
   assert.ok(guardsText.includes('constructor(maxEntries: number = 5000)'), 'throttle hard-cap constant');
   assert.ok(serverText.includes('new SlidingWindowBuckets()'), 'throttles use bounded sliding-window buckets');
-  assert.ok(serverText.includes('buckets.check([`pair:${pairingId}`, ipKey], [max, max * 6]'), 'dual pairing+ip throttle wired');
+  assert.ok(serverText.includes('buckets.check([pairKey, ipKey], [max, max * 3]'), 'dual pairing+ip throttle wired');
 });
 
 if (failures.length) {

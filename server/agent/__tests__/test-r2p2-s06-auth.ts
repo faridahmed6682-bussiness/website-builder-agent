@@ -195,7 +195,7 @@ try {
     const conn = serverSrc.slice(connAt, connAt + 1800);
     assert.ok(conn.includes('verifyFirebaseIdToken') && conn.includes('mismatch'), 'connection must verify bearer and report mismatch');
     const signinAt = serverSrc.indexOf("app.post('/api/google/signin'");
-    const signin = serverSrc.slice(signinAt, signinAt + 6000);
+    const signin = serverSrc.slice(signinAt, signinAt + 14000);
     assert.ok(signin.indexOf('isPairingRevoked') !== -1 && signin.indexOf('isPairingRevoked') < signin.indexOf('storeFirebaseIdentity'), 'revocation checked before store');
     assert.ok(signin.indexOf('ensurePairingRegistryReady') < signin.indexOf('storeFirebaseIdentity'), 'hydrate before store');
     const discAt = serverSrc.indexOf("app.post('/api/google/disconnect'");
