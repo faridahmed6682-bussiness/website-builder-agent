@@ -103,7 +103,7 @@ async function main(): Promise<void> {
   await check('visibility: unstamped keys keep the pairing rule', () => {
     assert.equal(isRouterKeyVisibleTo({ id: 'k1', source: 'secrets', addedBy: 'pairing-a' }, 'pairing-a', UID_A), true);
     assert.equal(isRouterKeyVisibleTo({ id: 'k1', source: 'secrets', addedBy: 'pairing-a' }, 'pairing-b', UID_A), false);
-    assert.equal(isRouterKeyVisibleTo({ id: 'k1', source: 'secrets', addedBy: null }, 'legacy', UID_A), true);
+    assert.equal(isRouterKeyVisibleTo({ id: 'k1', source: 'secrets', addedBy: null }, 'legacy', UID_A), false); // B02-H1 bare legacy owns nothing
   });
 
   await check('restore gating: canRestoreServerKeys needs a verified uid', () => {

@@ -83,6 +83,8 @@ const fakeDb = new FakeFirestore();
 
 const pools = await import('../userKeyPools.ts');
 const keyState = await import('../keyState.ts');
+const pairingRegistry = await import('../pairingRegistry.ts');
+pairingRegistry.registerPairing('owner-pairing-test', { claimOwnerIfNone: true });
 
 const failures: string[] = [];
 let checks = 0;
@@ -199,9 +201,13 @@ async function main(): Promise<void> {
           { provider: 'gemini', apiKey: 'AIzaSyA-legacy-a2-1234567890' },
         ],
         UID_A,
-        'legacy',
+        'owner-pairing-test',
       );
       assert.equal(result.claimedCount, 2);
+      // B02-H1: bare legacy claims nothing.
+      assert.equal(pools.claimLegacyKeysForGoogleSub(
+        [{ provider: 'gemini', apiKey: 'AIzaSy-legacy-x', addedBy: 'legacy' }], UID_A, 'legacy',
+      ).claimedCount, 0);
       // The claim stamp lives on `googleSub` — the canonical key-record
       // field (see LegacyKeyStamp in userKeyPools.ts and every
       // isStoreKeyVisibleToOwner / loadSecrets consumer). `googleUid`
@@ -219,11 +225,11 @@ async function main(): Promise<void> {
           { provider: 'gemini', apiKey: 'AIzaSyA-legacy-a2-1234567890' },
         ],
         UID_A,
-        'legacy',
+        'owner-pairing-test',
       );
       assert.equal(first.claimedCount, 2);
       // B claiming the same (now A-stamped) bucket claims nothing.
-      const second = pools.claimLegacyKeysForGoogleSub(first.claimed, UID_B, 'legacy');
+      const second = pools.claimLegacyKeysForGoogleSub(first.claimed, UID_B, 'owner-pairing-test');
       assert.equal(second.claimedCount, 0);
       assert.ok(second.claimed.every((k) => (k as { googleSub?: string | null }).googleSub === UID_A));
     });

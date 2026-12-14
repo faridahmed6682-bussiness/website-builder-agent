@@ -69,6 +69,8 @@ process.env.BROWSER_WORKER_KEY = '';
 const keyState = await import('../keyState.ts');
 const routerKeys = await import('../../router/keys.ts');
 const router = await import('../../router/index.ts');
+const pairingRegistry = await import('../pairingRegistry.ts');
+pairingRegistry.registerPairing('owner-pairing-test', { claimOwnerIfNone: true });
 const express = (await import('express')).default;
 
 const failures: string[] = [];
@@ -216,7 +218,7 @@ await check('L5: a failed remove keeps the key usable (no resurrection on restar
   fs.mkdirSync(KEYS_FILE, { recursive: true }); // save now fails EISDIR
   let thrown: unknown;
   try {
-    await routerKeys.removeRouterKey(id);
+    await routerKeys.removeRouterKey(id, 'owner-pairing-test');
   } catch (err) {
     thrown = err;
   }
@@ -224,7 +226,7 @@ await check('L5: a failed remove keeps the key usable (no resurrection on restar
   const listed = await routerKeys.listRouterKeys('gemini', { unfiltered: true });
   assert.strictEqual(listed.some((k) => k.key === GEM_C), true, 'a key whose remove failed must keep being used');
   fs.rmdirSync(KEYS_FILE);
-  assert.strictEqual(await routerKeys.removeRouterKey(id), 'ok', 'the retry after the disk recovers must succeed');
+  assert.strictEqual(await routerKeys.removeRouterKey(id, 'owner-pairing-test'), 'ok', 'the retry after the disk recovers must succeed');
   const listedAfter = await routerKeys.listRouterKeys('gemini', { unfiltered: true });
   assert.strictEqual(listedAfter.some((k) => k.key === GEM_C), false, 'the removed key must be gone');
 });
@@ -355,7 +357,7 @@ await check('L4: a plain cancel keeps the old accounting (usage stands, no failu
   await reader.read();
   await reader.cancel(); // plain cancel — consumer went away
   assert.strictEqual(reported, null, 'a plain cancel must not report a provider failure');
-  const summary = await router.routerUsageSummary();
+  const summary = await router.routerUsageSummary(true);
   assert.ok(summary.byModel.find((m) => m.model === MODEL), 'a plain-cancelled stream keeps its usage row');
 });
 

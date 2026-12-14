@@ -396,12 +396,13 @@ function pruneOldDays(s: FreeTierUsageState, nowMs: number): void {
 }
 export const FREE_TIER_STATE_MAX_BYTES = 800_000;
 function compactState(s: FreeTierUsageState): string {
-  let json = JSON.stringify(s);
+  // Non-mutating: compact a copy, live state keeps identities.
+  const copy = JSON.parse(JSON.stringify(s)) as FreeTierUsageState;
+  let json = JSON.stringify(copy);
   if (json.length <= FREE_TIER_STATE_MAX_BYTES) return json;
-  const daysAsc = Object.keys(s.days).sort();
-  for (const day of daysAsc) {
-    s.days[day].identities = {};
-    json = JSON.stringify(s);
+  for (const day of Object.keys(copy.days).sort()) {
+    copy.days[day].identities = {};
+    json = JSON.stringify(copy);
     if (json.length <= FREE_TIER_STATE_MAX_BYTES) return json;
   }
   return json;
@@ -586,6 +587,7 @@ export async function flushFreeTierCaps(): Promise<void> {
 // ---------------------------------------------------------------------------
 
 let processSalt: string | null = null;
+let saltWarned = false;
 function hashSalt(): string {
   // Stable operator salt preferred; otherwise derive from any
   // configured lane secret so keyless-only deployments with a
@@ -600,7 +602,13 @@ function hashSalt(): string {
     || process.env.CLOUDFLARE_WORKERS_AI_TOKEN
     || process.env.WORKER_SHARED_SECRET
     || process.env.SERVER_AUTH_TOKEN;
-  if (configured) return configured;
+  if (configured) {
+    if (!process.env.FREE_TIER_IDENTITY_SALT && !saltWarned) {
+      saltWarned = true;
+      console.warn('[free-tier] FREE_TIER_IDENTITY_SALT unset — identity buckets derive from a lane key and reset on rotation. Set a stable salt.');
+    }
+    return configured;
+  }
   // A20-M10: never a public constant salt (dictionary-reversible).
   // Per-process random salt; metrics buckets reset on restart.
   if (!processSalt) {
@@ -652,7 +660,8 @@ const activeSlots = new Map<string, FreeSlot>();
 // queue (hashed pairing -> first-refused ms); when the slot frees,
 // the oldest waiter goes first instead of whoever polls fastest
 // or the just-finished visitor retaking it back-to-back.
-const freeWaiters = new Map<string, number>();
+const freeWaiters = new Map<string, { sinceMs: number; ip: string }>();
+let slotFreeSinceMs: number | null = null;
 const FREE_WAITER_TTL_MS = 90_000;
 let ownerActiveCount = 0;
 let lastOwnerActivityMs = 0;
@@ -677,13 +686,10 @@ function refuse(reason: FreeTierReason, retryAfterSeconds?: number): FreeAdmissi
 function dayUsage(s: FreeTierUsageState, day: string): DayUsage {
   return s.days[day] ?? (s.days[day] = emptyDay());
 }
-const identityCounts = new WeakMap<DayUsage, number>();
 function identityCount(day: DayUsage): number {
-  let n = identityCounts.get(day);
-  if (n === undefined) { n = Object.keys(day.identities).length; identityCounts.set(day, n); }
-  return n;
+  return Object.keys(day.identities).length; // always fresh (deletions count)
 }
-function noteIdentityAdded(day: DayUsage): void { identityCounts.set(day, identityCount(day) + 1); }
+function noteIdentityAdded(_day: DayUsage): void { /* count is computed fresh */ }
 
 function monthAwakeMs(s: FreeTierUsageState, day: string): number {
   const month = day.slice(0, 7);
@@ -753,22 +759,31 @@ function concurrencyRefusal(
   nowMs: number = Date.now(),
 ): FreeAdmission | null {
   reapStaleSlots(nowMs);
-  for (const [key, since] of freeWaiters) {
-    if (nowMs - since > FREE_WAITER_TTL_MS) freeWaiters.delete(key);
+  for (const [key, w] of freeWaiters) {
+    if (nowMs - w.sinceMs > FREE_WAITER_TTL_MS) freeWaiters.delete(key);
   }
   if (isBuild && ownerActiveCount > 0) return refuse('FREE_TIER_BUSY', 60);
   if (activeSlots.size >= cfg.concurrency) {
+    slotFreeSinceMs = null;
     if (hashed.pairing && !freeWaiters.has(hashed.pairing)) {
-      if (freeWaiters.size >= 1000) freeWaiters.delete(freeWaiters.keys().next().value as string);
-      freeWaiters.set(hashed.pairing, nowMs);
+      const sameIp = [...freeWaiters.values()].filter((w) => w.ip === hashed.ip).length;
+      if (sameIp < 3) {
+        if (freeWaiters.size >= 1000) freeWaiters.delete(freeWaiters.keys().next().value as string);
+        freeWaiters.set(hashed.pairing, { sinceMs: nowMs, ip: hashed.ip });
+      }
     }
     return refuse('FREE_TIER_BUSY', 30);
   }
+  if (slotFreeSinceMs === null) slotFreeSinceMs = nowMs;
   if (freeWaiters.size > 0 && hashed.pairing) {
     const oldestWaiter = freeWaiters.keys().next().value as string;
     if (oldestWaiter !== hashed.pairing) {
-      if (!freeWaiters.has(hashed.pairing)) freeWaiters.set(hashed.pairing, nowMs);
-      return refuse('FREE_TIER_BUSY', 15);
+      // Grace: oldest waiter had 10s after slot freed to return.
+      if (nowMs - slotFreeSinceMs <= 10_000) {
+        if (!freeWaiters.has(hashed.pairing)) freeWaiters.set(hashed.pairing, { sinceMs: nowMs, ip: hashed.ip });
+        return refuse('FREE_TIER_BUSY', 15);
+      }
+      freeWaiters.delete(oldestWaiter);
     }
   }
   let pairingActive = 0;
@@ -1030,9 +1045,9 @@ export function noteFreeTierUpstreamFailure(
   }
 }
 
-export function noteFreeTierUpstreamSuccess(opts?: { nowMs?: number }): void {
+export function noteFreeTierUpstreamSuccess(opts?: { nowMs?: number; attemptStartedAtMs?: number }): void {
   const nowMs = opts?.nowMs ?? Date.now();
-  noteFreeProviderSuccess('freeai');
+  noteFreeProviderSuccess('freeai', opts?.attemptStartedAtMs);
   const s = loadState(nowMs);
   if (s.breakerUntilMs > 0 && s.breakerUntilMs <= nowMs) {
     s.breakerUntilMs = 0; s.breakerClearedAtMs = nowMs;
@@ -1090,6 +1105,7 @@ export function freeTierVisitorStatus(
   opts?: { nowMs?: number },
 ): {
   available: boolean;
+  busy: boolean;
   dailyLimit: null;
   remainingToday: null;
   resetsAt: null;
@@ -1100,9 +1116,9 @@ export function freeTierVisitorStatus(
   const available = freeTierEnabled()
     && !(mirrorConfigured && !mirrorHydrated)
     && hasAvailableFreeLane(process.env, 'chat', nowMs)
-    && hasAvailableFreeLane(process.env, 'coding', nowMs) // banner promises chat AND building (A29-H3)
-    && activeSlots.size < freeTierCapsConfig().concurrency;
-  return { available, dailyLimit: null, remainingToday: null, resetsAt: null };
+    && hasAvailableFreeLane(process.env, 'coding', nowMs);
+  const busy = activeSlots.size >= freeTierCapsConfig().concurrency;
+  return { available, busy, dailyLimit: null, remainingToday: null, resetsAt: null };
 }
 
 /** Test-only: drop all in-memory state so the next call reloads
@@ -1120,6 +1136,7 @@ export function resetFreeTierCapsForTests(): void {
   pendingMirrorSave = null;
   activeSlots.clear();
   freeWaiters.clear();
+  slotFreeSinceMs = null;
   ownerActiveCount = 0;
   lastOwnerActivityMs = 0;
   awakeSegmentStartedMs = null;

@@ -95,7 +95,8 @@ await check('status: admission never decrements a limit; breaker closes the tier
   assert.equal(admission.ok, true);
   const after = freeTierVisitorStatus({ pairingId: PAIR, ip: '1.2.3.4', uid: null }, { nowMs: T0 });
   assert.equal(after.remainingToday, null);
-  assert.equal(after.available, false, 'slot occupied: status must not promise availability');
+  assert.equal(after.available, true, 'B11-L5: busy slot does not flicker available off');
+  assert.equal(after.busy, true, 'busy reported separately');
   releaseFreeSlot(admission.slotId);
   assert.equal(freeTierVisitorStatus({ pairingId: PAIR, ip: '1.2.3.4', uid: null }, { nowMs: T0 }).available, true);
   noteFreeTierUpstreamFailure({ status: 429, retryAfterSeconds: 600 }, { nowMs: T0 });

@@ -36,7 +36,7 @@
 // full tool output. If the cheap model makes bad tool choices, the guardrail
 // escalates that turn to an OpenRouter free model (see apiOrchestrator.ts).
 // Hydrogen is never the escalation target.
-import { getChainForTask, verifyLive, noteModelAttempt, recordModelSuccess, recordModelFailure, isModelFault400, getPreferredModelForTask, type TaskKind } from './modelChain.ts';
+import { getChainForTask, verifyLive, noteModelAttempt, recordModelSuccess, recordModelFailure, isModelFault400, getPreferredModelForTask, isModelHealthy, isExplicitModelAdmissible, validateFreeLlmApiUrl, type TaskKind } from './modelChain.ts';
 import { scrubKeyMaterial } from './keyScrub.ts';
 import { readCappedBodyTextOrThrow } from './cappedBody.ts';
 import { isOwnerPairing } from './pairingRegistry.ts';
@@ -235,7 +235,10 @@ function verifiedEnvChain(varName: string): string[] | null {
  * the limit cut, so a chain can hold up to limit + 3 entries.
  */
 function prependPreferredModel(pref: string | undefined, chain: string[]): string[] {
-  if (!pref) return chain;
+  // Owner preferences apply only to owner/admin turns, healthy only.
+  const idn = currentTurnIdentity();
+  if (!pref || !(idn?.isOwnerOrAdmin || isOwnerPairing(idn?.ownerKey))) return chain;
+  if (!isModelHealthy(pref)) return chain;
   return [pref, ...chain.filter((m) => m !== pref)];
 }
 
@@ -403,6 +406,9 @@ export interface ChatOnceOptions {
   perAttemptTimeoutMs?: number;
   /** External FreeLLMAPI is owner/admin only (Pass1 A02-H2). */
   isOwnerOrAdmin?: boolean;
+  /** Explicit server-internal opt-in (B03-H3). Absent identity +
+   * absent internal = fail closed, never owner/unfiltered. */
+  internal?: boolean;
 }
 
 /** Single non-streaming chat completion; tries each model in the chain in order. */
@@ -414,7 +420,8 @@ export async function chatOnce(rawOpts: ChatOnceOptions): Promise<{ text: string
   // acts for the owner ('legacy' slot). A visitor turn always enters
   // a turn identity in apiOrchestrator, so visitor sub-calls keep
   // their own identity and never gain env/external access here.
-  const internalCall = !turnIdn && rawOpts.isOwnerOrAdmin === undefined
+  const internalCall = rawOpts.internal === true && !turnIdn
+    && rawOpts.isOwnerOrAdmin === undefined
     && (rawOpts.ownerKey === undefined || rawOpts.ownerKey === 'legacy');
   const opts: ChatOnceOptions = {
     ...rawOpts,
@@ -422,21 +429,18 @@ export async function chatOnce(rawOpts: ChatOnceOptions): Promise<{ text: string
     googleSub: rawOpts.googleSub ?? turnIdn?.googleSub ?? undefined,
     isOwnerOrAdmin: rawOpts.isOwnerOrAdmin ?? turnIdn?.isOwnerOrAdmin ?? (internalCall ? true : undefined),
   };
-  const rawBaseUrl = (process.env.FREE_LLM_API_URL || '').replace(/\/$/, '');
   const apiKey = process.env.FREE_LLM_API_KEY || '';
-  let baseUrl = '';
-  if (rawBaseUrl) {
+  let baseUrl = validateFreeLlmApiUrl(process.env.FREE_LLM_API_URL) ?? '';
+  if (!baseUrl && process.env.FREE_LLM_API_URL) {
+    // Test-host allowance (non-deployed test env only).
     try {
-      const u = new URL(rawBaseUrl);
-      const loopback = u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '::1';
+      const u = new URL(process.env.FREE_LLM_API_URL);
       const deployed = process.env.RENDER === 'true' || Boolean(process.env.RENDER_EXTERNAL_URL);
-      const testHost = !deployed && process.env.NODE_ENV === 'test'
-        && (u.hostname.endsWith('.test') || u.hostname.endsWith('.example'));
-      if ((u.protocol === 'https:' || (u.protocol === 'http:' && (loopback || testHost))) && !u.username && !u.password && !u.search && !u.hash) {
+      if (!deployed && process.env.NODE_ENV === 'test' && u.protocol === 'http:'
+        && (u.hostname.endsWith('.test') || u.hostname.endsWith('.example'))
+        && !u.username && !u.password && !u.search && !u.hash) {
         baseUrl = `${u.origin}${u.pathname.replace(/\/+$/, '')}`;
-      } else {
-        console.error('[llm] FREE_LLM_API_URL rejected (must be https or loopback, no credentials/query) — using embedded router.');
-      }
+      } else console.error('[llm] FREE_LLM_API_URL rejected — using embedded router.');
     } catch { console.error('[llm] FREE_LLM_API_URL malformed — using embedded router.'); }
   }
   const externalAllowed = opts.isOwnerOrAdmin === true || isOwnerPairing(opts.ownerKey);
@@ -445,7 +449,9 @@ export async function chatOnce(rawOpts: ChatOnceOptions): Promise<{ text: string
     console.error('[llm] WARNING: external FreeLLMAPI mode active for owner/admin turns — per-user pools/budgets/leases are bypassed on that path.');
   }
   const useEmbeddedRouter = !baseUrl || !apiKey || !externalAllowed;
-  const chain = [...new Set(opts.chain?.length ? opts.chain : chatChain())];
+  const maxTokens = Math.max(1, Math.min(128_000, Math.floor(opts.maxTokens || 4000)));
+  const rawChain = [...new Set(opts.chain?.length ? opts.chain : chatChain())];
+  const chain = rawChain.filter((m) => m.startsWith('auto:') || isExplicitModelAdmissible(m));
   // R2-P2-S03-L1: the 5 s floor applies only to the default — an
   // explicit smaller timeoutMs is a deadline-capped caller's remaining
   // budget and is honoured as given.
@@ -513,7 +519,7 @@ export async function chatOnce(rawOpts: ChatOnceOptions): Promise<{ text: string
         // quality chain and burn Hydrogen on a cheap-only sub-call.
         chain,
         messages,
-        max_tokens: opts.maxTokens || 4000,
+        max_tokens: maxTokens,
         reasoning_effort: opts.reasoningEffort,
         stream: false,
         pinKeyId: opts.pinKeyId,
@@ -592,7 +598,9 @@ export async function chatOnce(rawOpts: ChatOnceOptions): Promise<{ text: string
   // failure, so a dead network walked the whole chain burning a timeout
   // per model.
   let transportFailures = 0;
-  for (const model of chain) {
+  const externalChain = [...chain.filter((m) => m.startsWith('auto:') || isModelHealthy(m)),
+    ...chain.filter((m) => !m.startsWith('auto:') && !isModelHealthy(m))];
+  for (const model of externalChain) {
     // R2-P2-S03-L3: a pre-aborted caller signal counts no phantom
     // attempt — check before noteModelAttempt, not after the fetch
     // rejects. The abort reason surfaces unchanged (AbortError for a
@@ -630,7 +638,7 @@ export async function chatOnce(rawOpts: ChatOnceOptions): Promise<{ text: string
             body: JSON.stringify({
               model,
               messages,
-              max_tokens: opts.maxTokens || 4000,
+              max_tokens: maxTokens,
               ...(effort ? { reasoning_effort: effort } : {}),
               stream: false,
             }),
@@ -666,9 +674,9 @@ export async function chatOnce(rawOpts: ChatOnceOptions): Promise<{ text: string
           clearTimeout(timer);
         }
         if (!res.ok) {
-          if (res.status === 400 && effort) {
+          if (res.status === 400 && effort && /reasoning[_ ]?effort|thinking|\beffort\b/i.test(text)) {
             lastErr = new Error(`Model ${model} rejected reasoning_effort=${effort}; retrying without it.`);
-            continue; // retry same model without the effort flag
+            continue;
           }
           // R2-P1-S03-L2: a 400 whose body does NOT name the model is a
           // request fault (bad prompt / oversized image / max_tokens
@@ -978,8 +986,10 @@ export function routeTurnModel(prompt: string, configuredDefault: string, taskOv
     const chain = planningChain();
     return chain[0] || configuredDefault;
   }
-  const taskPref = getPreferredModelForTask(task === 'coding' ? 'coding' : 'chat');
-  if (taskPref) return taskPref;
+  const idn = currentTurnIdentity();
+  const taskPref = (idn?.isOwnerOrAdmin || isOwnerPairing(idn?.ownerKey))
+    ? getPreferredModelForTask(task === 'coding' ? 'coding' : 'chat') : undefined;
+  if (taskPref && isModelHealthy(taskPref)) return taskPref;
   return cheapChain()[0] || configuredDefault;
 }
 

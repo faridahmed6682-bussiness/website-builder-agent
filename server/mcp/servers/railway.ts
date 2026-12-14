@@ -790,7 +790,7 @@ export async function readRailwayMcpConfig(
   let credentialsUndecryptable = false;
   if (typeof serialized === 'string') {
     try {
-      const decrypted = await decryptSecretString(serialized);
+      const decrypted = await decryptSecretString(serialized, `${clean}:railway:apiToken`);
       if (decrypted && isValidRailwayApiToken(decrypted)) apiToken = decrypted;
       else credentialsUndecryptable = true;
     } catch {
@@ -834,7 +834,7 @@ export async function writeRailwayMcpConfig(
     throw new Error('Stored Railway MCP config is malformed — re-save it in Keys → MCP Servers.');
   }
   const encrypted: Record<string, string> = { ...(existing?.credentials ?? {}) };
-  if (token) encrypted.apiToken = await encryptSecretString(token);
+  if (token) encrypted.apiToken = await encryptSecretString(token, `${clean}:railway:apiToken`);
   // writeEnabled: an explicit value in this call wins; otherwise the
   // stored value survives (a token-only save must not silently
   // switch writes off — or on).

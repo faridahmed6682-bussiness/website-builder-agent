@@ -186,7 +186,7 @@ await check('SEC-L8: catalog refresh passes the requester owner key (source)', a
   // so an owner whose keys live only in the store/Firestore pool gets
   // live discovery from on-demand refresh (fix-29 step 15).
   assert.ok(mc.includes('export function refreshCatalog(ownerKey?: string, googleSub?: string | null)'), 'refreshCatalog must take the owner key and the requester googleSub');
-  assert.ok(mc.includes("listProviderKeys('gemini', ownerKey, { googleSub, unfiltered: ownerKey === undefined })"), 'refresh must read requester keys; unfiltered only for server-side no-requester discovery');
+  assert.ok(mc.includes("listProviderKeys('gemini', ownerKey, { googleSub, envOnly: ownerKey === undefined && !googleSub })"), 'B03: refresh reads requester keys; no-identity boot/timer refresh is env-only, never unfiltered');
   const refreshStart = mc.indexOf('export function refreshCatalog(');
   assert.ok(refreshStart >= 0, 'refreshCatalog must exist');
   const refreshBody = mc.slice(refreshStart, refreshStart + 7000);

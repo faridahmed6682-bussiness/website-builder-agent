@@ -425,7 +425,7 @@ export async function writeMcpConfigDoc(
     if (typeof value !== 'string' || !value.trim()) {
       throw new Error(`Credential field ${field} must be a non-empty string.`);
     }
-    encryptedPatch[field] = await encryptSecretString(value);
+    encryptedPatch[field] = await encryptSecretString(value, `${clean}:${serverId}:${field}`);
   }
   // R2-P3-S21-L7: read-merge-write inside a Firestore transaction.
   // The old shape (strict-read, merge in memory, full-doc set) let
@@ -515,7 +515,7 @@ export async function readMcpCredentialsForSpawnChecked(
   const undecryptableFields: string[] = [];
   if (doc?.credentials) {
     for (const [field, serialized] of Object.entries(doc.credentials)) {
-      const value = await decryptSecretString(serialized);
+      const value = await decryptSecretString(serialized, `${clean}:${serverId}:${field}`);
       if (value === null) {
         console.error('[mcp-config] A stored MCP credential could not be decrypted — it must be re-entered.');
         // L2 (audit round 2): the field must read ABSENT, not fall
