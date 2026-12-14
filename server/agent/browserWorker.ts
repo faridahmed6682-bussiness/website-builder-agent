@@ -2176,7 +2176,7 @@ async function startLiveSessionInner(
     pendingNonOwnerLiveStarts += 1;
   }
   try {
-    return await createLiveSessionOnWorker(cfg, url, owner, opts, isNonOwnerStart);
+    return await createLiveSessionOnWorker(cfg, url, owner, opts, isNonOwnerStart, cookieStoreExempt);
   } finally {
     if (isNonOwnerStart) pendingNonOwnerLiveStarts -= 1;
   }
@@ -2190,6 +2190,7 @@ async function createLiveSessionOnWorker(
   owner: string,
   opts: { width?: number; height?: number; signal?: AbortSignal } | undefined,
   _isNonOwnerStart: boolean,
+  cookieStoreExempt: boolean,
 ): Promise<LiveSessionInfo> {
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   // The worker is already awake (woken above) — start the session.

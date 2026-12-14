@@ -13178,6 +13178,12 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
         return;
       }
       addLlmStep(usageLedger, { kind: 'llm', agent: 'main', model, tier: costTierOfModel(model), promptTokens: usage?.prompt_tokens ?? estimateTokens(initialLastMessage), completionTokens: usage?.completion_tokens ?? estimateTokens(text), estimated: !usage });
+      if (freeTierCandidate && freeProviderId) {
+        const lane = freeProviderById(freeProviderId);
+        if (lane?.terms.trainOnPrompts || lane?.cautionLabel) {
+          sendEvent({ type: 'action', action: `⚠️ এই উত্তরটা ${lane.label} ফ্রি লেন থেকে এসেছে${lane.terms.trainOnPrompts ? ' — এই লেন আপনার লেখা মডেল শেখাতে ব্যবহার করতে পারে, গোপন কোড/চাবি দেবেন না' : ' (সতর্ক লেন)'}` });
+        }
+      }
       sendEvent({ type: 'text', text });
       finalAssistantText = text;
       sendEvent({ type: 'done', fullText: text, model, direct: false, apiCalls: 1 });

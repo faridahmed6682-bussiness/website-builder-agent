@@ -11192,7 +11192,6 @@ export async function executeServerTool(
         // validator as every other FREE_LLM_API_URL consumer.
         const { validateFreeLlmApiUrl } = await import('./modelChain.ts');
         const freeLlmImageUrl = validateFreeLlmApiUrl(process.env.FREE_LLM_API_URL) || '';
-        const freeLlmImageUrl = (process.env.FREE_LLM_API_URL || '').trim();
         // C16-H1: no pairing is NEVER the owner (mirrors isOwnerRequest);
         // identity is pairing/googleSub, never the rotatable sessionId.
         const imgOwner = execCtx?.pairingId != null && isOwnerKey(ownerKeyForPairing(execCtx.pairingId));

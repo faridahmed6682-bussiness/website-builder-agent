@@ -3,7 +3,7 @@ import type { NextFunction, Request, Response } from 'express';
 import http from 'http';
 import path from 'path';
 import fs from 'fs/promises';
-import { createReadStream, lstatSync, readFileSync, statSync } from 'fs';
+import { createReadStream, lstatSync, mkdirSync, readFileSync, statSync } from 'fs';
 import crypto from 'crypto';
 import { createGzip, gzip as gzipAsync } from 'zlib';
 /** C14-L1: honour q=0 — `gzip;q=0` means NOT acceptable. */
@@ -59,7 +59,6 @@ import { canRestoreServerKeys, isKeyPoolReadFailed, isKeyPoolDocInvalid, isPoolS
 import { listCloudSessions, getCloudSession, saveCloudSession, deleteCloudSession } from './server/agent/cloudSessions.ts';
 import { claimSession, projectDirStem, countSessionsForOwner, hasSessionAccessNoClaim, listSessionIdsForOwner, withProjectDirLock, releaseSessionClaim } from './server/agent/sessionOwnership.ts';
 import { isSessionTombstoned, markSessionTombstoned } from './server/agent/sessionTombstones.ts';
-import { atomicWriteFileSync } from './server/agent/atomicFile.ts';
 import { decodeStaticPath, isLoopbackAddress, validPort, trustProxyEnabled, isCrossSiteMutation, mintShareToken, verifyShareToken, shareTokenExpiry, normalizeRoutePath, throttleIpKey, makeLogLimiter, SlidingWindowBuckets, checkTwoBucketSets, normalizeStaticSegment, verifiedShareBucketKey, apiGuardFamily, ReservationLedger, generatedImageExtension, imageDimensionsFromHeader, MAX_UPLOAD_IMAGE_PIXELS } from './server/agent/auditPass1Guards.ts';
 import { startDeploy, getDeployJob, deployStatus, restoreDeployJobs, cancelDeployJob, flushDeployJobPersists, stopDeployProducers } from './server/agent/deployService.ts';
 import { deployHtmlFile, refreshBlogRssForSessionDir } from './server/agent/websiteDeployer.ts';
@@ -2979,6 +2978,7 @@ export async function startServer() {
       let sessionChecked: boolean = false;
       let routeHandedOff = false;
       let detached: ReturnType<typeof startDetachedChatTurn> | undefined;
+      let turnAdmissionRelease: (() => void) | null = null; // C04-M4: mirrored out for the 202 release
       try { // C11-M7: heartbeat/slot/owner-count owned until handoff
       // Verified caller identity resolved by the free-tier block
       // below (mirrored out so the session check can bind/recover by
@@ -3136,6 +3136,7 @@ export async function startServer() {
       }
       if (!sessionChecked && !(await checkSessionAccess())) return;
       const turnAdmission = chatTurnAdmission(req, pairingId, isOwnerRequest(req));
+      if (turnAdmission.ok) turnAdmissionRelease = turnAdmission.release;
       if (!turnAdmission.ok) {
         if (freeSlotId) releaseFreeSlot(freeSlotId);
         if (ownerTurnTracked) noteFreeTierOwnerTurnEnd();
@@ -3263,7 +3264,7 @@ export async function startServer() {
         // must not hold HTTP admission for its whole queue wait. The
         // free slot + owner tracking stay until settle (free-tier
         // concurrency 1 and owner priority are preserved).
-        turnAdmission.release();
+        turnAdmissionRelease?.();
         if (!res.headersSent) {
           res.status(202).json({ queued: true, turnId: detached.turnId, sessionId: detached.sessionId, status: 'running' });
         }
@@ -11036,7 +11037,7 @@ service cloud.firestore {
     // Pass3 merge (C01-M8 + C09-M4 + C20-H4): ONE global 9 s deadline
     // budgeted per phase; final phase reserved for file-store
     // mirrors. Three phases post-F3a (mirrors share phase 2).
-    const shutdownDeadline = Date.now() + 9000;
+    const shutdownDeadline = shutdownStartedAt + 9000;
     const phaseBudgetsMs = [2500, 4500, 1500];
     let phaseDeadline = shutdownDeadline;
     const withTimeout = async <T>(p: Promise<T>, label: string): Promise<T | typeof SHUTDOWN_TIMEOUT> => {

@@ -445,7 +445,6 @@ async function createVersionUnlocked(rawSessionId: string, labelText?: string): 
     // certain. Pass3 C28-M7: reserve the incoming bytes in-flight
     // first, so concurrent snapshots cannot all prune against the
     // same stale total and overshoot the global budget together.
-    const incomingBytes = files.reduce((sum, f) => sum + f.size, 0);
     if (snapshotsInFlight >= MAX_CONCURRENT_SNAPSHOTS) return null;
     snapshotsInFlight += 1;
     snapshotReservedBytes += incomingBytes;
