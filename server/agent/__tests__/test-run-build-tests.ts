@@ -340,6 +340,12 @@ await check('passing build script -> success', async () => {
 await check('no build script + vite devDep -> local vite build', async () => {
   const dir = await makeProject('session_vitebuild', { devDependencies: { vite: '^5.0.0' } });
   await makeNodeModulesDir(dir);
+  // C19-L3 fixture update: a declared dep missing from node_modules
+  // is a partial install and auto-installs (real vite, which then
+  // rightly fails with no index.html entry). This check pins the
+  // no-build-script -> local-vite-build resolution with a stub, so
+  // the declared vite package must be present like a real install.
+  await fsp.mkdir(path.join(dir, 'node_modules', 'vite'), { recursive: true });
   await makeNodeModulesBin(dir, 'vite', '#!/bin/sh\necho "vite v5 building for production..."\necho "✓ built in 12ms"\n');
   const r = await tool('run_build', { sessionId: 'session_vitebuild' });
   assert.equal(r.error, undefined, JSON.stringify(r));

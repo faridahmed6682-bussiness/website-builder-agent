@@ -26,6 +26,12 @@ process.env.SERVER_AUTH_TOKEN = 'test-token';
 process.env.GITHUB_TOKEN = 'test-token';
 process.env.RENDER_API_KEY = 'test-token';
 process.env.NODE_ENV = 'test';
+// Pass3 C17-M2 fixture update: verify_live_preview only accepts
+// loopback targets on THIS server's port (any-port loopback was a
+// blind GET oracle). The stubbed preview below is served as
+// localhost:8787, so declare that as the server port — the check
+// itself (per-page results) is unchanged.
+process.env.PORT = '8787';
 
 // Temp cwd with a real projects/ dir. chdir BEFORE importing: deployHtmlFile
 // resolves paths from process.cwd() at call time.

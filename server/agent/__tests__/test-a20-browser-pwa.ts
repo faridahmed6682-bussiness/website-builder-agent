@@ -562,7 +562,9 @@ await check('H32 static: restore writes the HTML to disk before the toast', () =
   assert.ok(at >= 0, 'handleRestoreCheckpoint must exist');
   const body = appSrc.slice(at, at + 7000); // P3-M2 guards precede the write
   assert.ok(body.includes("fetch('/api/tools/file-write'"), 'restore must POST to /api/tools/file-write');
-  assert.ok(body.includes('filePath: `projects/${cp.id}/index.html`'), 'restore must write the session index');
+  // Pass3 F1/F7a pin update: restore writes the stem-rooted session
+  // index (projectDirStem(cp.id)); safe ids are their own stem.
+  assert.ok(body.includes('filePath: `projects/${projectDirStem(cp.id)}/index.html`'), 'restore must write the session index');
   assert.ok(body.includes('content: cp.currentSessionHtml'), 'restore must write the restored HTML');
   // R1 M5: the falsy guard is the correct code (it covers null) — the
   // old literal 'cp.currentSessionHtml === null' was test drift.
@@ -572,7 +574,10 @@ await check('H32 static: restore writes the HTML to disk before the toast', () =
   const restoreAt = viewSrc.indexOf('const handleRestoreHistoryEntry = ');
   const restoreBody = viewSrc.slice(restoreAt, restoreAt + 1200);
   assert.ok(restoreBody.includes('await onRestoreCheckpoint'), 'the toast must wait for the disk write');
-  assert.ok(restoreBody.indexOf('await onRestoreCheckpoint') < restoreBody.indexOf('setCheckpointToast'), 'the toast must come after the write');
+  // Pass3 pin update: the busy guard toasts BEFORE the write on
+  // purpose (refusing the restore); the write-result toast is the
+  // one that must wait for the disk write.
+  assert.ok(restoreBody.indexOf('await onRestoreCheckpoint') < restoreBody.indexOf('setCheckpointToast(historyRestoreToast'), 'the toast must come after the write');
   assert.ok(restoreBody.includes('historyRestoreToast'), 'the toast must come from the write-aware helper');
   assert.ok(viewSrc.includes('ডিস্কে লেখা যায়নি'), 'a failed write must say so in the toast');
   // R2 H1 (R1 M5 regression): the break was in the App.tsx PROP

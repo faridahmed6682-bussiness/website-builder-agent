@@ -416,32 +416,92 @@ function sessionTargetKey(f: string, sessionId?: string): string {
 // R2-P2-S17-M2: one PARTS file-list parser, in planFile.ts.
 const parsePartFileList = parsePlanFileList;
 
+/** Scaffold files the planner prompt requires for a fresh React build
+ * (plan §1: package.json, vite.config.ts, tsconfig.json, index.html,
+ * src/main.tsx, src/index.css). */
+export const PLAN_SCAFFOLD_FILES = ['package.json', 'vite.config.ts', 'tsconfig.json', 'index.html', 'src/main.tsx', 'src/index.css'] as const;
+
+/** BVF-1 / Pass3 F3b: a part that owns the React scaffold core
+ * (>= 4 of PLAN_SCAFFOLD_FILES, session-target or bare spelling) is
+ * ONE coder's job — its files are interdependent (package.json /
+ * vite.config / tsconfig / index.html / main / css, plus the core
+ * types/data the planner grouped with them). The F3b rebalance dealt
+ * the live 8-file scaffold part down to 5-6 files, moving
+ * src/main.tsx / src/types / src/data to a shop-components coder:
+ * the scaffold coder no longer owned the entry chain it must keep
+ * consistent, exactly the Swapnopur shape BVF-1 pins. Rebalancing
+ * therefore preserves a scaffold part intact (title + every file)
+ * and deals only the remaining files among the other parts. */
+function scaffoldPartIndex(parts: BuildPart[]): number {
+  const core = new Set<string>(PLAN_SCAFFOLD_FILES);
+  return parts.findIndex((p) => {
+    let hits = 0;
+    for (const f of p.files) {
+      const rel = f.replace(/^projects\/[^/]+\//, '');
+      if (core.has(rel)) hits++;
+    }
+    return hits >= 4;
+  });
+}
+
 /** Split a plan's files into at most `count` parts, keeping every file
  * covered without ballooning one part (H13): files are dealt contiguously
  * (mention/cohesion order preserved) instead of folding extras into the
- * last part. */
+ * last part. A scaffold part (above) is preserved intact and only the
+ * remaining files are dealt. */
 function balanceParts(parts: BuildPart[], count: number, forceRebalance = false): BuildPart[] {
   if (!forceRebalance && parts.length <= count) return parts;
   const allFiles = parts.flatMap((p) => p.files);
   const targetCount = Math.min(count, allFiles.length);
   if (targetCount <= 0) return parts;
-  // Deal the files so ALL `targetCount` parts stay non-empty (a ceil-sized
-  // chunk would collapse 6 files into 3 parts of 2, breaking the cap
-  // the proofs assert): first `rem` parts take base + 1, the rest base.
-  const base = Math.floor(allFiles.length / targetCount);
-  const rem = allFiles.length % targetCount;
-  const kept: BuildPart[] = [];
+  const scaffoldIdx = targetCount >= 2 ? scaffoldPartIndex(parts) : -1;
+  const scaffold = scaffoldIdx >= 0 ? parts[scaffoldIdx] : null;
+  const restFiles = scaffold
+    ? parts.flatMap((p, i) => (i === scaffoldIdx ? [] : p.files))
+    : allFiles;
+  // With a scaffold part kept whole, the other parts share the rest;
+  // never deal an empty part when the rest cannot fill the slots.
+  const restCount = scaffold
+    ? Math.min(targetCount - 1, restFiles.length)
+    : targetCount;
+  if (scaffold && restCount <= 0) return [scaffold];
+  // Deal the files so ALL parts stay non-empty (a ceil-sized chunk
+  // would collapse 6 files into 3 parts of 2, breaking the cap the
+  // proofs assert): first `rem` parts take base + 1, the rest base.
+  const base = Math.floor(restFiles.length / restCount);
+  const rem = restFiles.length % restCount;
+  const dealt: BuildPart[] = [];
   let at = 0;
-  for (let i = 0; i < targetCount; i++) {
+  for (let i = 0; i < restCount; i++) {
     const size = base + (i < rem ? 1 : 0);
-    const files = allFiles.slice(at, at + size);
+    const files = restFiles.slice(at, at + size);
     at += size;
-    // R1 L8: titles are regenerated from the dealt files — the old code
-    // kept positional titles, so a part titled "Part 1: index.html,
-    // products.html" could end up owning different files after the
-    // re-deal (same shape as the fallback chunking path below).
-    if (files.length) kept.push({ title: `Part ${String(i + 1)}: ${files.join(', ')}`, files });
+    if (files.length) dealt.push({ title: '', files });
   }
+  // Scaffold keeps its original position/title; dealt parts fill the
+  // other slots in order. R1 L8: dealt titles are regenerated from
+  // the dealt files — the old code kept positional titles, so a part
+  // titled "Part 1: index.html, products.html" could end up owning
+  // different files after the re-deal.
+  const kept: BuildPart[] = [];
+  let dealtAt = 0;
+  const total = dealt.length + (scaffold ? 1 : 0);
+  for (let i = 0; i < total; i++) {
+    if (scaffold && i === Math.min(scaffoldIdx, total - 1)) {
+      kept.push({ title: scaffold.title, files: [...scaffold.files] });
+    } else {
+      const part = dealt[dealtAt++];
+      kept.push({ title: `Part ${String(i + 1)}: ${part.files.join(', ')}`, files: part.files });
+    }
+  }
+  // Identity deal (e.g. scaffold preserved + the rest already one
+  // part): keep the planner's part titles — renaming "Shop
+  // Components" to a file list loses the part's identity for no gain.
+  if (
+    kept.length === parts.length
+    && kept.every((k, i) => k.files.length === parts[i].files.length
+      && k.files.every((f, j) => f === parts[i].files[j]))
+  ) return parts;
   return kept;
 }
 
@@ -453,11 +513,6 @@ function balanceParts(parts: BuildPart[], count: number, forceRebalance = false)
 function minePlanFiles(planText: string, sessionId?: string): string[] {
   return extractPlanFiles(planText, sessionId);
 }
-
-/** Scaffold files the planner prompt requires for a fresh React build
- * (plan §1: package.json, vite.config.ts, tsconfig.json, index.html,
- * src/main.tsx, src/index.css). */
-export const PLAN_SCAFFOLD_FILES = ['package.json', 'vite.config.ts', 'tsconfig.json', 'index.html', 'src/main.tsx', 'src/index.css'] as const;
 
 /**
  * BVF §1 step 5: scaffold files the raw plan text names but no parsed
@@ -649,7 +704,7 @@ export function splitPlanIntoParts(planText: string, maxParts: number = PARALLEL
   // huge missing-file union part) — waves reuse keys.
   const sizes = deduped.map((p) => p.files.length);
   const skew = Math.max(...sizes) - Math.min(...sizes);
-  if ((deduped.length >= 3 && Math.max(...sizes) >= 6 && skew >= 3) || (deduped.length === 2 && Math.max(...sizes) >= 8 && skew >= 3)) return balanceParts(deduped, deduped.length, true); // C18-L1: 2-part 10/1 rebalances; 6-file scaffold part keeps identity (BVF-1)
+  if ((deduped.length >= 3 && Math.max(...sizes) >= 6 && skew >= 3) || (deduped.length === 2 && Math.max(...sizes) >= 8 && skew >= 3)) return balanceParts(deduped, deduped.length, true); // C18-L1: 2-part 10/1 rebalances; a scaffold part keeps identity inside balanceParts (BVF-1, incl. the 8-file live scaffold)
   return deduped;
 }
 
