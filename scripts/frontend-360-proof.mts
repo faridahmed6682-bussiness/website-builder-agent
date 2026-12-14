@@ -330,10 +330,12 @@ try {
   // H29 residual: longest short label ("3.8 Flash") + live-call mode.
   // Select Gemini 3.8 Flash, then switch to live-call mode (the Phone
   // toggle swaps the 32px Mic for the VoiceCall button) and re-measure.
-  await evalJs(`[...document.querySelectorAll('button')].find(b => b.innerText.trim() === 'Default').click(); 'ok'`);
-  await sleep(600);
-  await evalJs(`[...document.querySelectorAll('button')].find(b => b.textContent.includes('Gemini 3.8 Flash'))?.click(); 'ok'`);
-  await sleep(500);
+  // Live catalog rows may be unselectable for a keyless visitor; seed
+  // the persisted coder setting (the same store the dropdown writes)
+  // and reload so the longest short label is on the button.
+  await evalJs(`localStorage.setItem('nexus_coder_settings_v1', JSON.stringify({ selectedModel: 'gemini-3.8-flash', coderEngine: 'chat', developerPersona: '', customSystemInstruction: '', outputFormat: 'auto', multiAgent: true })); location.reload(); 'ok'`);
+  await waitFor(`document.querySelector('[title^="Dashboard"]') ? 'mounted' : null`, 'app remount after model seed');
+  await sleep(800);
   await evalJs(`document.querySelector('[aria-label="Switch to live voice call"]')?.click(); 'ok'`);
   await sleep(700);
   const live = asRecord(await evalJs(`(() => {
