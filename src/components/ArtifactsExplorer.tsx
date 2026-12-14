@@ -51,7 +51,7 @@ interface DirItem {
 interface ArtifactsExplorerProps {
   currentSessionId: string | null;
   selectedArtifact: string;
-  onSelectArtifact: (filePath: string, opts?: { skipDirtyConfirm?: boolean }) => void;
+  onSelectArtifact: (filePath: string, opts?: { skipDirtyConfirm?: boolean }) => boolean | void;
   artifactContent: string | null;
   artifactLoaded: boolean;
   isEditingArtifact: boolean;
@@ -87,6 +87,10 @@ interface ArtifactsExplorerProps {
   onProjectFileUpdated?: (filePath: string, content: string) => void;
   artifactBinary?: boolean;
   artifactConflict?: boolean;
+  /** Pass2 B26-M12: base-based dirty (not vs displayed content). */
+  isArtifactDirty?: boolean;
+  /** Pass2 B26-M14: shared file-operation lock. */
+  fileOperationBusy?: boolean;
 }
 
 const BINARY_EXTENSIONS = new Set(['png','jpg','jpeg','gif','webp','ico','bmp','avif','woff','woff2','ttf','otf','eot','zip','gz','tar','pdf','mp3','mp4','wav','ogg','webm','exe','dll','so','dylib','bin','wasm']);
@@ -145,6 +149,14 @@ export function normalizeRelPath(p: string): string {
     out.push(part);
   }
   return out.join('/');
+}
+
+function formatHistoryDate(ts: number): string {
+  // Pass2 B26-L8: never render Invalid Date / 1970.
+  if (!Number.isFinite(ts) || ts < 946_684_800_000) return 'তারিখ অজানা';
+  return new Date(ts).toLocaleString('bn-BD', {
+    day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit',
+  });
 }
 
 function sortDirItems(items: DirItem[]): DirItem[] {
@@ -221,6 +233,8 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
   onProjectFileUpdated,
   artifactBinary = false,
   artifactConflict = false,
+  isArtifactDirty = false,
+  fileOperationBusy = false,
 }) => {
   void onProjectFileUpdated; void _copiedCode; void _onCopyCode;
   // A26-M1: explorer-owned copied state (parent's copied session HTML).
@@ -349,9 +363,12 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
     });
   }, [selectedArtifact, explorerScope, currentSessionId]);
 
+  const synthesizedDirsRef = useRef<Set<string>>(new Set());
   const fetchDir = useCallback(async (dirPath: string, force = false) => {
     const key = dirPath === '' ? EXPLORER_PROJECTS_ROOT : normalizeRelPath(dirPath) || EXPLORER_PROJECTS_ROOT;
-    if (!force && key in dirCache) return;
+    // Pass2 B26-L3: a synthesized (fallback) listing is not a
+    // confirmed cache — retry the server on revisit.
+    if (!force && key in dirCache && !synthesizedDirsRef.current.has(key)) return;
     const gen = fetchGenRef.current;
     const seq = (dirSeqRef.current[key] = (dirSeqRef.current[key] ?? 0) + 1);
     const isCurrent = (): boolean => fetchGenRef.current === gen && dirSeqRef.current[key] === seq;
@@ -374,6 +391,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
         }
       }
       if (synthesizedMap.size === 0) return false;
+      synthesizedDirsRef.current.add(key);
       setDirCache((prev) => ({ ...prev, [key]: sortDirItems(Array.from(synthesizedMap.values())) }));
       return true;
     };
@@ -404,6 +422,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
           parsed.push({ name: rawItem.name, type: rawItem.type, path: normalizeRelPath(rawItem.path) });
         }
       }
+      synthesizedDirsRef.current.delete(key);
       setDirErrors((prev) => ({ ...prev, [key]: undefined }));
       setDirCache((prev) => ({ ...prev, [key]: sortDirItems(parsed) }));
     } catch {
@@ -457,20 +476,23 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
       return;
     }
     let cancelled = false;
+    const controller = new AbortController();
     setSearchLoading(true);
     const timer = setTimeout(() => {
-      const safePattern = `*${q.replace(/[*?\\[\]{}]/g, '')}*`;
+      // Pass2 B26-L2: filename substring only — no path/glob syntax.
+      const safePattern = `*${q.slice(0, 100).replace(/[*?\\[\]{}/]/g, '')}*`;
       fetch('/api/tools/glob', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pattern: safePattern, explorer: true }),
+        signal: controller.signal,
       })
         .then(async (res) => ({ res, data: await parseJsonSafe(res) }))
         .then(({ res, data }) => {
           if (cancelled) return;
           if (!res.ok || !isRecord(data) || !Array.isArray(data.files)) {
             setSearchError('Server search unavailable — showing local matches only.');
-            setGlobMatches(sessionFiles.filter((f) => f.toLowerCase().includes(q.toLowerCase())));
+            setGlobMatches(sessionFiles.filter((f) => f.toLowerCase().includes(q.toLowerCase())).slice(0, 60));
             return;
           }
           setSearchError(null);
@@ -501,7 +523,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
           if (!cancelled) {
             setSearchError('Server search unavailable — showing local matches only.');
             setGlobMatches(
-              sessionFiles.filter((f) => f.toLowerCase().includes(q.toLowerCase()))
+              sessionFiles.filter((f) => f.toLowerCase().includes(q.toLowerCase())).slice(0, 60)
             );
           }
         })
@@ -512,6 +534,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
 
     return () => {
       cancelled = true;
+      controller.abort();
       clearTimeout(timer);
     };
   }, [searchOpen, searchQuery, sessionFiles, explorerScope, sessionDirPrefix]);
@@ -544,8 +567,8 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
     if (normalizeRelPath(selectedArtifact) === tabPath) {
       // A26-L1: confirm BEFORE mutating tabs; cancelling keeps the
       // open file's tab.
-      if (isEditingArtifact && editedArtifactContent !== (artifactContent ?? '')
-        && !window.confirm('সংরক্ষণ না করা পরিবর্তন আছে — ট্যাব বন্ধ করলে হারিয়ে যাবে। তবু বন্ধ করবেন?')) {
+      if (isArtifactDirty
+        && !window.confirm('সংরক্ষণ না করা পরিবর্তন আছে — ট্যাব বন্ধ করলে খসড়া হিসেবে থেকে যাবে। তবু বন্ধ করবেন?')) {
         return;
       }
       const nextTarget = nextTabs[Math.max(0, idx - 1)] || nextTabs[0];
@@ -575,15 +598,14 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
     if (isEditingArtifact) return editedArtifactContent;
     if (artifactContent !== null) return artifactContent;
     const sel = normalizeRelPath(selectedArtifact);
-    const isSessionIndex = sel === 'projects/index.html'
-      || (sessionDirPrefix !== null && sel === `${sessionDirPrefix}/index.html`);
+    const isSessionIndex = sessionDirPrefix !== null && sel === `${sessionDirPrefix}/index.html`;
     return isSessionIndex ? currentSessionHtml : null;
   };
   const handleDownloadCurrentFile = () => {
     // A26-H4: binary downloads come from disk, never decoded text.
     if (artifactBinary || isBinaryFileName(selectedArtifact)) {
       const a = document.createElement('a');
-      a.href = `/${normalizeRelPath(selectedArtifact)}`;
+      a.href = `/${normalizeRelPath(selectedArtifact).split('/').map(encodeURIComponent).join('/')}`;
       a.download = selectedArtifact.split('/').pop() || 'file';
       document.body.appendChild(a);
       a.click();
@@ -618,12 +640,15 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
   const selectedExt = getFileExtension(normalizedSelected);
   const isProtectedWritePath = !normalizedSelected.startsWith('projects/') && PROTECTED_WRITE_PATHS.has(normalizedSelected.split('/').pop() || ''); // project package.json/vite.config are editable by design
 
+  // Pass2 B26-M13: session HTML only for THIS session's index.
   const displayText =
     artifactContent !== null
       ? artifactContent
-      : normalizedSelected.endsWith('index.html') && currentSessionHtml
+      : sessionDirPrefix !== null && normalizedSelected === `${sessionDirPrefix}/index.html` && currentSessionHtml
         ? currentSessionHtml
-        : `// ${normalizedSelected}\n// Select a file from the File explorer to inspect code`;
+        : normalizedSelected
+          ? `// ${normalizedSelected}\n// Select a file from the File explorer to inspect code`
+          : '// এখনো কোনো সেশন নেই — চ্যাটে ওয়েবসাইট বানাতে বলুন, তারপর এখানে ফাইল দেখা যাবে।';
 
   const codeLines = useMemo(() => {
     const split = displayText.split('\n');
@@ -893,7 +918,15 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
               <div className="px-2 py-1.5 border-b border-[#24252a] flex items-center gap-1 flex-shrink-0">
                 <button
                   type="button"
-                  onClick={() => { setExplorerScope('session'); }}
+                  onClick={() => {
+                    // Pass2 B26-L5: leaving "সব ফাইল" with a foreign
+                    // file selected reselects this session's index.
+                    if (sessionDirPrefix && normalizedSelected
+                      && !normalizedSelected.startsWith(`${sessionDirPrefix}/`)) {
+                      if (onSelectArtifact(`${sessionDirPrefix}/index.html`) === false) return;
+                    }
+                    setExplorerScope('session');
+                  }}
                   className={cn(
                     'flex-1 py-1 px-2 rounded-md text-[11px] font-medium transition-colors cursor-pointer truncate',
                     explorerScope === 'session'
@@ -925,6 +958,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                     <input
                       type="text"
                       value={searchQuery}
+                      maxLength={100}
                       onChange={(e) => { setSearchQuery(e.target.value); }}
                       placeholder="Filter files…"
                       autoFocus
@@ -1111,7 +1145,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                           if (nextIdx === null) return;
                           e.preventDefault();
                           const nextPath = openTabs[nextIdx];
-                          onSelectArtifact(nextPath);
+                          if (onSelectArtifact(nextPath) === false) return;
                           requestAnimationFrame(() => {
                             document.querySelector<HTMLElement>(`[data-tab-path="${CSS.escape(nextPath)}"]`)?.focus();
                           });
@@ -1170,8 +1204,9 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                       onClick={() => { void onSaveArtifact(); }}
                       disabled={
                         artifactSaveStatus === 'saving' ||
+                        fileOperationBusy ||
                         !artifactLoaded ||
-                        editedArtifactContent === artifactContent
+                        !isArtifactDirty
                       }
                       className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-700 disabled:text-slate-500 text-white rounded-md text-xs font-medium flex items-center gap-1 transition-colors cursor-pointer"
                     >
@@ -1193,9 +1228,9 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                       <button
                         type="button"
                         onClick={onStartEditingArtifact}
-                        disabled={!artifactLoaded || artifactBinary || isBinaryFileName(normalizedSelected) || artifactContent === 'Loading file...'}
+                        disabled={!currentSessionId || !artifactLoaded || artifactBinary || isBinaryFileName(normalizedSelected) || artifactContent === 'Loading file...' || codeLines.length > 6000 || displayText.length > 1_000_000}
                         className="px-2.5 py-1 bg-[#26282d] hover:bg-[#32343b] disabled:opacity-50 disabled:cursor-not-allowed text-slate-200 rounded-md text-xs font-medium flex items-center gap-1 transition-colors cursor-pointer"
-                        title={!artifactLoaded ? 'Waiting for file to load…' : 'Edit file'}
+                        title={!currentSessionId ? 'সেশন ছাড়া এডিট করা যাবে না' : codeLines.length > 6000 || displayText.length > 1_000_000 ? 'ফাইলটি অনেক বড় — ডাউনলোড করে এডিট করুন' : !artifactLoaded ? 'Waiting for file to load…' : 'Edit file'}
                         aria-label={!artifactLoaded ? 'Waiting for file to load…' : 'Edit file'}
                       >
                         <Pencil className="w-3 h-3" />
@@ -1279,7 +1314,9 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                   onKeyDown={(e) => {
                     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
                       e.preventDefault();
-                      void onSaveArtifact();
+                      if (isArtifactDirty && artifactLoaded && artifactSaveStatus !== 'saving' && !fileOperationBusy) {
+                        void onSaveArtifact();
+                      }
                       return;
                     }
                     if (e.key === 'Tab') {
@@ -1325,7 +1362,8 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                   className={cn(
                     // A26-M8/L4: no wrap in edit mode (gutter alignment),
                     // visible focus ring.
-                    'flex-1 py-3 px-3 bg-[#18191b] text-slate-200 font-mono text-xs leading-6 focus:outline-none focus:ring-1 focus:ring-indigo-500/60 resize-none overflow-auto whitespace-pre'
+                    'flex-1 py-3 px-3 bg-[#18191b] text-slate-200 font-mono text-xs leading-6 focus:outline-none focus:ring-1 focus:ring-indigo-500/60 resize-none overflow-auto',
+                    wordWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
                   )}
                 />
               </div>
@@ -1422,12 +1460,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                           {v.label}
                         </div>
                         <div className="text-[11px] text-slate-500 tabular-nums">
-                          {new Date(v.createdAt).toLocaleString('bn-BD', {
-                            day: 'numeric',
-                            month: 'short',
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })}
+                          {formatHistoryDate(v.createdAt)}
                           {' · '}
                           {v.files} ফাইল
                         </div>
@@ -1435,7 +1468,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                       <button
                         type="button"
                         onClick={() => { onRestoreVersion(v); }}
-                        disabled={restoringVersionId !== null}
+                        disabled={restoringVersionId !== null || fileOperationBusy}
                         className="flex-shrink-0 px-3 py-1.5 bg-amber-600 hover:bg-amber-500 disabled:bg-slate-700 disabled:text-slate-500 text-white rounded-lg text-xs font-medium flex items-center gap-1 transition-colors cursor-pointer"
                       >
                         <RotateCcw className="w-3 h-3" />
@@ -1486,12 +1519,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                           {entry.label}
                         </div>
                         <div className="text-[11px] text-slate-500 tabular-nums">
-                          {new Date(entry.savedAt).toLocaleString('bn-BD', {
-                            day: 'numeric',
-                            month: 'short',
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })}
+                          {formatHistoryDate(entry.savedAt)}
                           {' · '}
                           {entry.messages.length} বার্তা
                         </div>
@@ -1499,13 +1527,15 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                       <button
                         type="button"
                         onClick={() => { onRestoreHistoryEntry(entry); }}
-                        className="flex-shrink-0 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-medium flex items-center gap-1 transition-colors cursor-pointer"
+                        disabled={fileOperationBusy}
+                        className="flex-shrink-0 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-700 disabled:text-slate-500 text-white rounded-lg text-xs font-medium flex items-center gap-1 transition-colors cursor-pointer"
                       >
                         <RotateCcw className="w-3 h-3" />
                         <span>ফেরান</span>
                       </button>
                       <button
                         type="button"
+                        disabled={fileOperationBusy}
                         onClick={() => { onDeleteHistoryEntry(entry); }}
                         className="flex-shrink-0 p-1.5 text-slate-500 hover:text-rose-300 rounded-lg transition-colors cursor-pointer"
                         title="এই চেকপয়েন্ট মুছুন"

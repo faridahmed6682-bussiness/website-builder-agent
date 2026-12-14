@@ -118,9 +118,17 @@ export function projectMessageForSend(message: ChatMessage): ChatMessage {
       .filter((part) => part && typeof part.text === 'string')
       .map((part) => ({ text: part.text }));
   }
-  if (typeof message?.text === 'string') out.text = message.text;
+  // Pass2 B12-L9: parts already carry the text — sending the legacy
+  // duplicate `text` too doubled voice-message payloads.
+  if (!out.parts?.length && typeof message?.text === 'string') out.text = message.text;
   if (typeof message?.imageUrl === 'string' && message.imageUrl) {
-    out.imageUrl = /^\s*data:/i.test(message.imageUrl) ? ATTACHED_IMAGE_SEND_MARKER : message.imageUrl;
+    if (/^\s*data:/i.test(message.imageUrl)) {
+      out.imageUrl = ATTACHED_IMAGE_SEND_MARKER;
+    } else if (message.imageUrl.length <= 2048
+      && (/^https?:\/\//i.test(message.imageUrl) || message.imageUrl.startsWith('/'))) {
+      out.imageUrl = message.imageUrl;
+    }
+    // Unbounded / non-http(s) image URLs are dropped, not forwarded.
   }
   return out;
 }
@@ -188,6 +196,12 @@ export interface ChatAIOptions {
    * before treating the connection as silently dropped and triggering stream
    * re-attach. Defaults to DEFAULT_SSE_INACTIVITY_TIMEOUT_MS (45s). */
   streamInactivityTimeoutMs?: number;
+  /** Pass2 B12-M2: server cancelled verdict on the PRIMARY stream
+   * (was only wired on the attach path, so primary cancels settled
+   * as success). */
+  onCancelled?: () => void;
+  /** Pass2 B12-M2: stream_gap notice on the primary stream. */
+  onStreamGap?: (reason: string) => void;
 }
 
 export interface TurnStreamCallbacks {
@@ -215,16 +229,57 @@ export async function fetchWithHeaderTimeout(
 ): Promise<Response> {
   const controller = new AbortController();
   const callerSignal = init.signal ?? undefined;
-  const onCallerAbort = () => { controller.abort(); };
-  if (callerSignal?.aborted) controller.abort();
+  // Pass2 B12-M4: a header timeout aborts with a distinct
+  // TimeoutError reason — it used to reject as AbortError, which App
+  // reads as user Stop. Pass2 B12-M8: the caller signal stays linked
+  // for the BODY's lifetime too (the listener is intentionally not
+  // removed when headers arrive), so Stop aborts a stalled body read.
+  let timedOut = false;
+  const onCallerAbort = () => { controller.abort(callerSignal?.reason); };
+  if (callerSignal?.aborted) controller.abort(callerSignal.reason);
   else callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
-  const timer = setTimeout(() => { controller.abort(); }, timeoutMs);
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new DOMException('The request timed out.', 'TimeoutError'));
+  }, timeoutMs);
   try {
     return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (timedOut && !callerSignal?.aborted) {
+      throw new DOMException('The request timed out.', 'TimeoutError');
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
-    callerSignal?.removeEventListener('abort', onCallerAbort);
   }
+}
+
+/** Pass2 B12-M8: bounded JSON body read — a body that stalls after
+ * headers must not hang the error/status/resync paths forever. */
+async function readJsonBounded(response: Response, timeoutMs = 15_000): Promise<unknown> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      response.json() as Promise<unknown>,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          void response.body?.cancel().catch(() => undefined);
+          reject(new DOMException('The request timed out.', 'TimeoutError'));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function retryAfterSecondsFrom(value: unknown): number | undefined {
+  if (!isRecord(value)) return undefined;
+  for (const key of ['retryAfterSec', 'retryAfterSeconds', 'retry_after']) {
+    const raw = value[key];
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return Math.ceil(raw);
+  }
+  return undefined;
 }
 
 /** A turn error, tagged for App's display classification. A free-tier
@@ -235,6 +290,13 @@ export type TurnError = Error & {
   isAuthError?: boolean;
   isExhausted?: boolean;
   freeTierCode?: FreeTierCode;
+  /** Pass2 B12-M3: HTTP status, so App branches on the code instead
+   * of a dead message regex. */
+  httpStatus?: number;
+  /** Pass2 B12-L1: server-provided cooldown, when present. */
+  retryAfterSec?: number;
+  /** Pass2 B12-M1: typed stream-break marker. */
+  isStreamBreak?: boolean;
 };
 
 function buildSseError(event: SseEvent): TurnError {
@@ -244,12 +306,18 @@ function buildSseError(event: SseEvent): TurnError {
   if (freeTier) {
     const capErr = new Error(freeTierCapMessage(freeTier.code, freeTier.messageBn)) as TurnError;
     capErr.freeTierCode = freeTier.code;
+    if (freeTier.retryAfterSeconds) capErr.retryAfterSec = freeTier.retryAfterSeconds;
     return capErr;
   }
   const message = parseApiError(event, 'সার্ভারে সমস্যা হয়েছে — আবার চেষ্টা করুন।');
   const serverErr = new Error(message) as TurnError;
   serverErr.isAuthError = Boolean(event.isAuthError);
   serverErr.isExhausted = Boolean(event.isExhausted);
+  const status = typeof event.httpStatus === 'number' ? event.httpStatus
+    : typeof event.status === 'number' ? event.status : undefined;
+  if (status) serverErr.httpStatus = status;
+  const retry = retryAfterSecondsFrom(event);
+  if (retry) serverErr.retryAfterSec = retry;
   return serverErr;
 }
 
@@ -266,8 +334,9 @@ async function consumeTurnSseResponse(
     let isAuthError = false;
     let isExhausted = false;
     let freeTierCode: FreeTierCode | undefined;
+    let retryAfterSec: number | undefined;
     try {
-      const errJson: unknown = await response.json();
+      const errJson: unknown = await readJsonBounded(response);
       // Free-tier cap (S4): HTTP 429 { code: 'FREE_TIER_*', messageBn }
       // must surface as the Bengali cap message, never as a raw
       // "Server error 429" (which App would also misread as a
@@ -276,17 +345,26 @@ async function consumeTurnSseResponse(
       if (freeTier) {
         errorMsg = freeTierCapMessage(freeTier.code, freeTier.messageBn);
         freeTierCode = freeTier.code;
+        retryAfterSec = freeTier.retryAfterSeconds;
       } else if (isRecord(errJson)) {
         errorMsg = parseApiError(errJson, errorMsg);
         isAuthError = Boolean(errJson.isAuthError);
         isExhausted = Boolean(errJson.isExhausted);
+        retryAfterSec = retryAfterSecondsFrom(errJson);
       }
     } catch {
-      // Non-JSON error body — keep the default server-error message.
+      // Non-JSON / stalled error body — keep the default message.
+      void response.body?.cancel().catch(() => undefined);
+    }
+    if (!retryAfterSec) {
+      const header = Number(response.headers.get('retry-after'));
+      if (Number.isFinite(header) && header > 0) retryAfterSec = Math.ceil(header);
     }
     const err = new Error(errorMsg) as TurnError;
     err.isAuthError = isAuthError;
     err.isExhausted = isExhausted;
+    err.httpStatus = response.status;
+    if (retryAfterSec) err.retryAfterSec = retryAfterSec;
     if (freeTierCode) err.freeTierCode = freeTierCode;
     throw err;
   }
@@ -306,34 +384,38 @@ async function consumeTurnSseResponse(
   // the turn snapshot before this function returns.
   let streamGapDirty = false;
   let subscriberCapGap = false;
+  // Pass2 B12-M7: this stream's own turn identity, for resync checks.
+  let streamTurnId: string | null = null;
 
   const readChunkWithWatchdog = (): Promise<ReadableStreamReadResult<Uint8Array>> => {
-    if (inactivityMs <= 0) {
-      return reader.read();
-    }
+    // Pass2 B12-M8: abort-aware even with the watchdog disabled —
+    // Stop during a body read must not wait for the next chunk.
     return new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
       let settled = false;
       const cleanup = () => {
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
         options?.signal?.removeEventListener('abort', onAbort);
       };
       const onAbort = () => {
         if (settled) return;
         settled = true;
         cleanup();
+        void reader.cancel().catch(() => {});
         reject(new DOMException('The operation was aborted.', 'AbortError'));
       };
-      const timer = setTimeout(() => {
+      const timer = inactivityMs > 0 ? setTimeout(() => {
         if (settled) return;
         settled = true;
         cleanup();
         void reader.cancel().catch(() => {});
-        reject(
-          new Error(
-            `উত্তর আসা থেমে গেছে (${String(Math.round(inactivityMs / 1000))} সেকেন্ড কোনো তথ্য আসেনি) — আবার যুক্ত হচ্ছি।`,
-          ),
-        );
-      }, inactivityMs);
+        // Pass2 B12-M1: typed marker — App must not have to match
+        // this Bengali text to recognise a stream break.
+        const watchdogErr = new Error(
+          `উত্তর আসা থেমে গেছে (${String(Math.round(inactivityMs / 1000))} সেকেন্ড কোনো তথ্য আসেনি) — আবার যুক্ত হচ্ছি।`,
+        ) as TurnError;
+        watchdogErr.isStreamBreak = true;
+        reject(watchdogErr);
+      }, inactivityMs) : undefined;
       if (options?.signal?.aborted) {
         onAbort();
         return;
@@ -359,6 +441,7 @@ async function consumeTurnSseResponse(
   const processEvent = (event: SseEvent) => {
     switch (event.type) {
       case 'turn_started':
+        if (typeof event.turnId === 'string' && event.turnId) streamTurnId = event.turnId;
         if (typeof event.turnId === 'string' && event.turnId && options?.onTurnStarted) {
           options.onTurnStarted({
             turnId: event.turnId,
@@ -415,7 +498,9 @@ async function consumeTurnSseResponse(
           for (const row of event.questions) {
             if (!isRecord(row) || typeof row.question !== 'string') continue;
             const opts = asStringArray(row.options);
-            if (!opts) continue;
+            // Pass2 B12-L7: a question with no options renders a
+            // modal with nothing to pick — drop the row.
+            if (!opts || opts.length === 0) continue;
             questions.push({
               question: row.question,
               options: opts,
@@ -431,6 +516,8 @@ async function consumeTurnSseResponse(
       case 'key_info':
         if (isRecord(event.keyInfo) && callbacks.onKeyInfo) {
           const k = event.keyInfo;
+          // Pass2 B12-L7: an empty key object stamps a blank badge.
+          if (![k.keyId, k.keyName, k.model, k.provider].some((v) => typeof v === 'string' && v)) break;
           callbacks.onKeyInfo({
             keyId: typeof k.keyId === 'string' ? k.keyId : undefined,
             keyName: typeof k.keyName === 'string' ? k.keyName : undefined,
@@ -442,7 +529,8 @@ async function consumeTurnSseResponse(
         break;
 
       case 'key_active':
-        if (callbacks.onKeyInfo) {
+        if (callbacks.onKeyInfo
+          && [event.keyId, event.keyName, event.model, event.provider].some((v) => typeof v === 'string' && v)) {
           callbacks.onKeyInfo({
             keyId: typeof event.keyId === 'string' ? event.keyId : undefined,
             keyName: typeof event.keyName === 'string' ? event.keyName : undefined,
@@ -500,7 +588,10 @@ async function consumeTurnSseResponse(
 
       case 'continuation_available': {
         if (Array.isArray(event.remainingTasks) && event.remainingTasks.length > 0) {
-          callbacks.onAction(`📋 Remaining tasks: ${event.remainingTasks.slice(0, 6).map(String).join(', ')} — reply "Continue" to finish them.`);
+          const tasks = event.remainingTasks.filter((t): t is string => typeof t === 'string');
+          if (tasks.length > 0) {
+            callbacks.onAction(`📋 Remaining tasks: ${tasks.slice(0, 6).join(', ')} — reply "Continue" to finish them.`);
+          }
         }
         break;
       }
@@ -558,6 +649,7 @@ async function consumeTurnSseResponse(
     }
   };
 
+  try {
   for (;;) {
     const { done, value } = await readChunkWithWatchdog();
     if (done) break;
@@ -584,12 +676,25 @@ async function consumeTurnSseResponse(
       }
       if (!event) continue;
       processEvent(event);
+      // Pass2 B12-L7: events after `done` in the same chunk are not
+      // this turn's — stop processing them.
+      if (sawDone) break;
     }
+    if (sawDone) {
+      void reader.cancel().catch(() => {});
+      break;
+    }
+  }
+  } catch (err) {
+    // Pass2 B12-L7: an `error` event (or watchdog/abort) must cancel
+    // the reader, not leave the stream dangling.
+    void reader.cancel().catch(() => {});
+    throw err;
   }
 
   buffer += decoder.decode();
   const tail = buffer.trim();
-  if (tail.startsWith('data:')) {
+  if (!sawDone && tail.startsWith('data:')) {
     try {
       const parsed: unknown = JSON.parse(tail.replace(/^data:\s*/, ''));
       if (isRecord(parsed)) {
@@ -602,12 +707,19 @@ async function consumeTurnSseResponse(
   const resyncFromSnapshot = async (): Promise<boolean> => {
     if (!sessionId) return false;
     try {
-      const { snapshot } = await fetchTurnStatusDetailed(sessionId);
+      // Pass2 B12-M8: Stop reaches the resync fetch too.
+      const { snapshot } = await fetchTurnStatusDetailed(sessionId, options?.signal);
       if (!snapshot) return false;
-      if (snapshot.committedText && snapshot.committedText !== accumulatedText) {
+      // Pass2 B12-M7: only THIS turn's snapshot may resync this
+      // bubble — another tab's newer turn must not overwrite it.
+      if (streamTurnId && snapshot.turnId !== streamTurnId) return false;
+      const settled = snapshot.status !== 'running';
+      // Adopt final text/preview only from a settled snapshot; a
+      // still-running (stale) snapshot must not regress the text.
+      if (settled && snapshot.committedText && snapshot.committedText !== accumulatedText) {
         accumulatedText = snapshot.committedText;
         callbacks.onUpdateText(accumulatedText, snapshot.latestImageUrl ?? latestImageUrl);
-      } else if (snapshot.latestImageUrl && snapshot.latestImageUrl !== latestImageUrl) {
+      } else if (settled && snapshot.latestImageUrl && snapshot.latestImageUrl !== latestImageUrl) {
         latestImageUrl = snapshot.latestImageUrl;
         callbacks.onUpdateText(accumulatedText, latestImageUrl);
       }
@@ -616,11 +728,11 @@ async function consumeTurnSseResponse(
         callbacks.onFileModified?.({ filePath });
       }
       if (snapshot.keyInfo) callbacks.onKeyInfo?.(snapshot.keyInfo);
-      if (snapshot.previewUrl) {
+      if (settled && snapshot.previewUrl) {
         callbacks.onPreviewReady(snapshot.previewUrl, undefined, sessionId);
       }
       if (snapshot.status === 'cancelled') callbacks.onCancelled?.();
-      return snapshot.status !== 'running';
+      return settled;
     } catch {
       return false;
     }
@@ -635,7 +747,9 @@ async function consumeTurnSseResponse(
     // a full subscriber set. Still running: surface as a stream
     // break so App's re-attach/poll chain owns it.
     if (subscriberCapGap && await resyncFromSnapshot()) return;
-    throw new Error('The reply stream ended before the server finished (no done event) — the reply may be incomplete. Please send the message again.');
+    const breakErr = new Error('The reply stream ended before the server finished (no done event) — the reply may be incomplete. Please send the message again.') as TurnError;
+    breakErr.isStreamBreak = true;
+    throw breakErr;
   }
 }
 
@@ -730,7 +844,7 @@ export function parseTurnStatusSnapshot(value: unknown): TurnStatusSnapshot | nu
     for (const row of value.pendingQuestion.questions) {
       if (!isRecord(row) || typeof row.question !== 'string') continue;
       const options = asStringArray(row.options);
-      if (!options) continue;
+      if (!options || options.length === 0) continue;
       questions.push({
         question: row.question,
         options,
@@ -757,7 +871,7 @@ export function parseTurnStatusSnapshot(value: unknown): TurnStatusSnapshot | nu
   return snapshot;
 }
 
-export async function fetchTurnStatusDetailed(sessionId: string): Promise<TurnStatusFetchResult> {
+export async function fetchTurnStatusDetailed(sessionId: string, signal?: AbortSignal): Promise<TurnStatusFetchResult> {
   if (!sessionId) return { snapshot: null, reachable: false };
   try {
     // Uid recovery (2026-12-14): carry the signed-in token so the
@@ -767,9 +881,11 @@ export async function fetchTurnStatusDetailed(sessionId: string): Promise<TurnSt
     // A12-M7: bounded — a hung status fetch stalled the silent poll
     // inside its await indefinitely.
     const res = await fetchWithHeaderTimeout(`/api/gemini/turns/${encodeURIComponent(sessionId)}`, {
+      ...(signal ? { signal } : {}),
       ...(idToken ? { headers: { Authorization: `Bearer ${idToken}` } } : {}),
     }, 20_000);
     if (!res.ok) {
+      void res.body?.cancel().catch(() => undefined);
       const definitive = res.status === 401 || res.status === 403 || res.status === 404;
       return { snapshot: null, reachable: definitive, httpStatus: res.status };
     }
@@ -778,7 +894,8 @@ export async function fetchTurnStatusDetailed(sessionId: string): Promise<TurnSt
     // silent poll's missing-record give-up valve, not reset it as
     // "unreachable" (R2-P1-S27-L1). The shape check below maps the
     // unparseable body to { snapshot: null, reachable: true }.
-    const data: unknown = await res.json().catch(() => null);
+    // Pass2 B12-M8: bounded body read (stalled body hung the poll).
+    const data: unknown = await readJsonBounded(res).catch(() => null);
     const snapshot = parseTurnStatusSnapshot(data);
     if (!snapshot) return { snapshot: null, reachable: true };
     return { snapshot, reachable: true };
@@ -876,6 +993,9 @@ export async function chatWithAI(
     onActionStep,
     onFileModified,
     onAskQuestion,
+    // Pass2 B12-M2: primary-stream cancel/gap verdicts.
+    onCancelled: options?.onCancelled,
+    onStreamGap: options?.onStreamGap,
   };
 
   const postChatTurn = (): Promise<Response> => fetchWithHeaderTimeout('/api/gemini/chat', {
@@ -937,20 +1057,21 @@ export async function chatWithAI(
     // no infinite retry. The `Server error …` format itself is
     // untouched (see consumeTurnSseResponse).
     onAction('server restarting, retrying…');
+    // Pass2 B12-L2: cancel the first 502 body before retrying.
+    void response.body?.cancel().catch(() => undefined);
     await sleepWithSignal(options?.retry502DelayMs ?? CHAT_502_RETRY_DELAY_MS, options?.signal);
     const sid = sessionId;
-    const snap = sid ? await fetchTurnStatus(sid) : null;
-    // A12-L3: the survivor must be THIS prompt's turn — a still-running
-    // detached turn for an older prompt must not swallow the new one.
+    // A12-L3 + Pass2 B12-L2: the survivor must be THIS prompt's turn
+    // in BOTH arms — a still-running detached turn for an older
+    // prompt must not swallow the new one.
     const lastUserText = [...messages].reverse()
       .find((m) => m.role === 'user')?.parts?.map((part) => part.text).join(' ').trim();
-    const promptMatches = !snap?.prompt || !lastUserText
-      || snap.prompt.trim() === lastUserText;
-    const survivor = snap
+    const isSurvivor = (snap: TurnStatusSnapshot | null): boolean => Boolean(snap
       && snap.status === 'running'
-      && promptMatches
-      && Date.now() - snap.startedAt < CHAT_502_SURVIVOR_MAX_AGE_MS;
-    if (survivor && sid) {
+      && (!snap.prompt || !lastUserText || snap.prompt.trim() === lastUserText)
+      && Date.now() - snap.startedAt < CHAT_502_SURVIVOR_MAX_AGE_MS);
+    const snap = sid ? await fetchTurnStatus(sid) : null;
+    if (isSurvivor(snap) && sid) {
       // A27-L5: attach through the shared path so the Authorization
       // header (uid recovery) and header timeout apply here too.
       await attachToRunningTurn(sid, streamCallbacks, options);
@@ -960,14 +1081,11 @@ export async function chatWithAI(
     // A09-M4: retry conflicted with a surviving turn — reattach, don't error.
     if (sid && (response.status === 409 || response.status === 500)) {
       const snap2 = await fetchTurnStatus(sid).catch(() => null);
-      if (snap2 && snap2.status === 'running') {
+      if (isSurvivor(snap2)) {
         await response.body?.cancel().catch(() => undefined);
-        const streamRes = await fetch(`/api/gemini/turns/${encodeURIComponent(sid)}/stream`, {
-          method: 'GET',
-          signal: options?.signal,
-          ...(idToken ? { headers: { Authorization: `Bearer ${idToken}` } } : {}),
-        });
-        await consumeTurnSseResponse(streamRes, streamCallbacks, sid, options);
+        // Pass2 B12-L2: shared attach path (header timeout + auth),
+        // not a raw unbounded fetch.
+        await attachToRunningTurn(sid, streamCallbacks, options);
         return;
       }
     }

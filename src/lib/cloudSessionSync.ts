@@ -105,7 +105,9 @@ function parseStringRecord(value: unknown): Record<string, string> {
 /** R2-P3-S27-L4: narrow projectFiles — file contents and dependency
  * values must be strings, filePaths/dependencies default instead of
  * reaching callers undefined (they dereference both). */
-function parseProjectFiles(value: unknown): PersistedProjectFiles | undefined {
+/** Pass2 B12-M11: shared with App so LOCAL IndexedDB records get the
+ * same narrowing cloud records always had. */
+export function parseProjectFiles(value: unknown): PersistedProjectFiles | undefined {
   if (!isRecord(value) || !isRecord(value.files)) return undefined;
   const files = parseStringRecord(value.files);
   const filePaths = Array.isArray(value.filePaths)
@@ -129,10 +131,15 @@ function parseProjectFiles(value: unknown): PersistedProjectFiles | undefined {
  * optional fields survive only with the right type. Nested shapes
  * are narrowed too (R2-P3-S27-L4), and a path-unsafe id (R2-P3-S27-L8:
  * `../`, `?`, `#`, whitespace) is rejected outright. */
+/** Path-safe session id (no separators/traversal/query). */
+export function isSafeSessionId(value: unknown): value is string {
+  return typeof value === 'string' && Boolean(value)
+    && !/[\/?#\\\s]/.test(value) && !value.includes('..');
+}
+
 export function parseCloudSession(value: unknown): ChatSession | null {
   if (!isRecord(value)) return null;
-  if (typeof value.id !== 'string' || !value.id) return null;
-  if (/[\/?#\\\s]/.test(value.id) || value.id.includes('..')) return null;
+  if (!isSafeSessionId(value.id)) return null;
   if (typeof value.title !== 'string') return null;
   if (!isFiniteNumber(value.createdAt) || !isFiniteNumber(value.updatedAt)) return null;
   if (!Array.isArray(value.messages)) return null;
@@ -239,24 +246,30 @@ export async function syncSessionToCloud(session: ChatSession, immediate = false
 /**
  * Fetch all cloud sessions metadata for the signed-in user.
  */
-export async function fetchCloudSessions(): Promise<CloudSessionSummary[]> {
+/** Pass2 B12-L9: detailed variant so a failed cloud pull is
+ * distinguishable from "no cloud sessions" in the UI. */
+export async function fetchCloudSessionsDetailed(): Promise<{ sessions: CloudSessionSummary[]; failed: boolean }> {
   try {
     const idToken = await getFreshGoogleIdToken();
-    if (!idToken) return [];
+    if (!idToken) return { sessions: [], failed: true };
 
     const res = await fetch('/api/cloud/sessions', { signal: AbortSignal.timeout(15_000),
       headers: {
         Authorization: `Bearer ${idToken}`,
       },
     });
-    if (!res.ok) return [];
+    if (!res.ok) return { sessions: [], failed: true };
 
     const data: unknown = await res.json().catch(() => null);
-    if (isRecord(data)) return parseCloudSessionSummaries(data.sessions);
-    return [];
+    if (isRecord(data)) return { sessions: parseCloudSessionSummaries(data.sessions), failed: false };
+    return { sessions: [], failed: true };
   } catch {
-    return [];
+    return { sessions: [], failed: true };
   }
+}
+
+export async function fetchCloudSessions(): Promise<CloudSessionSummary[]> {
+  return (await fetchCloudSessionsDetailed()).sessions;
 }
 
 /**
@@ -268,6 +281,7 @@ export async function fetchCloudSession(sessionId: string): Promise<ChatSession 
     if (!idToken) return null;
 
     const res = await fetch(`/api/cloud/sessions/${encodeURIComponent(sessionId)}`, {
+      signal: AbortSignal.timeout(20_000),
       headers: {
         Authorization: `Bearer ${idToken}`,
       },
@@ -329,8 +343,12 @@ export async function restoreSessionFilesToDisk(
 ): Promise<{ success: boolean; restoredCount?: number }> {
   try {
     const idToken = await getFreshGoogleIdToken();
+    // Pass2 B12-M8: bounded — this fires on every load/select/apply
+    // and a stalled body hung it forever. The signal also bounds the
+    // res.json() body read below.
     const res = await fetch(`/api/projects/${encodeURIComponent(sessionId)}/restore-files`, {
       method: 'POST',
+      signal: AbortSignal.timeout(30_000),
       headers: {
         'Content-Type': 'application/json',
         ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
