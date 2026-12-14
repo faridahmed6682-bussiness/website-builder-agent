@@ -23,7 +23,7 @@ import { pushFilesToGitHub, resolveGitHubToken, sanitizeRepoPath, containsKeyMat
 import { mintGitHubAppInstallationToken } from './githubAppToken.ts';
 import { isOwnerPairing } from './pairingRegistry.ts';
 import { normalizePairingId } from './githubAuth.ts';
-import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, getLiveSnapshot, getLiveHistory, isLiveRef, snapshotHasRef, isPoolFullError, isWorkerPausedError, isWorkerBodyTooLargeError, liveFindText, livePageText, getLiveSessionCookies, adoptLiveSession, livePermissionLabel, liveReaderText, liveSetViewport, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_PAGE_TEXT_CHARS, canAccessLiveSession, validateLiveUrl, normalizeBrowserUrl } from './browserWorker.ts';
+import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, getLiveSnapshot, getLiveHistory, isLiveRef, snapshotHasRef, isPoolFullError, isWorkerPausedError, isWorkerBodyTooLargeError, liveFindText, livePageText, getLiveSessionCookies, setLiveSessionCookies, adoptLiveSession, livePermissionLabel, liveReaderText, liveSetViewport, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_PAGE_TEXT_CHARS, canAccessLiveSession, validateLiveUrl, normalizeBrowserUrl } from './browserWorker.ts';
 import { translateLivePage, normalizeTranslateLang, TRANSLATE_TARGET_LANGS } from './liveTranslate.ts';
 import { searchWeb, formatSearchResults } from './webSearch.ts';
 import { chatOnce, codingChain } from './llmClient.ts';
@@ -36,6 +36,7 @@ import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, isOwnerKey, c
 import { getCheckpointsDir } from './turnState.ts';
 import { recordBrowseJob, getBrowseJob, markBrowseJobStatus } from './browseJobRegistry.ts';
 import { getGoogleIdentity } from './googleSignIn.ts';
+import { browserProfileScopeId, getCookiesForRestore, mergeBrowserProfiles } from './browserProfileStore.ts';
 import { parseBoltActions, BoltActionRunner, normalizeBoltAction } from './boltActions.ts';
 import { importedRepoIdsInUse } from './importUseRegistry.ts';
 import { isValidGitBranchName } from './repoWork.ts';
@@ -3925,6 +3926,53 @@ function livePausedError(err: unknown): string | null {
     : null;
 }
 
+/** Login persistence for agent-opened tabs: the turn identity's profile
+ * scope (owner pool / signed-in uid / pairing — same rule as the HTTP
+ * routes), merging a signed-out pairing profile into the uid profile
+ * only when the pairing's stored identity is that same uid. */
+const mergedExecProfileScopes = new Set<string>();
+async function browserProfileScopeForExecCtx(execCtx?: LiveExecCtx): Promise<string> {
+  const ownerKey = ownerKeyForPairing(execCtx?.pairingId ?? null);
+  if (isOwnerKey(ownerKey)) return 'owner';
+  const uid = execCtx?.googleSub ?? null;
+  let isAdmin = false;
+  if (execCtx?.pairingId && uid) {
+    try {
+      const identity = await getGoogleIdentity(execCtx.pairingId);
+      isAdmin = identity?.role === 'admin' && identity.uid === uid;
+      const scope = browserProfileScopeId({ uid, isAdmin, ownerKey, isOwnerKey: false });
+      const pairingScope = `pairing:${ownerKey}`;
+      if (identity?.uid === uid && scope !== pairingScope && scope !== 'owner') {
+        const mergeKey = `${pairingScope}->${scope}`;
+        if (!mergedExecProfileScopes.has(mergeKey)) {
+          if (mergedExecProfileScopes.size > 1000) mergedExecProfileScopes.clear();
+          mergedExecProfileScopes.add(mergeKey);
+          await mergeBrowserProfiles(pairingScope, scope).catch(() => {
+            mergedExecProfileScopes.delete(mergeKey);
+          });
+        }
+      }
+      return scope;
+    } catch { /* identity unreadable — uid scope below still applies */ }
+  }
+  return browserProfileScopeId({ uid, isAdmin, ownerKey, isOwnerKey: false });
+}
+
+/** Inject this identity's saved cookies for `url`'s host into a tab it
+ * owns. Best-effort: browsing must not block on a profile problem.
+ * Returns how many cookies the worker applied (never values). */
+async function restoreSavedLogins(execCtx: LiveExecCtx | undefined, sessionId: string, url: string): Promise<number> {
+  try {
+    const scope = await browserProfileScopeForExecCtx(execCtx);
+    const cookies = await getCookiesForRestore(scope, url);
+    if (cookies.length === 0) return 0;
+    const result = await setLiveSessionCookies(sessionId, cookies);
+    return result.applied;
+  } catch {
+    return 0;
+  }
+}
+
 async function execBrowserGoto(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   // R2-P2-S08-L3: a bare hostname gains https:// like a real address
   // bar; anything already carrying a scheme is untouched and still
@@ -3940,7 +3988,9 @@ async function execBrowserGoto(args: ToolArgs, execCtx?: LiveExecCtx): Promise<T
     const tabs = liveTabList(execCtx);
     const active = tabs.find((t) => t.id === execCtx?.liveSessionId);
     if (active && !newTab) {
-      // Existing behaviour: navigate the active tab in place.
+      // Restore this identity's saved logins for the new host before
+      // navigating, then navigate the active tab in place.
+      await restoreSavedLogins(execCtx, active.id, url);
       const result = await liveAction(active.id, 'goto', { url });
       active.url = url;
       if (execCtx) execCtx.liveSessionUrl = url;
@@ -3961,10 +4011,14 @@ async function execBrowserGoto(args: ToolArgs, execCtx?: LiveExecCtx): Promise<T
       try { isAdmin = (await getGoogleIdentity(execCtx.pairingId))?.role === 'admin'; } catch { /* not admin */ }
     }
     const session = await startLiveSession(url, ownerKeyForPairing(execCtx?.pairingId ?? null), { isAdmin });
+    // Login persistence: inject saved cookies, then reload so the page
+    // renders signed in (best-effort; the tab is usable either way).
+    const restoredLogins = await restoreSavedLogins(execCtx, session.id, url);
+    if (restoredLogins > 0) await liveAction(session.id, 'goto', { url }).catch(() => undefined);
     const tab: LiveTab = { id: session.id, url };
     tabs.push(tab);
     setActiveLiveTab(execCtx, tab);
-    return { success: true, message: `Opened ${url} in the live browser (tab ${String(tabs.length)} of ${String(tabs.length)}, session ${session.id}). The user can watch it in the Browser tab — narrate what you do there.`, liveSessionId: session.id, liveSessionUrl: url, liveTab: tabs.length, liveTabCount: tabs.length, ...(session.createdOnSecondary ? { createdOnSecondary: true } : {}) };
+    return { success: true, message: `Opened ${url} in the live browser (tab ${String(tabs.length)} of ${String(tabs.length)}, session ${session.id})${restoredLogins > 0 ? ' with saved sign-in cookies restored' : ''}. The user can watch it in the Browser tab — narrate what you do there.`, liveSessionId: session.id, liveSessionUrl: url, liveTab: tabs.length, liveTabCount: tabs.length, ...(session.createdOnSecondary ? { createdOnSecondary: true } : {}) };
   } catch (err: unknown) {
     if (isPoolFullError(err)) return { error: POOL_FULL_ERROR };
     return { error: livePausedError(err) ?? errMsg(err) };

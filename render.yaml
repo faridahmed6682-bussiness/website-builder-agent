@@ -210,6 +210,11 @@ services:
       # Pass3 C02-L2: legacy pool-key decrypt window (=1 open, =0 closed).
       - key: KEY_POOL_LEGACY_DECRYPT
         sync: false
+      # Optional dedicated key for saved browser logins (login
+      # persistence). Unset = KEY_POOL_ENCRYPTION_KEY is reused.
+      # Setting/changing it orphans profiles encrypted under the old key.
+      - key: BROWSER_PROFILE_ENCRYPTION_KEY
+        sync: false
       - key: FIREBASE_SERVICE_ACCOUNT_JSON
         sync: false
       - key: AGENT_FIRESTORE_UID

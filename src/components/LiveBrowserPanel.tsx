@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { Globe, Hand, Bot, X, RefreshCw, AlertTriangle, MousePointerClick, Keyboard, Maximize2, Minimize2, ChevronDown, ChevronRight, Plus, CornerDownLeft, Send, StretchHorizontal, ArrowRight, ArrowLeft, RotateCw, Search, ChevronUp, Copy, Check, Upload, Download, ExternalLink, MapPin, Camera, Mic, Bell, BookOpen, Languages, Printer, FileDown, Shield, Smartphone, Monitor, History } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { GoogleCookieImport, SiteCookieImport } from './GoogleCookieImport';
+import { BrowserProfilePanel } from './BrowserProfilePanel';
 import { loadAddressHistory, normalizeBrowserUrlInput, recordAddress, type AddressHistoryStore } from '../lib/browserHistory';
 
 /** Translate targets offered in the reader overlay (code + name) —
@@ -2925,6 +2926,9 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           visible with or without a tab. Hidden in view mode. */}
       {!isViewMode && <GoogleCookieImport />}
       {!isViewMode && <SiteCookieImport />}
+      {/* Saved logins (login persistence): per-identity encrypted
+          profile — expiry view, import, capture this tab, delete. */}
+      {!isViewMode && <BrowserProfilePanel activeSessionId={activeTabId} />}
 
       {/* Screencast (active tab only) */}
       <div

@@ -148,6 +148,7 @@ import {
 } from './server/agent/turnState.ts';
 import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveSnapshot, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, restoreCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, ensureCookieStoreClaimsReady, flushCookieStoreClaimsToCloud, ensureLiveSessionOwnersReady, readoptLiveSessions, validateLiveSessionCookies, waitForWorkerReady, pingWorker, isWorkerConfigured, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES, validateLiveAction, validateLiveInput, base64DecodedByteLength, isValidBase64, contentDispositionAttachment, safeDownloadMimeType, clientSafeErrorMessage, isLargeLiveTransferBusyError, listCookieStoreClaimOwners, listLiveSessionOwnerKeys, flushLiveSessionOwnersToCloud } from './server/agent/browserWorker.ts';
 import { initDurableRegistries } from './server/agent/durableRegistries.ts';
+import { browserProfileScopeId, getBrowserProfileStatus, importBrowserCookieText, importBrowserCookies, deleteBrowserProfile, getCookiesForRestore, mergeBrowserProfiles, BrowserProfileError } from './server/agent/browserProfileStore.ts';
 import { flushFileStoreMirrors, initFileStoreMirrors } from './server/agent/fileStoreMirror.ts';
 import { flushFreeTierCaps } from './server/agent/freeTierCaps.ts';
 import { flushDirectCache } from './server/agent/directTools.ts';
@@ -3547,7 +3548,7 @@ export async function startServer() {
     // when the gate passes — denied polls used to burn the bucket.
     const [throttleBuckets, throttleMax] = subPath === '/start'
       ? [liveStartThrottle, 10] as const
-      : ((subPath === '/google-cookies' || subPath === '/site-cookies') && req.method !== 'GET') || subPath === '/pdf' || subPath.startsWith('/downloads/')
+      : ((subPath === '/google-cookies' || subPath === '/site-cookies' || subPath.startsWith('/profile')) && req.method !== 'GET') || subPath === '/pdf' || subPath.startsWith('/downloads/')
         ? [liveHeavyThrottle, 5] as const
         : subPath === '/keepalive'
           ? [liveKeepaliveThrottle, 12] as const
@@ -3613,6 +3614,91 @@ export async function startServer() {
     next();
   }));
 
+  // --- Saved browser logins (login persistence): per-identity encrypted
+  // cookie profile (browserProfileStore.ts). These routes sit under the
+  // same /api/browser/live gate above (owner, or a registered pairing
+  // with its own keys) — SEC-H1 posture unchanged — and every profile
+  // read/write/restore/capture is scoped to the caller's server-verified
+  // identity (owner pool / signed-in uid / pairing), never a
+  // client-supplied id. Status/view returns domains, counts and expiry
+  // ONLY; cookie values never leave the server except into a live
+  // session this same identity owns.
+  const mergedProfileScopes = new Set<string>();
+  async function browserProfileScopeForRequest(req: Request): Promise<string> {
+    const pairingId = resolvePairingId(req);
+    const ownerKey = ownerKeyForPairing(pairingId);
+    if (isOwnerKey(ownerKey)) return 'owner';
+    const authHeader = req.headers.authorization;
+    if (typeof authHeader === 'string' && /^Bearer\s+/i.test(authHeader)) {
+      // Bearer identity only — never merge a pairing profile on a
+      // Bearer claim (the pairing may be a different person's browser).
+      const identity = await resolveVerifiedCallerIdentity(req, pairingId);
+      return browserProfileScopeId({ uid: identity.uid, isAdmin: identity.isAdmin, ownerKey, isOwnerKey: false });
+    }
+    let identity: Awaited<ReturnType<typeof getGoogleIdentity>> = null;
+    if (pairingId) {
+      try { identity = await getGoogleIdentity(pairingId); } catch { identity = null; }
+    }
+    const scope = browserProfileScopeId({
+      uid: identity?.uid ?? null,
+      isAdmin: identity?.role === 'admin',
+      ownerKey,
+      isOwnerKey: false,
+    });
+    // A profile saved while signed out on this pairing follows the
+    // account once the pairing's stored identity proves same person.
+    const pairingScope = `pairing:${ownerKey}`;
+    if (scope !== pairingScope && scope !== 'owner') {
+      const mergeKey = `${pairingScope}->${scope}`;
+      if (!mergedProfileScopes.has(mergeKey)) {
+        if (mergedProfileScopes.size > 1000) mergedProfileScopes.clear();
+        mergedProfileScopes.add(mergeKey);
+        await mergeBrowserProfiles(pairingScope, scope).catch((err: unknown) => {
+          mergedProfileScopes.delete(mergeKey);
+          console.error('[browser-profile] Signed-out profile merge failed (will retry):', errMsg(err));
+        });
+      }
+    }
+    return scope;
+  }
+  /** Inject this identity's saved cookies for `url`'s host (all hosts
+   * when no url) into a session it owns. Best-effort: browsing must not
+   * block on a profile problem — the caller reports restored/error. */
+  async function restoreBrowserProfileIntoSession(
+    scope: string,
+    sessionId: string,
+    url?: string,
+  ): Promise<{ restored: number; error?: string }> {
+    try {
+      const cookies = await getCookiesForRestore(scope, url);
+      if (cookies.length === 0) return { restored: 0 };
+      const result = await setLiveSessionCookies(sessionId, cookies);
+      return { restored: result.applied };
+    } catch (err: unknown) {
+      return { restored: 0, error: errMsg(err, 'Saved browser logins could not be restored.') };
+    }
+  }
+  /** Capture a session's current cookies into this identity's profile
+   * so a login done inside the live browser persists. Best-effort. */
+  async function captureBrowserProfileFromSession(
+    scope: string,
+    sessionId: string,
+  ): Promise<{ captured: number; error?: string }> {
+    try {
+      const cookies = await getLiveSessionCookies(sessionId);
+      const usable = cookies.filter((c) => typeof c.domain === 'string' && c.domain.length > 0);
+      if (usable.length === 0) return { captured: 0 };
+      const result = await importBrowserCookies(scope, usable);
+      return { captured: result.imported };
+    } catch (err: unknown) {
+      return { captured: 0, error: errMsg(err, 'Current browser logins could not be saved.') };
+    }
+  }
+  const profileErrorStatus = (err: unknown): number =>
+    err instanceof BrowserProfileError && (err.code === 'BAD_IMPORT' || err.code === 'BAD_DOMAIN') ? 400
+      : err instanceof BrowserProfileError && err.code === 'CLOUD_UNAVAILABLE' ? 503
+        : 502;
+
   // --- Live browser tab: proxy to the browser worker's live
   // sessions. The worker key never leaves the server — the frontend only
   // ever sees session ids and frames. ------------------------------------
@@ -3677,7 +3763,17 @@ export async function startServer() {
         res.off('close', onStartClose);
       }
       if (res.destroyed || res.writableEnded) return;
-      res.json({ success: true, sessionId: session.id, url: session.url, width: session.width, height: session.height, ...(session.createdOnSecondary ? { createdOnSecondary: true } : {}) });
+      // Login persistence: inject this identity's saved cookies, then
+      // reload the target so it renders signed in (the worker applied
+      // its global store at creation; this per-identity profile lands
+      // after). Best-effort — a profile problem never blocks the tab.
+      const profileScope = await browserProfileScopeForRequest(req);
+      const restore = await restoreBrowserProfileIntoSession(profileScope, session.id, url || undefined);
+      if (restore.restored > 0 && url) {
+        await liveAction(session.id, 'goto', { url }).catch(() => undefined);
+      }
+      if (res.destroyed || res.writableEnded) return;
+      res.json({ success: true, sessionId: session.id, url: session.url, width: session.width, height: session.height, restoredCookies: restore.restored, ...(restore.error ? { profileError: restore.error } : {}), ...(session.createdOnSecondary ? { createdOnSecondary: true } : {}) });
     } catch (err: unknown) {
       // Per-pairing tab cap (S18-H8): a clean 429 with the caller's own
       // cap in the message — not a worker 502.
@@ -3736,6 +3832,13 @@ export async function startServer() {
       const validated = validateLiveAction(action, body);
       if ('error' in validated) {
         return res.status(400).json({ success: false, error: validated.error });
+      }
+      // Login persistence: a goto to a new host first receives this
+      // identity's saved cookies for that host (session ownership was
+      // checked above), so the navigation lands signed in.
+      if (action === 'goto' && typeof validated.payload.url === 'string') {
+        const profileScope = await browserProfileScopeForRequest(req);
+        await restoreBrowserProfileIntoSession(profileScope, sessionId, validated.payload.url);
       }
       const result = await liveAction(sessionId, action, validated.payload);
       res.json({ success: true, result: result ?? null });
@@ -3801,9 +3904,14 @@ export async function startServer() {
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
         return res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
       }
+      // Login persistence: capture current cookies BEFORE closing so a
+      // login done in this tab survives (ownership checked above).
+      // Best-effort — capture failure must never block closing.
+      const profileScope = await browserProfileScopeForRequest(req);
+      const capture = await captureBrowserProfileFromSession(profileScope, sessionId);
       await closeLiveSession(sessionId);
       unregisterLiveTab(sessionId);
-      res.json({ success: true });
+      res.json({ success: true, capturedCookies: capture.captured, ...(capture.error ? { profileError: capture.error } : {}) });
     } catch (err: unknown) {
       // Pass1 A07-L11: close is idempotent — an already-dead tab is
       // the desired end state, not a 502.
@@ -4734,6 +4842,65 @@ export async function startServer() {
     cookieStoreMutexes.set(store, run.catch(() => undefined));
     return run;
   }
+  app.get('/api/browser/live/profile', toAsyncHandler(async (req, res) => {
+    try {
+      const status = await getBrowserProfileStatus(await browserProfileScopeForRequest(req));
+      res.json({ success: true, ...status });
+    } catch (err: unknown) {
+      res.status(profileErrorStatus(err)).json({ success: false, error: errMsg(err, 'Failed to read saved browser logins') });
+    }
+  }));
+
+  app.post('/api/browser/live/profile/import', toAsyncHandler(async (req, res) => {
+    try {
+      const cookiesText = bodyRecord(req).cookiesText;
+      if (!cookiesText || typeof cookiesText !== 'string' || !cookiesText.trim()) {
+        return res.status(400).json({ success: false, error: 'Paste or choose a cookies.txt file first.' });
+      }
+      // Same cap as the google/site cookie imports.
+      if (cookiesText.length > 200_000) {
+        return res.status(400).json({ success: false, error: 'That file is too large to be a cookie export.' });
+      }
+      const result = await importBrowserCookieText(await browserProfileScopeForRequest(req), cookiesText);
+      res.json({ success: true, imported: result.imported, skippedExpired: result.skippedExpired, skippedInvalid: result.skippedInvalid, prunedOverCap: result.prunedOverCap, ...result.status });
+    } catch (err: unknown) {
+      res.status(profileErrorStatus(err)).json({ success: false, error: errMsg(err, 'Failed to import browser logins') });
+    }
+  }));
+
+  // Save the CURRENT live session's logins without closing the tab.
+  // Ownership-checked like every other session route: a pairing can
+  // only capture a session it opened, into its own profile.
+  app.post('/api/browser/live/profile/capture', toAsyncHandler(async (req, res) => {
+    try {
+      const sessionId = strVal(bodyRecord(req).sessionId);
+      if (!sessionId) return res.status(400).json({ success: false, error: 'sessionId is required' });
+      if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
+      }
+      const scope = await browserProfileScopeForRequest(req);
+      const cookies = await getLiveSessionCookies(sessionId);
+      const usable = cookies.filter((c) => typeof c.domain === 'string' && c.domain.length > 0);
+      const result = await importBrowserCookies(scope, usable);
+      res.json({ success: true, capturedCookies: result.imported, skippedExpired: result.skippedExpired, skippedInvalid: result.skippedInvalid, prunedOverCap: result.prunedOverCap, ...result.status });
+    } catch (err: unknown) {
+      if (isWorkerSessionGoneError(err)) {
+        return res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
+      }
+      res.status(profileErrorStatus(err)).json({ success: false, error: errMsg(err, 'Failed to save current browser logins') });
+    }
+  }));
+
+  app.delete('/api/browser/live/profile', toAsyncHandler(async (req, res) => {
+    try {
+      const domain = queryStr(req.query.domain) || strVal(bodyRecord(req).domain);
+      const status = await deleteBrowserProfile(await browserProfileScopeForRequest(req), domain || undefined);
+      res.json({ success: true, ...status });
+    } catch (err: unknown) {
+      res.status(profileErrorStatus(err)).json({ success: false, error: errMsg(err, 'Failed to delete saved browser logins') });
+    }
+  }));
+
   app.get('/api/browser/live/google-cookies', toAsyncHandler(async (req, res) => {
     try {
       // R4 S03-M3: a status GET never seals — the seal lives only in
