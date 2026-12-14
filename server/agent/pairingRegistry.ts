@@ -831,6 +831,18 @@ function prunePairingRegistry(registry: Record<string, PairingRecord>, exemptId:
       && (!referenced.has(id) || registry[id].lastSeenAt < staleBefore))
     .sort((a, b) => registry[a].lastSeenAt - registry[b].lastSeenAt);
   const doomed = new Set(candidates.slice(0, excess));
+  // Pass3 C01-L3: the 60 s referenced-set cache could predate a
+  // pairing becoming referenced (new session/job) and evict it.
+  // Rebuild once before evicting when the cache is >5 s old.
+  if (doomed.size > 0 && referencedCache && nowMs - referencedCache.at > 5_000) {
+    try {
+      const fresh = pairingReferenceProvider?.() ?? referenced;
+      referencedCache = { at: nowMs, set: fresh };
+      for (const id of [...doomed]) {
+        if (fresh.has(id) && registry[id].lastSeenAt >= staleBefore) doomed.delete(id);
+      }
+    } catch { /* keep cached verdict */ }
+  }
   if (doomed.size === 0) {
     lastPairingPruneNoEvict = { at: nowMs, size: ids.length };
     return;
@@ -963,4 +975,20 @@ export function listPairings(): Array<{ id: string; createdAt: number; lastSeenA
     .filter(([, rec]) => !rec.revokedAt)
     .map(([id, rec]) => ({ id, createdAt: rec.createdAt, lastSeenAt: rec.lastSeenAt, isOwner: rec.isOwner === true }))
     .sort((a, b) => b.createdAt - a.createdAt);
+}
+
+/** Pass3 C01-L3: ordinary authenticated use never refreshed
+ * lastSeenAt (only re-registration did), so a daily-active pairing
+ * looked 180-days-stale and could be pruned. Throttled in-memory
+ * touch; persistence rides along with the next registry save (the
+ * 1 h last-seen save rule in registerPairing), never a write per
+ * request. Only registered, non-revoked pairings are touched. */
+export function touchPairingLastSeen(pairingId: string | null | undefined): void {
+  if (!pairingId) return;
+  const registry = loadRegistry();
+  const rec = registry[pairingId];
+  if (!rec || rec.revokedAt) return;
+  const now = Date.now();
+  if (now - rec.lastSeenAt < 60_000) return;
+  rec.lastSeenAt = now;
 }

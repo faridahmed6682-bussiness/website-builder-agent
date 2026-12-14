@@ -318,8 +318,26 @@ export async function getCloudSession(uid: string, sessionId: string): Promise<C
 export const MAX_CLOUD_SESSIONS_PER_UID = 200;
 export const MAX_CLOUD_BYTES_PER_UID = 256 * 1024 * 1024;
 const cloudQuotaCache = new Map<string, { count: number; totalBytes: number; at: number }>();
+// Pass3 C28-M3: saves serialise per uid — concurrent PUTs used to
+// all pass the same stale 60 s quota cache and overshoot together.
+const cloudSaveChains = new Map<string, Promise<unknown>>();
 
 export async function saveCloudSession(
+  uid: string,
+  session: CloudSessionDoc,
+): ReturnType<typeof saveCloudSessionInner> {
+  const key = (uid || '').trim();
+  const prior = cloudSaveChains.get(key) ?? Promise.resolve();
+  const run = prior.catch(() => undefined).then(() => saveCloudSessionInner(uid, session));
+  cloudSaveChains.set(key, run);
+  try {
+    return await run;
+  } finally {
+    if (cloudSaveChains.get(key) === run) cloudSaveChains.delete(key);
+  }
+}
+
+async function saveCloudSessionInner(
   uid: string,
   session: CloudSessionDoc,
 ): Promise<{ success: boolean; id: string; updatedAt: number; version?: number; stale?: boolean; truncatedMessages?: boolean; truncatedActionSteps?: boolean }> {
@@ -450,14 +468,27 @@ export async function saveCloudSession(
     quota = {
       count: snap.docs.length,
       totalBytes: snap.docs.reduce((n, d) => {
-        const v = (d.data() as Record<string, unknown>).storedBytes;
-        return n + (typeof v === 'number' && v > 0 ? v : 0);
+        const data = d.data() as Record<string, unknown>;
+        const v = data.storedBytes;
+        // Pass3 C28-M3: legacy docs without storedBytes counted 0 —
+        // estimate from the doc itself (capped at the doc limit).
+        return n + (typeof v === 'number' && v > 0
+          ? v
+          : Math.min(utf8Bytes(JSON.stringify(data)), FIRESTORE_DOC_LIMIT_BYTES));
       }, 0),
       at: Date.now(),
     };
+    // Pass3 C28-M3: bound the cache (it never evicted).
+    if (cloudQuotaCache.size >= 1000) {
+      const oldest = cloudQuotaCache.keys().next().value;
+      if (oldest !== undefined) cloudQuotaCache.delete(oldest);
+    }
     cloudQuotaCache.set(cleanUid, quota);
   }
-  const oldBytes = typeof existingPre.data()?.storedBytes === 'number' ? existingPre.data()!.storedBytes as number : 0;
+  const oldData = existingPre.data() as Record<string, unknown> | undefined;
+  const oldBytes = typeof oldData?.storedBytes === 'number'
+    ? oldData.storedBytes as number
+    : (oldData ? Math.min(utf8Bytes(JSON.stringify(oldData)), FIRESTORE_DOC_LIMIT_BYTES) : 0);
   if (!existingPre.exists && quota.count >= MAX_CLOUD_SESSIONS_PER_UID) {
     throw new Error(`Cloud session limit reached (${String(MAX_CLOUD_SESSIONS_PER_UID)}) — delete an old session first.`);
   }
@@ -522,6 +553,15 @@ export async function deleteCloudSession(uid: string, sessionId: string): Promis
     for (const c of chunks.docs) batch.delete(c.ref);
     batch.delete(docRef);
     await withTimeout(batch.commit(), 10_000);
+    // Pass3 C28-M3: keep the quota cache honest after a delete.
+    const cached = cloudQuotaCache.get(cleanUid);
+    if (cached) {
+      const data = snap.data() as Record<string, unknown>;
+      const bytes = typeof data.storedBytes === 'number' ? data.storedBytes : 0;
+      cached.count = Math.max(0, cached.count - 1);
+      cached.totalBytes = Math.max(0, cached.totalBytes - bytes);
+      cached.at = Date.now();
+    }
     return true;
   } catch (err) {
     console.warn('[cloudSessions] deleteCloudSession failed:', err);

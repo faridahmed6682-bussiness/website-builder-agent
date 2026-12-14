@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { projectDirStem } from '../lib/projectStem';
 import { 
   Sparkles, 
   Plus, 
@@ -545,7 +546,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   }, [showPersonaPopover, closePersonaPopover]);
   const [isListening, setIsListening] = useState(false);
   const [selectedArtifact, setSelectedArtifact] = useState<string>(() =>
-    currentSessionId ? `projects/${currentSessionId}/index.html` : ''
+    currentSessionId ? `projects/${projectDirStem(currentSessionId)}/index.html` : ''
   );
   const manuallyPickedArtifactRef = useRef(false);
   // CLI-H2 / CLI-M1: latest-selection mirrors for async-load guards —
@@ -938,12 +939,12 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       // srcDoc when set, so sync it from the restored index.html, then
       // bump previewKey so the URL-served iframe reloads too.
       try {
-        const htmlRes = await fetch(`/projects/${encodeURIComponent(forSession)}/index.html?restore=${encodeURIComponent(version.id)}`);
+        const htmlRes = await fetch(`/projects/${projectDirStem(forSession)}/index.html?restore=${encodeURIComponent(version.id)}`);
         if (htmlRes.ok) {
           const html = await htmlRes.text();
           // A26-M6: re-check session after EVERY await.
           if (currentSessionIdRef.current !== forSession) return;
-          onArtifactSaved?.(`projects/${forSession}/index.html`, html);
+          onArtifactSaved?.(`projects/${projectDirStem(forSession)}/index.html`, html);
         } else if (currentSessionIdRef.current === forSession) {
           // Pass2 B26-L8: don't claim full success when the preview
           // HTML could not be re-read.
@@ -973,7 +974,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   // Pass2 B26-H7: no session = no artifact path at all (the shared
   // projects/index.html was selectable/editable/savable).
   const sessionIndexPath = currentSessionId
-    ? `projects/${currentSessionId}/index.html`
+    ? `projects/${projectDirStem(currentSessionId)}/index.html`
     : '';
   const [previewErrors, setPreviewErrors] = useState<Array<{ message: string; source?: string; line?: number; col?: number }>>([]);
   // S3 annotation mode: while on, clicks in the Live Preview iframe are
@@ -1052,6 +1053,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   const [shareMintState, setShareMintState] = useState<'idle' | 'pending' | 'ready' | 'failed'>('idle');
   useEffect(() => {
     setTokenShareUrl(null);
+    setShareRevoked(false);
     if (!shareOpen || !currentSessionId || noProjectYet) { setShareMintState('idle'); return; }
     let cancelled = false;
     setShareMintState('pending');
@@ -1082,6 +1084,27 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       .catch(() => { if (!cancelled) { setShareQrUrl(null); setShareQrError(true); } });
     return () => { cancelled = true; };
   }, [shareOpen, shareUrl]);
+
+  // Pass3 C22-M1: revoke button — the panel promised revocation
+  // but offered no way to do it.
+  const [shareRevoked, setShareRevoked] = useState(false);
+  const handleRevokeShareLinks = async () => {
+    if (!currentSessionId) return;
+    try {
+      const r = await fetch(
+        `/api/projects/${encodeURIComponent(currentSessionId)}/share-token/revoke`,
+        { method: 'POST' },
+      );
+      if (!r.ok) throw new Error('revoke failed');
+      setTokenShareUrl(null);
+      setShareQrUrl(null);
+      setShareMintState('idle');
+      setShareRevoked(true);
+      setCheckpointToast('সব শেয়ার লিংক বাতিল করা হয়েছে ✓');
+    } catch {
+      setCheckpointToast('⚠ শেয়ার লিংক বাতিল করা যায়নি — আবার চেষ্টা করুন');
+    }
+  };
 
   const handleCopyShareLink = async () => {
     if (!shareUrl) return;
@@ -1432,12 +1455,12 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       };
       const entryRel = projectFiles.entry ? safeRel(projectFiles.entry) : '';
       const firstPath = projectFiles.filePaths[0] ?? '';
-      const firstSafe = firstPath.startsWith(`projects/${currentSessionId}/`)
-        && safeRel(firstPath.slice(`projects/${currentSessionId}/`.length))
+      const firstSafe = firstPath.startsWith(`projects/${projectDirStem(currentSessionId)}/`)
+        && safeRel(firstPath.slice(`projects/${projectDirStem(currentSessionId)}/`.length))
         ? firstPath
         : sessionIndexPath;
       const target = entryRel
-        ? `projects/${currentSessionId}/${entryRel}`
+        ? `projects/${projectDirStem(currentSessionId)}/${entryRel}`
         : firstSafe;
       if (target && target !== selectedArtifact) {
         setSelectedArtifact(target);
@@ -1514,7 +1537,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     const memFiles = activePf?.files;
     let foundMemContent: string | null = null;
     if (memFiles && currentSessionId) {
-      const prefix = `projects/${currentSessionId}/`;
+      const prefix = `projects/${projectDirStem(currentSessionId)}/`;
       const rel = selectedArtifact.startsWith(prefix) ? selectedArtifact.slice(prefix.length) : selectedArtifact;
       const cleanRel = rel.replace(/^\/+/, '');
       const candidates = [`/${cleanRel}`, cleanRel];
@@ -1739,8 +1762,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       // A26-M2: only merge into THIS session's snapshot when the
       // saved path is inside it ("সব ফাইল" foreign edits must not
       // pollute the current session).
-      if (saveSessionId && saveArtifactPath.startsWith(`projects/${saveSessionId}/`)) {
-        const prefix = `projects/${saveSessionId}/`;
+      if (saveSessionId && saveArtifactPath.startsWith(`projects/${projectDirStem(saveSessionId)}/`)) {
+        const prefix = `projects/${projectDirStem(saveSessionId)}/`;
         const rel = saveArtifactPath.slice(prefix.length);
         const key = `/${rel.replace(/^\/+/, '')}`;
         // L6 (slice 26): compute the next payload outside the updater
@@ -1899,7 +1922,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     const names = checkpointSubPages(filesAtClick).filter((n) => TEXT_EXT.test(n)).slice(0, 40);
     await Promise.all(names.map(async (name) => {
       try {
-        const url = `/projects/${encodeURIComponent(sessionId)}/${name.split('/').map(encodeURIComponent).join('/')}?t=${String(Date.now())}`;
+        const url = `/projects/${projectDirStem(sessionId)}/${name.split('/').map(encodeURIComponent).join('/')}?t=${String(Date.now())}`;
         const res = await fetch(url, { signal: AbortSignal.timeout(15_000) });
         if (!res.ok) return;
         const text = await res.text();
@@ -3481,10 +3504,20 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                           <span>শেয়ার করুন</span>
                         </button>
                       </div>
+                      <button
+                        onClick={() => { void handleRevokeShareLinks(); }}
+                        className="mt-2 w-full px-3 py-2 bg-rose-950/60 hover:bg-rose-900/60 text-rose-200 border border-rose-800/50 rounded-lg text-xs font-bold transition-colors cursor-pointer"
+                      >
+                        সব শেয়ার লিংক বাতিল করুন
+                      </button>
                       <p className="mt-2 text-[11px] text-slate-500 leading-relaxed">
-                        ফোনের ক্যামেরা দিয়ে QR কোড স্ক্যান করলে এই প্রিভিউ খুলবে। লিংকটি ৭ দিন পর্যন্ত কাজ করবে; মালিক চাইলে যেকোনো সময় সব শেয়ার লিংক বাতিল করতে পারেন।
+                        ফোনের ক্যামেরা দিয়ে QR কোড স্ক্যান করলে এই প্রিভিউ খুলবে। লিংকটি ৭ দিন পর্যন্ত কাজ করবে; বাতিল করলে পুরনো সব লিংক সঙ্গে সঙ্গে কাজ বন্ধ করবে।
                       </p>
                     </>
+                  ) : shareRevoked ? (
+                    <p className="text-xs text-slate-300 leading-relaxed">
+                      সব শেয়ার লিংক বাতিল করা হয়েছে। নতুন লিংক পেতে প্যানেল বন্ধ করে আবার খুলুন।
+                    </p>
                   ) : shareMintState === 'failed' ? (
                     <p className="text-xs text-amber-400 leading-relaxed">
                       শেয়ার লিংক তৈরি হয়নি — প্রজেক্টটি এই ব্রাউজারের না হলে বা এখনো সেভ না হলে এমন হয়। প্যানেল বন্ধ করে আবার খুলুন।
@@ -3801,8 +3834,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             projectFilesContent={activePf?.files}
             onProjectFileUpdated={(filePath, content) => {
               // A26-M2: foreign-session files never merge here.
-              if (!currentSessionId || !filePath.startsWith(`projects/${currentSessionId}/`)) return;
-              const prefix = `projects/${currentSessionId}/`;
+              if (!currentSessionId || !filePath.startsWith(`projects/${projectDirStem(currentSessionId)}/`)) return;
+              const prefix = `projects/${projectDirStem(currentSessionId)}/`;
               const rel = filePath.slice(prefix.length);
               const key = `/${rel.replace(/^\/+/, '')}`;
               // L6 (slice 26): same pure-updater fix as handleSaveArtifact

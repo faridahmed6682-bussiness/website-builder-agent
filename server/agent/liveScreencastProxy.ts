@@ -23,6 +23,7 @@ import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
 import { resolvePairingId } from '../auth.ts';
 import { ensurePairingRegistryReady, isPairingRevoked, listPairings } from './pairingRegistry.ts';
+import { claimUpgradeSocket } from './upgradeFallback.ts';
 import { canAccessLiveSession, ensureLiveSessionOwnersReady, getWorkerConfig, startLiveKeepAlive, workerBaseForLiveSession } from './browserWorker.ts';
 import { ownerKeyForPairing } from './sessionOwnership.ts';
 
@@ -315,6 +316,8 @@ export function attachLiveScreencast(
       return;
     }
     if (pathname !== LIVE_SCREENCAST_WS_PATH) return; // not ours — voice live / Vite HMR etc.
+    // Pass3 C01-H1: claim synchronously (see upgradeFallback.ts).
+    claimUpgradeSocket(socket);
     // Pass1 A07-L9: explicit Origin check (defence in depth beyond
     // SameSite=Lax) — a present Origin must be same-host.
     const origin = req.headers.origin;
@@ -372,6 +375,13 @@ export function attachLiveScreencast(
         rejectUpgrade(socket, 403, 'Forbidden', 'Live browser needs your own API key — add one in the Keys tab.');
         return;
       }
+    }
+    // Pass3 C01-M3: re-check revocation/registration after the
+    // own-key gate await (revoke during the gate must not stream).
+    if (isPairingRevoked(resolvePairingId(req))
+      || !listPairings().some((entry) => entry.id === presentedPairing)) {
+      rejectUpgrade(socket, 403, 'Forbidden', 'This browser pairing has been revoked.');
+      return;
     }
     // S18-H8: the screencast stream shows the live page — a second
     // pairing must never be able to watch (or keep-alive) a session it
@@ -568,6 +578,9 @@ export function attachLiveScreencast(
     // this only logs anything unexpected.
     void handleUpgrade(req, socket, head).catch((err: unknown) => {
       console.error('[live-screencast] upgrade failed:', err instanceof Error ? err.message : String(err));
+      // Pass3 C01-H1: a throw used to leave the claimed socket open
+      // forever (claimed, so the fallback skips it) — destroy it.
+      try { socket.destroy(); } catch { /* already destroyed */ }
     });
   });
 }

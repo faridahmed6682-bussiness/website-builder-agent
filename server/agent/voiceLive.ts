@@ -141,6 +141,7 @@ import { newTurnUsage, addLlmStep, usageTotals, recordTurnUsage, costTierOfModel
 import { recordChatTurn } from './perChatMemory.ts';
 import { claimSession, getSessionOwner, hasSessionAccessNoClaim, ownerKeyForPairing } from './sessionOwnership.ts';
 import { ensurePairingRegistryReady, isPairingRegistered, isPairingRevoked, isOwnerPairing } from './pairingRegistry.ts';
+import { claimUpgradeSocket } from './upgradeFallback.ts';
 import { resolvePairingId } from '../auth.ts';
 import { getGoogleIdentity, isGoogleIdentityReadError } from './googleSignIn.ts';
 import { isKeyPoolReadFailed } from './userKeyPools.ts';
@@ -2374,6 +2375,9 @@ export function attachVoiceLive(
       return;
     }
     if (pathname !== VOICE_LIVE_PATH) return; // not ours — Vite HMR etc.
+    // Pass3 C01-H1: claim synchronously so the unknown-upgrade
+    // fallback (registered last) never destroys our socket.
+    claimUpgradeSocket(socket);
     // Pass1 A08-03/05: non-retryable rejections are ACCEPTED upgrades
     // with a pre-close coded error (like pool-full) — a bare 403 is
     // indistinguishable from a sleeping server and the client burned
@@ -2498,6 +2502,13 @@ export function attachVoiceLive(
         rejectCoded('free-tier-voice', 'Free tier: voice/live calls need your own API key. Please type your message instead.');
         return;
       }
+    }
+    // Pass3 C01-M3: re-check revocation/registration AFTER the gate
+    // await — a revoke landing while the gate read identity/pools
+    // used to still get a live session.
+    if (isPairingRevoked(resolvePairingId(req)) || !isPairingRegistered(resolvePairingId(req))) {
+      rejectCoded('pairing-revoked', 'This browser pairing has been revoked. Pair again to continue.');
+      return;
     }
     const pairingId = resolvePairingId(req);
     const ownerKey = ownerKeyForPairing(pairingId);

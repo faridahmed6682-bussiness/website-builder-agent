@@ -1,3 +1,4 @@
+import { projectDirStem } from './projectStem';
 /**
  * Preview share URL (Phase 6, H3) — pure, no DOM, unit-tested in node.
  *
@@ -32,7 +33,7 @@ export function buildPreviewShareUrl(
     // R2-P3-S27-L8: a cloud-pulled id is only checked non-empty, so
     // encode it — an id containing `../`, `?` or `#` must not turn
     // the share/QR URL into a different path.
-    return `${base}/projects/${encodeURIComponent(sessionId)}/index.html`;
+    return `${base}/projects/${projectDirStem(sessionId)}/index.html`;
   }
   // A20 M71: a non-http(s) preview URL (blob:, data:, javascript:,
   // …) is not shareable — it used to fall through to `${base}${path}`

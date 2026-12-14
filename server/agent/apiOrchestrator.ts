@@ -762,7 +762,9 @@ async function acquireTurnSlot(
   const owner = typeof opts === 'object' && opts?.owner === true;
   if (isCancelled?.()) return false;
   if (runningTurnSlots < maxConcurrentTurns() && turnSlotWaiters.length === 0) { runningTurnSlots += 1; return true; }
-  if (turnSlotWaiters.length >= 20) return false;
+  // Pass3 C28-M6: owner reserve — non-owner waiters cap at 18 so
+  // the owner can always queue (owner cap 24).
+  if (turnSlotWaiters.length >= (owner ? 24 : 18)) return false;
   return await new Promise<boolean>((resolve) => {
     const waiter: TurnSlotWaiter = { free, owner, settled: false, resolve, isCancelled };
     const rank = (w: TurnSlotWaiter): number => (w.owner ? 0 : w.free ? 2 : 1);
@@ -1200,7 +1202,9 @@ export function startDetachedChatTurn(req: OrchestratedChatRequest, hooks?: { on
       settle('cancelled');
     } else if (detachedAdmissionStopped) {
       settle('error', 'Server is shutting down — turn not started.');
-    } else if (detachedAdmissionQueue.length >= MAX_QUEUED_DETACHED_TURNS
+    } else if (detachedAdmissionQueue.length >= (isOwnerKey(ownerKey)
+        ? MAX_QUEUED_DETACHED_TURNS + 4
+        : MAX_QUEUED_DETACHED_TURNS - 2) // Pass3 C28-M6 owner reserve
       || (!isOwnerKey(ownerKey)
         && detachedAdmissionQueue.filter((e) => e.ownerKey === ownerKey).length >= MAX_QUEUED_DETACHED_TURNS_PER_OWNER)) {
       // B04-H3: bounded queue — excess settles honestly as busy

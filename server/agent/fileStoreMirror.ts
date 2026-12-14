@@ -57,6 +57,10 @@ function fixedSpecs(): StoreSpec[] {
     // B20-M3: previously file-only whole stores.
     { name: 'model-preferences', file: path.join(DATA, 'model-preferences.json') },
     { name: 'router-usage', file: path.join(DATA, 'router-usage.json') },
+    // Pass3 C01-L7/C22-M2: share-token revocation epochs must
+    // survive a redeploy — with a durable SHARE_TOKEN_SECRET env,
+    // losing this file revived every revoked share link.
+    { name: 'share-token-epochs', file: path.join(DATA, 'share-token-epochs.json') },
   ];
 }
 

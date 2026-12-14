@@ -968,14 +968,25 @@ export async function listProjects(ownerKey?: string): Promise<Array<{ sessionId
   // raw id must still title its stem dir.
   const chatsByStem = new Map<string, StoredChat>();
   for (const [id, chat] of chatsById) chatsByStem.set(projectDirStem(id), chat);
+  // Pass3 C22-M4: filter by owner BEFORE walking — the listing used
+  // to walk every tenant's project tree, then discard the rest.
+  const visible = ownerKey === undefined
+    ? null
+    : new Set(filterOwnedSessionIds(
+      entries.filter((n) => !n.startsWith('.')),
+      ownerKey === 'legacy' ? null : ownerKey,
+    ));
   for (const name of entries) {
     // Pass2 B22-M3: staging dirs (.restore-tmp-*, .restore-keep-*)
     // are not projects.
     if (name.startsWith('.')) continue;
+    if (visible && !visible.has(name)) continue;
     const dir = path.join(PROJECTS_DIR, name);
     try {
-      const st = await fs.stat(dir);
-      if (!st.isDirectory()) continue;
+      // Pass3 C22-M4: lstat — a symlinked project dir must not be
+      // followed into another tenant's (or the host's) tree.
+      const st = await fs.lstat(dir);
+      if (!st.isDirectory() || st.isSymbolicLink()) continue;
       await fs.stat(path.join(dir, 'index.html'));
       // L9: count files + bytes RECURSIVELY — a project with nested
       // assets/ subdirectories used to report only its top-level files.
@@ -988,14 +999,12 @@ export async function listProjects(ownerKey?: string): Promise<Array<{ sessionId
         files,
         sizeBytes,
         ...(truncated ? { truncated: true } : {}),
-        url: `/projects/${name}/index.html`,
+        url: `/projects/${encodeURIComponent(name)}/index.html`,
       });
     } catch { /* not a project dir (no index.html) */ }
   }
   out.sort((a, b) => b.updatedAt - a.updatedAt);
-  if (ownerKey === undefined) return out;
-  const owned = new Set(filterOwnedSessionIds(out.map((p) => p.sessionId), ownerKey === 'legacy' ? null : ownerKey));
-  return out.filter((p) => owned.has(p.sessionId));
+  return out;
 }
 
 /** L9: recursive file count + byte total for one project directory
@@ -1051,10 +1060,12 @@ interface CopyBudget { entries: number; files: number; bytes: number }
 async function copyDirRecursive(
   src: string,
   dest: string,
-  opts?: { allowVersionMeta?: boolean; budget?: CopyBudget; base?: string },
+  opts?: { allowVersionMeta?: boolean; budget?: CopyBudget; base?: string; depth?: number },
 ): Promise<number> {
   const budget = opts?.budget ?? { entries: 0, files: 0, bytes: 0 };
   const base = opts?.base ?? src;
+  const depth = opts?.depth ?? 0;
+  if (depth > 32) throw new Error('Clone exceeds the 32-level directory depth limit.');
   await fs.mkdir(dest, { recursive: true });
   let count = 0;
   const entries = await fs.readdir(src, { withFileTypes: true });
@@ -1065,14 +1076,16 @@ async function copyDirRecursive(
     // path-aware exclusion (.aws/config, .docker/config.json,
     // dotfiles), not basename-only. Version meta rides along only
     // for a version-tree clone.
-    const isVersionMeta = opts?.allowVersionMeta === true && e.name === VERSION_META_FILENAME;
-    if (!isVersionMeta && isArchiveExcludedPath(rel)) continue;
-    // Pass2 B22-H3: clone copy caps (entries/files/bytes).
+    // Pass3 C22-M4: charge the entry budget BEFORE the exclusion
+    // check — excluded entries (node_modules, dotfiles) were free,
+    // so a tree of 1M excluded entries scanned unbounded.
     budget.entries += 1;
     if (budget.entries > 20_000) throw new Error('Clone exceeds the 20,000-entry copy limit.');
+    const isVersionMeta = opts?.allowVersionMeta === true && e.name === VERSION_META_FILENAME;
+    if (!isVersionMeta && isArchiveExcludedPath(rel)) continue;
     const d = path.join(dest, e.name);
     if (e.isDirectory()) {
-      count += await copyDirRecursive(s, d, { ...opts, budget, base });
+      count += await copyDirRecursive(s, d, { ...opts, budget, base, depth: depth + 1 });
     } else if (e.isFile()) {
       const st = await fs.stat(s);
       if (st.size > 10 * 1024 * 1024) continue; // skip oversized files
@@ -1128,17 +1141,31 @@ async function cloneProjectUnlocked(sourceId: string, ownerKey?: string): Promis
     if (!claimSession(newId, ownerKey)) return null; // A20-M6 honour refused claim
   }
   let files = 0;
-  // Pass2 B22-H3: a failed/over-cap clone rolls back — no partial
-  // project dir, chat, versions or claim left behind.
+  // Pass2 B22-H3 + Pass3 C22-M3: ONE shared copy budget across the
+  // project tree AND the versions tree (the versions copy used to
+  // mint a second 256 MB budget), and ANY failure after the claim
+  // rolls back everything — project, versions, chat, per-chat
+  // memory, copied chat images and the claim.
+  const cloneBudget: CopyBudget = { entries: 0, files: 0, bytes: 0 };
+  const copiedChatImages: string[] = [];
   try {
     if (hasDir) {
-      files = await copyDirRecursive(srcDir, path.join(PROJECTS_DIR, newId));
+      files = await copyDirRecursive(srcDir, path.join(PROJECTS_DIR, newId), { budget: cloneBudget });
     }
+    return await finishClone();
   } catch (err) {
     await fs.rm(path.join(PROJECTS_DIR, newId), { recursive: true, force: true }).catch(() => {});
+    await fs.rm(path.join(VERSIONS_DIR, newId), { recursive: true, force: true }).catch(() => {});
+    await fs.rm(chatPath(newId), { force: true }).catch(() => {});
+    await fs.rm(path.join(CHATS_DIR, `${chatFileStem(newId)}.memory.json`), { force: true }).catch(() => {});
+    for (const img of copiedChatImages) {
+      await fs.rm(path.join(CHAT_IMAGES_DIR, img), { force: true }).catch(() => {});
+    }
     if (ownerKey !== undefined) releaseSessionClaim(newId, ownerKey);
     throw err;
   }
+
+  async function finishClone(): Promise<{ sessionId: string; title: string; url: string | null; files: number }> {
   const now = Date.now();
   const title = srcChat ? `Copy of ${srcChat.title || stem}` : `Copy of ${stem}`;
   if (srcChat) {
@@ -1156,6 +1183,7 @@ async function cloneProjectUnlocked(sourceId: string, ownerKey?: string): Promis
           try {
             await fs.mkdir(CHAT_IMAGES_DIR, { recursive: true });
             await fs.copyFile(path.join(CHAT_IMAGES_DIR, name), path.join(CHAT_IMAGES_DIR, copyName));
+            copiedChatImages.push(copyName);
             image = `chat-images/${copyName}`;
           } catch { /* source image gone — keep the original ref */ }
         }
@@ -1213,13 +1241,16 @@ async function cloneProjectUnlocked(sourceId: string, ownerKey?: string): Promis
     } catch { /* per-chat memory copy is best-effort */ }
   }
   // R2-P2-S16-L9: version checkpoints clone with the project.
-  try {
-    const srcVersions = path.join(VERSIONS_DIR, stem);
-    if ((await fs.stat(srcVersions)).isDirectory()) {
-      await copyDirRecursive(srcVersions, path.join(VERSIONS_DIR, newId), { allowVersionMeta: true });
-    }
-  } catch { /* no checkpoints for this session */ }
-  return { sessionId: newId, title, url: hasDir ? `/projects/${newId}/index.html` : null, files };
+  // Pass3 C22-M3: shared budget, and a copy failure SURFACES (the
+  // old catch swallowed it, silently dropping the clone's history);
+  // only a missing versions dir is fine.
+  const srcVersions = path.join(VERSIONS_DIR, stem);
+  const hasVersions = await fs.stat(srcVersions).then((st) => st.isDirectory()).catch(() => false);
+  if (hasVersions) {
+    await copyDirRecursive(srcVersions, path.join(VERSIONS_DIR, newId), { allowVersionMeta: true, budget: cloneBudget });
+  }
+  return { sessionId: newId, title, url: hasDir ? `/projects/${encodeURIComponent(newId)}/index.html` : null, files };
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1249,8 +1280,11 @@ async function addProjectDirToZip(
   dir: string,
   zipPrefix: string,
   skipped: SkippedList,
+  walk: { visited: number; depth: number } = { visited: 0, depth: 0 },
 ): Promise<void> {
   if (zipWalkExhausted(zip, skipped)) return;
+  // Pass3 C22-M4: excluded entries were free and depth unbounded.
+  if (walk.depth > 32 || walk.visited > 100_000) { skipped.markWalkStopped(); return; }
   // R2-P2-S13-L11: directory entry so empty dirs survive a restore.
   // R2-P3-S13-L5: a refused directory entry is listed like a refused
   // file — an empty dir must not vanish silently at an archive cap.
@@ -1265,6 +1299,8 @@ async function addProjectDirToZip(
     if (zipWalkExhausted(zip, skipped)) return;
     const fp = path.join(dir, e.name);
     const zp = `${zipPrefix}/${e.name}`;
+    walk.visited += 1;
+    if (walk.visited > 100_000) { skipped.markWalkStopped(); return; }
     // A20-H40: the backup used to copy EVERY file with only a size cap —
     // secret stores, .pem/.key, dotfiles and firebase.js (plaintext
     // Firebase apiKey) all landed in the ZIP. Same shared deny-list as
@@ -1276,7 +1312,9 @@ async function addProjectDirToZip(
       continue;
     }
     if (e.isDirectory()) {
-      await addProjectDirToZip(zip, fp, zp, skipped);
+      walk.depth += 1;
+      await addProjectDirToZip(zip, fp, zp, skipped, walk);
+      walk.depth -= 1;
     } else if (e.isFile()) {
       const res = await zip.addFile(zp, fp);
       // L11: every skip is listed, including skipped-missing (which

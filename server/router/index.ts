@@ -48,7 +48,7 @@ import { scrubKeyMaterial } from '../agent/keyScrub.ts';
 import { callProvider, NonSerializableRequestBodyError, type RouterChatRequest } from './providers.ts';
 import { isOwnerKey } from '../agent/sessionOwnership.ts';
 import { readCappedBodyText } from '../agent/cappedBody.ts';
-import { SlidingWindowBuckets } from '../agent/auditPass1Guards.ts';
+import { SlidingWindowBuckets, throttleIpKey } from '../agent/auditPass1Guards.ts';
 import { runWithTurnIdentity, currentTurnIdentity } from '../agent/turnIdentity.ts';
 
 // Memory-fix R6: streaming byte cap for non-stream provider bodies
@@ -1820,7 +1820,7 @@ export function mountRouter(app: Express): void {
     const actual = Buffer.from(req.headers.authorization || '');
     const matches = actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
     if (matches) { next(); return; }
-    const verdict = failedAuthBuckets.check(['global', `ip:${req.ip || 'unknown'}`], [100, 30], 60_000);
+    const verdict = failedAuthBuckets.check(['global', `ip:${throttleIpKey(req.ip || 'unknown')}`], [100, 30], 60_000);
     if (!verdict.allowed) {
       res.setHeader('Retry-After', String(verdict.retryAfterSeconds));
       res.status(429).json({ error: { message: 'Too many failed router auth attempts — please wait a minute and try again.', type: 'rate_limit_error' } });
@@ -1830,7 +1830,7 @@ export function mountRouter(app: Express): void {
   };
 
   app.post('/v1/chat/completions', requireRouterKey, (req, res) => {
-    const rpm = completionBuckets.check([`ip:${req.ip || 'unknown'}`], 600, 60_000);
+    const rpm = completionBuckets.check([`ip:${throttleIpKey(req.ip || 'unknown')}`], 600, 60_000);
     const concurrencyCap = isLoopback(req) ? 8 : 6;
     if (!rpm.allowed || activeCompletions >= concurrencyCap) {
       res.setHeader('Retry-After', String(rpm.retryAfterSeconds || 30));
@@ -2022,7 +2022,7 @@ export function mountRouter(app: Express): void {
   });
 
   app.get('/v1/models', requireRouterKey, (req, res) => {
-    const verdict = readBuckets.check([`ip:${req.ip || 'unknown'}`], 120, 60_000);
+    const verdict = readBuckets.check([`ip:${throttleIpKey(req.ip || 'unknown')}`], 120, 60_000);
     if (!verdict.allowed) {
       res.setHeader('Retry-After', String(verdict.retryAfterSeconds));
       res.status(429).json({ error: { message: 'Too many router read requests — please wait a minute.', type: 'rate_limit_error' } });
@@ -2036,7 +2036,7 @@ export function mountRouter(app: Express): void {
   });
 
   app.get('/v1/router/status', requireRouterKey, (req, res) => {
-    const verdict = readBuckets.check([`ip:${req.ip || 'unknown'}`], 120, 60_000);
+    const verdict = readBuckets.check([`ip:${throttleIpKey(req.ip || 'unknown')}`], 120, 60_000);
     if (!verdict.allowed) {
       res.setHeader('Retry-After', String(verdict.retryAfterSeconds));
       res.status(429).json({ error: { message: 'Too many router read requests — please wait a minute.', type: 'rate_limit_error' } });

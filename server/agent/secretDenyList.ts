@@ -100,6 +100,15 @@ export const SECRET_BASENAMES: ReadonlySet<string> = new Set([
   // reached it would hand out the signing key for every share link.
   '.share-token-secret',
   'share-token-epochs.json',
+  // Pass3 C22-L4/C22-M5: credential-file names + the generated-image
+  // ownership index (identity tags must never be served/archived).
+  'keys.json',
+  'api-keys.json',
+  'private.json',
+  'tokens.json',
+  'passwords.txt',
+  'wallet.dat',
+  'generated-index.json',
 ]);
 
 /** Basename prefixes that are secret whatever follows them. */
@@ -181,6 +190,13 @@ export function isSecretBasename(name: string): boolean {
   if (base.endsWith('.tfstate') || base.endsWith('.tfstate.backup')) return true;
   if (base.endsWith('.ppk') || base.endsWith('.kdbx')) return true;
   if (/(^|[-_])credentials?\.json$/.test(base)) return true;
+  // Pass3 C22-L4: keys.json/api-keys.json/private*.json/tokens.json/
+  // passwords.txt spellings, Apple .p8 keys, OpenVPN profiles.
+  if (/(^|[-_])keys?\.json$/.test(base)) return true;
+  if (/^private[-_]?.*\.json$/.test(base)) return true;
+  if (/^tokens?\.(json|txt|ya?ml)$/.test(base)) return true;
+  if (/^passwords?\.(txt|json|ya?ml)$/.test(base)) return true;
+  if (base.endsWith('.p8') || base.endsWith('.ovpn')) return true;
   return false;
 }
 
@@ -233,6 +249,10 @@ export function isArchiveExcludedBasename(name: string): boolean {
   const base = ((name || '').replace(/\\/g, '/').split('/').pop() || '').toLowerCase();
   if (!base) return false;
   if (ARCHIVE_EXCLUDED_BASENAMES.has(base)) return true;
+  // Pass3 C22-L4: Firebase config under other conventional names
+  // (firebaseConfig.ts, firebase-config.js, …) embeds the same
+  // plaintext apiKey as firebase.js.
+  if (/^firebase[-_]?config\.(js|ts|mjs|cjs|json)$/.test(base)) return true;
   return isSecretBasename(base);
 }
 
@@ -273,6 +293,11 @@ export function isArchiveExcludedPath(relPath: string): boolean {
     const seg = segments[i] ?? '';
     if (isSecretDirName(seg)) return true;
     if (seg.startsWith('.') && !(i === segments.length - 1 && HARMLESS_DOTFILES.has(seg.toLowerCase()))) return true;
+  }
+  // Pass3 C22-L4: src/firebase/index.ts style config entry.
+  const lowerSegs = segments.map((seg) => seg.toLowerCase());
+  for (let i = 0; i + 1 < lowerSegs.length; i += 1) {
+    if (lowerSegs[i] === 'firebase' && /^index\.(js|ts|mjs|cjs)$/.test(lowerSegs[i + 1] ?? '')) return true;
   }
   return isArchiveExcludedBasename(segments[segments.length - 1] ?? '');
 }

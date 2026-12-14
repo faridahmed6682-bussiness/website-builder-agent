@@ -71,6 +71,7 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'node:crypto';
+import { throttleIpKey } from './auditPass1Guards.ts';
 import type { CloudMirror } from './cloudMirror.ts';
 import { hasAvailableFreeLane, isFreeTierConfigured, noteFreeProviderFailure, noteFreeProviderSuccess, freeProviderRetryAfterSeconds } from './freeProviders.ts';
 
@@ -630,7 +631,9 @@ interface HashedIdentity {
 function hashTurnIdentity(input: FreeTurnIdentity): HashedIdentity {
   return {
     pairing: input.pairingId ? hashIdentity('p', input.pairingId) : null,
-    ip: hashIdentity('i', input.ip && input.ip.trim() ? input.ip.trim() : 'unknown'),
+    // Pass3 C28-L2: key by /64 (throttleIpKey), not the raw IPv6
+    // address — address rotation minted a fresh identity per turn.
+    ip: hashIdentity('i', throttleIpKey(input.ip && input.ip.trim() ? input.ip.trim() : 'unknown')),
     uid: input.uid ? hashIdentity('u', input.uid) : null,
   };
 }
@@ -763,15 +766,18 @@ function concurrencyRefusal(
   }
   if (isBuild && ownerActiveCount > 0) return refuse('FREE_TIER_BUSY', 60);
   const wKey = waiterKey(hashed);
+  // Pass3 C28-L4: ONE capped insertion path — the grace branch
+  // below used to insert uncapped (no same-IP/global bound).
+  const addWaiter = (): void => {
+    if (freeWaiters.has(wKey)) return;
+    const sameIp = [...freeWaiters.values()].filter((w) => w.ip === hashed.ip).length;
+    if (sameIp >= 3) return;
+    if (freeWaiters.size >= 1000) freeWaiters.delete(freeWaiters.keys().next().value as string);
+    freeWaiters.set(wKey, { sinceMs: nowMs, ip: hashed.ip });
+  };
   if (activeSlots.size >= cfg.concurrency) {
     slotFreeSinceMs = null;
-    if (!freeWaiters.has(wKey)) {
-      const sameIp = [...freeWaiters.values()].filter((w) => w.ip === hashed.ip).length;
-      if (sameIp < 3) {
-        if (freeWaiters.size >= 1000) freeWaiters.delete(freeWaiters.keys().next().value as string);
-        freeWaiters.set(wKey, { sinceMs: nowMs, ip: hashed.ip });
-      }
-    }
+    addWaiter();
     return refuse('FREE_TIER_BUSY', 30);
   }
   if (slotFreeSinceMs === null) slotFreeSinceMs = nowMs;
@@ -780,7 +786,7 @@ function concurrencyRefusal(
     if (oldestWaiter !== wKey) {
       // Grace: oldest waiter had 10s after slot freed to return.
       if (nowMs - slotFreeSinceMs <= 10_000) {
-        if (!freeWaiters.has(wKey)) freeWaiters.set(wKey, { sinceMs: nowMs, ip: hashed.ip });
+        addWaiter();
         return refuse('FREE_TIER_BUSY', 15);
       }
       freeWaiters.delete(oldestWaiter);

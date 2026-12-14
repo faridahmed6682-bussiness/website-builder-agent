@@ -2002,14 +2002,39 @@ async function startLiveSessionInner(
   if (liveCount >= cap) {
     throw new Error(`Live browser tab limit reached (${String(cap)} open tabs for this browser) — close a tab first.`);
   }
-  // Pass2 B28-M5: reserve one of the 4 pool contexts for the owner —
-  // two visitor pairings at their 2-tab cap used to fill the pool.
-  if (cap === LIVE_CAP_OTHER && owner !== 'legacy') {
+  // Pass2 B28-M5 + Pass3 C28-M1: reserve one of the 4 pool contexts
+  // for the owner. Count NON-OWNER sessions specifically (the old
+  // total also counted the owner's own tabs, refusing visitors
+  // early) plus in-flight non-owner starts (concurrent starts from
+  // different pairings raced past the check together).
+  const isNonOwnerStart = cap === LIVE_CAP_OTHER && owner !== 'legacy';
+  if (isNonOwnerStart) {
     pruneLiveSessionOwners();
-    if (liveSessionOwners.size >= 3) {
+    let nonOwnerSessions = 0;
+    for (const rec of liveSessionOwners.values()) {
+      if (rec.owner !== 'legacy' && !isOwnerPairing(rec.owner)) nonOwnerSessions += 1;
+    }
+    if (nonOwnerSessions + pendingNonOwnerLiveStarts >= 3) {
       throw new Error('Live browser tab limit reached (pool reserved for the owner) — close a tab first.');
     }
+    pendingNonOwnerLiveStarts += 1;
   }
+  try {
+    return await createLiveSessionOnWorker(cfg, url, owner, opts, isNonOwnerStart);
+  } finally {
+    if (isNonOwnerStart) pendingNonOwnerLiveStarts -= 1;
+  }
+}
+
+let pendingNonOwnerLiveStarts = 0;
+
+async function createLiveSessionOnWorker(
+  cfg: ReturnType<typeof getWorkerConfig>,
+  url: string | undefined,
+  owner: string,
+  opts: { width?: number; height?: number; signal?: AbortSignal } | undefined,
+  _isNonOwnerStart: boolean,
+): Promise<LiveSessionInfo> {
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   // The worker is already awake (woken above) — start the session.
   // R1 H2: the create falls back to the secondary when the primary

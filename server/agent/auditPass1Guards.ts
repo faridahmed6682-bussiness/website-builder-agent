@@ -162,7 +162,10 @@ export function shareTokenExpiry(token: string | undefined | null): number | nul
  * evicted before idle ones. Peek-then-commit keeps dual-bucket
  * semantics: a refused request consumes neither bucket. */
 export class SlidingWindowBuckets {
-  private readonly hits = new Map<string, number[]>();
+  // Pass3 C28-L3: head-index deque per key — prune used to filter the
+  // whole timestamp array on EVERY peek/check (the 6000-hit global
+  // bucket made the guard itself a CPU amplifier at connection rate).
+  private readonly hits = new Map<string, { arr: number[]; head: number }>();
   private readonly maxEntries: number;
   constructor(maxEntries: number = 5000) { this.maxEntries = maxEntries; }
 
@@ -173,21 +176,22 @@ export class SlidingWindowBuckets {
    * age out for THIS cost, not when the oldest hit ages out.
    * Pass2 B28-L2: peeking an existing key refreshes its LRU position
    * so refused-but-active buckets are not evicted before idle ones. */
-  peek(keys: readonly string[], max: number | readonly number[], windowMs: number, nowMs: number, cost: number = 1): { allowed: boolean; retryAfterSeconds: number } {
+  peek(keys: readonly string[], max: number | readonly number[], windowMs: number, nowMs: number = Date.now(), cost: number = 1): { allowed: boolean; retryAfterSeconds: number } {
     const maxima = keys.map((_, i) => (Array.isArray(max) ? (max[i] ?? max[0] ?? 0) : max));
     const minMax = maxima.length > 0 ? Math.min(...maxima) : cost;
     const effCost = minMax > 0 ? Math.min(cost, minMax) : cost;
     let retryAfterSeconds = 0;
     keys.forEach((key, i) => {
       const keyMax = maxima[i] ?? 0;
-      const arr = this.prune(key, windowMs, nowMs);
-      if (arr.length > 0 && this.hits.has(key)) {
+      const entry = this.prune(key, windowMs, nowMs);
+      const count = entry.arr.length - entry.head;
+      if (count > 0 && this.hits.has(key)) {
         this.hits.delete(key);
-        this.hits.set(key, arr);
+        this.hits.set(key, entry);
       }
-      if (arr.length + effCost > keyMax) {
-        const idx = Math.min(arr.length - 1, Math.max(0, arr.length + effCost - keyMax - 1));
-        const freeing = arr[idx] ?? nowMs;
+      if (count + effCost > keyMax) {
+        const idx = Math.min(count - 1, Math.max(0, count + effCost - keyMax - 1));
+        const freeing = entry.arr[entry.head + idx] ?? nowMs;
         retryAfterSeconds = Math.max(retryAfterSeconds, Math.max(1, Math.ceil((freeing + windowMs - nowMs) / 1000)));
       }
     });
@@ -196,11 +200,11 @@ export class SlidingWindowBuckets {
 
   commit(keys: readonly string[], windowMs: number, nowMs: number, cost: number = 1): void {
     for (const key of keys) {
-      const arr = this.prune(key, windowMs, nowMs);
-      for (let i = 0; i < cost; i += 1) arr.push(nowMs);
+      const entry = this.prune(key, windowMs, nowMs);
+      for (let i = 0; i < cost; i += 1) entry.arr.push(nowMs);
       // Refresh LRU order on hit (A28-L5).
       this.hits.delete(key);
-      this.hits.set(key, arr);
+      this.hits.set(key, entry);
     }
     while (this.hits.size > this.maxEntries) {
       const oldest = this.hits.keys().next().value;
@@ -219,13 +223,28 @@ export class SlidingWindowBuckets {
     return verdict;
   }
 
-  private prune(key: string, windowMs: number, nowMs: number): number[] {
-    const arr = this.hits.get(key);
-    if (!arr) return [];
-    const kept = arr.filter((t) => nowMs - t < windowMs);
-    if (kept.length === 0) this.hits.delete(key);
-    else if (kept.length !== arr.length) this.hits.set(key, kept);
-    return kept;
+  private prune(key: string, windowMs: number, nowMs: number): { arr: number[]; head: number } {
+    let entry = this.hits.get(key);
+    if (!entry) {
+      entry = { arr: [], head: 0 };
+      return entry;
+    }
+    // Timestamps are appended in nondecreasing order, so expiry is a
+    // head walk, not a full filter.
+    while (entry.head < entry.arr.length && nowMs - (entry.arr[entry.head] ?? 0) >= windowMs) {
+      entry.head += 1;
+    }
+    if (entry.head >= entry.arr.length) {
+      this.hits.delete(key);
+      return { arr: [], head: 0 };
+    }
+    // Compact occasionally so a long-lived hot key does not retain
+    // its whole history behind the head index.
+    if (entry.head >= 1024 && entry.head * 2 >= entry.arr.length) {
+      entry.arr = entry.arr.slice(entry.head);
+      entry.head = 0;
+    }
+    return entry;
   }
 }
 
@@ -329,9 +348,18 @@ export function makeLogLimiter(
   let windowStart = 0;
   let emitted = 0;
   let suppressed = 0;
+  let summaryTimer: ReturnType<typeof setTimeout> | null = null;
+  const flushSummary = (): void => {
+    summaryTimer = null;
+    if (suppressed > 0) log(`[log-limiter] suppressed ${String(suppressed)} similar error line(s) in the last window`);
+    suppressed = 0;
+    emitted = 0;
+    windowStart = Date.now();
+  };
   return (line: string) => {
     const now = Date.now();
     if (now - windowStart >= windowMs) {
+      if (summaryTimer) { clearTimeout(summaryTimer); summaryTimer = null; }
       if (suppressed > 0) log(`[log-limiter] suppressed ${String(suppressed)} similar error line(s) in the last window`);
       windowStart = now;
       emitted = 0;
@@ -342,6 +370,192 @@ export function makeLogLimiter(
       log(line);
     } else {
       suppressed += 1;
+      // Pass3 C28-L5: the summary used to wait for the NEXT call
+      // after the window — a flood that simply stopped never got
+      // its suppressed count reported.
+      if (!summaryTimer) {
+        summaryTimer = setTimeout(flushSummary, Math.max(1, windowStart + windowMs - now));
+        summaryTimer.unref?.();
+      }
     }
   };
+}
+
+// ---------------------------------------------------------------------------
+// Pass3 F1 helpers (C01/C22/C28)
+// ---------------------------------------------------------------------------
+
+/** Pass3 C01-M1/C28-H3: peek BOTH bucket sets, commit BOTH only when
+ * both allow. The old apiGuard committed the global ceiling first and
+ * then asked the per-IP/pairing buckets — one IP at its own cap kept
+ * burning the global budget on refused requests and locked the whole
+ * route family for every visitor. */
+export function checkTwoBucketSets(
+  first: SlidingWindowBuckets, firstKeys: readonly string[], firstMaxima: number | readonly number[],
+  second: SlidingWindowBuckets, secondKeys: readonly string[], secondMaxima: number | readonly number[],
+  windowMs: number, nowMs: number = Date.now(),
+): { allowed: boolean; retryAfterSeconds: number } {
+  const a = first.peek(firstKeys, firstMaxima, windowMs, nowMs);
+  if (!a.allowed) return a;
+  const b = second.peek(secondKeys, secondMaxima, windowMs, nowMs);
+  if (!b.allowed) return b;
+  first.commit(firstKeys, windowMs, nowMs);
+  second.commit(secondKeys, windowMs, nowMs);
+  return { allowed: true, retryAfterSeconds: 0 };
+}
+
+/** Pass3 C28-H1: resolve dot segments WITHOUT lowercasing (project
+ * stems are case-sensitive) so /random/../assets/bundle.js keys its
+ * throttle bucket as "assets", not as a fresh random segment.
+ * Express req.path is already percent-decoded. */
+export function normalizeStaticSegment(urlPath: string): string {
+  const parts: string[] = [];
+  for (const part of urlPath.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') { parts.pop(); continue; }
+    parts.push(part);
+  }
+  return parts[0] ?? '';
+}
+
+/** Pass3 C28-H1/C22-M8/C01-L2: a share bucket key exists ONLY when a
+ * presented share token actually verifies for the normalized
+ * segment. Any `?share=x` (or a cookie-name substring) used to
+ * self-assert share-ness: rotating the segment minted a fresh
+ * 1200/min bucket, and fake-share requests drained a real segment's
+ * bucket. Returns the bucket key or null (caller falls back to the
+ * per-IP anonymous bucket). Keyed segment+IP so even a valid link
+ * cannot be used from many IPs to drain one shared bucket, and one
+ * IP cannot exhaust a real segment for its other viewers. */
+export function verifiedShareBucketKey(
+  urlPath: string,
+  presentedToken: string | null,
+  ipKey: string,
+  verify: (segment: string, token: string) => boolean,
+): string | null {
+  if (!presentedToken) return null;
+  const segment = normalizeStaticSegment(urlPath);
+  if (!segment) return null;
+  if (!verify(segment, presentedToken)) return null;
+  return `share:${segment}:${ipKey}`;
+}
+
+export type ApiGuardFamily =
+  | 'health' | 'ready' | 'chat' | 'liveStart' | 'live' | 'writeFiles'
+  | 'fileRead' | 'writeMeta' | 'authSignin' | 'authPair' | 'heavy'
+  | 'generalPost' | 'generalGet';
+
+/** Pass3 C28-M8: route-family classification for the apiGuard dual
+ * throttle, extracted pure so a route-table test can assert every
+ * mutating route is classified. Heavy routes used to hide in the
+ * 300/min general bucket: version restore, share mint/revoke,
+ * router keys/secrets, GitHub PAT routes, server-data delete,
+ * voice, jobs, deploy. `url` must already be normalizeRoutePath()
+ * output. Existing family assignments are preserved; only the
+ * finding's gaps moved. */
+export function apiGuardFamily(url: string, method: string): ApiGuardFamily {
+  const isGet = method === 'GET' || method === 'HEAD';
+  if (url === '/api/health') return 'health';
+  if (url === '/api/ready') return 'ready';
+  if (url === '/api/gemini/chat' && method === 'POST') return 'chat';
+  if (url === '/api/browser/live/start') return 'liveStart';
+  if (url.startsWith('/api/browser/live/')) return 'live';
+  if (url === '/api/tools/file-read') return 'fileRead';
+  if (
+    (url.startsWith('/api/tools/file-') && url !== '/api/tools/file-read')
+    || url === '/api/tools/move-file'
+    || url === '/api/tools/list-dir'
+    || url.endsWith('/restore-files')
+    || url.endsWith('/clone')
+    || /\/versions\/[^/]+\/restore$/.test(url)
+    || (url.endsWith('/server-data') && method === 'DELETE')
+  ) return 'writeFiles';
+  if (
+    url === '/api/memory' || url.startsWith('/api/persona')
+    || url.startsWith('/api/chat-memory') || url.startsWith('/api/memory/')
+    || url.startsWith('/api/handoff')
+    || url.startsWith('/api/per-chat-memory')
+    || url === '/api/models/preferences'
+  ) return 'writeMeta';
+  if (
+    url === '/api/google/signin' || url === '/api/google/disconnect'
+    || url === '/api/google/account-switch'
+    || url === '/api/github/oauth/start' || url === '/api/github/oauth/callback'
+    || url === '/api/github/connect-pat' || url === '/api/github/verify-token'
+    || url === '/api/github/disconnect'
+  ) return 'authSignin';
+  if (url.startsWith('/api/auth/')) return 'authPair';
+  if (
+    url === '/api/github/sync' || url === '/api/tools/git-commit'
+    || url === '/api/tools/detect-secrets' || url === '/api/models/refresh'
+    || url.startsWith('/api/firebase/') || url.startsWith('/api/mcp/config')
+    || url === '/api/tools/restart-server' || url === '/api/tools/set-env-variable'
+    || url === '/api/tools/execute-sql-query' || url === '/api/tools/manage-task'
+    || url.startsWith('/api/cloud/sessions')
+    || (url.startsWith('/api/skills') && !isGet)
+    || url === '/api/tools/claw-status' || url === '/api/memory/sync'
+    || url.startsWith('/api/router/keys')
+    || url.startsWith('/api/secrets')
+    || /\/share-token(\/revoke)?$/.test(url)
+    || url.startsWith('/api/voice/')
+    || url === '/api/jobs'
+    || url === '/api/deploy' || url.startsWith('/api/deploy/')
+    || url === '/api/projects/deploy-html'
+    || url === '/api/system-logs'
+  ) return 'heavy';
+  return isGet ? 'generalGet' : 'generalPost';
+}
+
+/** Pass3 C01-H2/C28-H2: reservation ledger with a TTL reaper
+ * backstop. Route handlers release in finally blocks, but any path
+ * that still misses a release (a throw between reserve and try, a
+ * future route forgetting) used to leak quota until restart. Every
+ * reservation now carries an expiry; expired ones are reaped and
+ * their counters returned. Release is idempotent. */
+export class ReservationLedger {
+  private readonly entries = new Map<number, { amounts: Map<string, number>; expiresAt: number }>();
+  private readonly totals = new Map<string, number>();
+  private nextId = 1;
+  private readonly ttlMs: number;
+  constructor(ttlMs: number = 10 * 60_000) { this.ttlMs = ttlMs; }
+
+  total(key: string): number { return this.totals.get(key) ?? 0; }
+  get size(): number { return this.entries.size; }
+
+  reserve(amounts: ReadonlyMap<string, number>, nowMs: number = Date.now()): number {
+    this.reap(nowMs);
+    const id = this.nextId;
+    this.nextId += 1;
+    const copy = new Map<string, number>();
+    for (const [key, amount] of amounts) {
+      if (amount === 0) continue;
+      copy.set(key, amount);
+      this.totals.set(key, this.total(key) + amount);
+    }
+    this.entries.set(id, { amounts: copy, expiresAt: nowMs + this.ttlMs });
+    return id;
+  }
+
+  /** Returns true when this call actually released (first release). */
+  release(id: number): boolean {
+    const entry = this.entries.get(id);
+    if (!entry) return false;
+    this.entries.delete(id);
+    for (const [key, amount] of entry.amounts) {
+      this.totals.set(key, Math.max(0, this.total(key) - amount));
+    }
+    return true;
+  }
+
+  /** Release every expired reservation; returns how many were reaped. */
+  reap(nowMs: number = Date.now()): number {
+    let reaped = 0;
+    for (const [id, entry] of this.entries) {
+      if (entry.expiresAt <= nowMs) {
+        this.release(id);
+        reaped += 1;
+      }
+    }
+    return reaped;
+  }
 }
