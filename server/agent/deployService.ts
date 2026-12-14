@@ -251,6 +251,9 @@ export function cleanForFirestore<T extends Record<string, unknown>>(value: T): 
  * `live` write and regress the stored stage, so a restart restored a
  * finished job as still-running with a fresh guard hold. */
 const persistChains = new Map<string, Promise<void>>();
+// C09-L2: latest snapshot per job, so a timed-out persist can
+// re-persist the newest stage after the abandoned write settles.
+const latestDeploySnapshots = new Map<string, DeployJob>();
 
 /** Best-effort persist of one job snapshot — never throws. Called on
  * every stage change (update()) and at creation, so a restart at any
@@ -259,6 +262,7 @@ const persistChains = new Map<string, Promise<void>>();
  * so concurrent deploys cannot lose each other's record. */
 export function persistDeployJob(job: DeployJob): Promise<void> {
   const snapshot: DeployJob = { ...job };
+  latestDeploySnapshots.set(job.id, snapshot);
   const prev = persistChains.get(job.id) ?? Promise.resolve();
   const run = prev.then(
     () => persistDeployJobNow(snapshot),
@@ -266,7 +270,10 @@ export function persistDeployJob(job: DeployJob): Promise<void> {
   );
   persistChains.set(job.id, run);
   void run.then(() => {
-    if (persistChains.get(job.id) === run) persistChains.delete(job.id);
+    if (persistChains.get(job.id) === run) {
+      persistChains.delete(job.id);
+      latestDeploySnapshots.delete(job.id);
+    }
   });
   return run;
 }
@@ -288,13 +295,35 @@ async function persistDeployJobNow(snapshot: DeployJob): Promise<void> {
     setupNeeded: snapshot.setupNeeded?.slice(0, 50).map((x) => x.slice(0, 500)) };
   const handle = getDeployServicesCloudHandle();
   if (handle) {
-    try {
-      await Promise.race([
-        handle.db.collection('nexus_users').doc(handle.uid).collection(DEPLOY_JOBS_COLLECTION).doc(snapshot.id).set(cleanForFirestore({ ...snapshot })),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('deploy persist timeout')), 10_000)),
-      ]);
-    } catch (err) {
-      console.error('[deploy] Failed to persist deploy job to Firestore (file copy still written):', err);
+    const writeOnce = async (snap: DeployJob): Promise<'ok' | 'timeout' | 'error'> => {
+      const write = handle.db.collection('nexus_users').doc(handle.uid).collection(DEPLOY_JOBS_COLLECTION).doc(snap.id).set(cleanForFirestore({ ...snap }));
+      try {
+        await Promise.race([
+          write,
+          new Promise((_, reject) => setTimeout(() => reject(new Error('deploy persist timeout')), 10_000)),
+        ]);
+        return 'ok';
+      } catch (err) {
+        if (err instanceof Error && err.message === 'deploy persist timeout') {
+          // C09-L2: the abandoned write may still land and regress the
+          // stored stage. Wait (bounded) for it to settle INSIDE the
+          // per-job chain, then the caller re-persists the latest.
+          await Promise.race([
+            Promise.resolve(write).catch(() => undefined),
+            new Promise((r) => setTimeout(r, 10_000)),
+          ]);
+          return 'timeout';
+        }
+        console.error('[deploy] Failed to persist deploy job to Firestore (file copy still written):', err);
+        return 'error';
+      }
+    };
+    const first = await writeOnce(snapshot);
+    if (first === 'timeout') {
+      const latest = latestDeploySnapshots.get(snapshot.id) ?? snapshot;
+      console.error('[deploy] Deploy persist timed out — re-persisting latest snapshot to restore stage order.');
+      await writeOnce(latest);
+      snapshot = { ...latest };
     }
   }
   try {
@@ -587,7 +616,7 @@ export function setDeployPollIntervalForTests(ms: number | null): void {
 }
 
 export interface PollRenderDeployResult {
-  outcome: 'live' | 'failed' | 'timeout' | 'canceled';
+  outcome: 'live' | 'failed' | 'timeout' | 'canceled' | 'cancel-requested';
   /** Why the poll ended in `failed` (persistent HTTP errors). */
   detail?: string;
 }
@@ -606,11 +635,20 @@ export async function pollRenderDeploy(
   deployId: string,
   apiKey: string,
   pollIntervalMs = 10_000,
+  isCancelRequested?: () => boolean,
 ): Promise<PollRenderDeployResult> {
   const deadline = Date.now() + 5 * 60 * 1000;
   let consecutiveFailures = 0;
   while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, pollIntervalMs));
+    // C09-L3: poll in slices, checking cancel between slices — a
+    // cancel during the 5-minute poll is observed promptly, and a
+    // deploy that already reached live still reports live (below).
+    const sliceEnd = Math.min(deadline, Date.now() + pollIntervalMs);
+    while (Date.now() < sliceEnd) {
+      if (isCancelRequested?.()) return { outcome: 'cancel-requested' };
+      await new Promise((r) => setTimeout(r, Math.min(1000, sliceEnd - Date.now())));
+    }
+    if (isCancelRequested?.()) return { outcome: 'cancel-requested' };
     try {
       const res = await fetch(`https://api.render.com/v1/services/${encodeURIComponent(serviceId)}/deploys/${encodeURIComponent(deployId)}`, {
         headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
@@ -1595,6 +1633,10 @@ function validateDeployRequest(opts: { sessionId?: string; repo: string; branch?
   return { repoInput, ownerPart, repoName, branch, projectDir };
 }
 
+// C09-M4: shutdown gate — no new deploy bodies after producers stop.
+let deployProducersStopped = false;
+export function stopDeployProducers(): void { deployProducersStopped = true; }
+
 export function startDeploy(opts: {
   sessionId?: string;
   repo: string;
@@ -1641,7 +1683,9 @@ export function startDeploy(opts: {
   // R2-P3-S10-L7: validate BEFORE queueing/cap accounting — an
   // invalid request fails immediately and never holds a slot, a
   // guard, or active-cap space.
-  const validation = validateDeployRequest(opts);
+  const validation = deployProducersStopped
+    ? { error: 'Server is shutting down — deploy not started. Please try again in a moment.' }
+    : validateDeployRequest(opts);
   const validationError = 'error' in validation ? validation.error : null;
   // R2-P2-S10-L4: refuse beyond the total active cap (running +
   // queued + guard-held triggered) instead of growing without bound.
@@ -1914,6 +1958,9 @@ export function startDeploy(opts: {
                 schemaVersion: 1,
               });
             } catch (storeErr) {
+              // C09-L2: cancellation is not a store failure — rethrow
+              // distinctly (no deploy triggered yet on this path).
+              if (job.cancelRequested) throw storeErr;
               console.error('[deploy] Failed to store deploy service record after re-attaching to the Render service; continuing with the deploy:', storeErr);
             }
             if (latest === null) {
@@ -1967,11 +2014,16 @@ export function startDeploy(opts: {
                   schemaVersion: 1,
                 });
               } catch (storeErr) {
-                console.error('[deploy] Failed to store deploy service record after 409 re-attach; continuing:', storeErr);
+                // C09-L2: a deploy is already running (409 winner) —
+                // report the cancel as too-late in the triggered
+                // message below instead of swallowing it as a store error.
+                if (!job.cancelRequested) console.error('[deploy] Failed to store deploy service record after 409 re-attach; continuing:', storeErr);
               }
               update({
                 stage: 'triggered',
-                message: 'Another deploy for this Render service was already running, so no second deploy was triggered. Wait a couple of minutes, then deploy again to publish this exact commit.',
+                message: job.cancelRequested
+                  ? 'Deploy cancel requested, but another deploy for this Render service was already running and may still go live — check the Render dashboard.'
+                  : 'Another deploy for this Render service was already running, so no second deploy was triggered. Wait a couple of minutes, then deploy again to publish this exact commit.',
                 liveUrl: serviceUrl || process.env.RENDER_SERVICE_URL || undefined,
                 guardHoldUntil: guardHoldUntilFromNow(UNTRACKED_DEPLOY_GUARD_TTL_MS),
                 dashboardUrl: renderDashboardUrl(serviceId),
@@ -1997,7 +2049,10 @@ export function startDeploy(opts: {
                 schemaVersion: 1,
               });
             } catch (storeErr) {
-              console.error('[deploy] Failed to store deploy service record after creating the Render service; continuing to poll the running deploy:', storeErr);
+              // C09-L2: service creation already started a deploy —
+              // cancel is observed by the poll slices / live check and
+              // reported there, not swallowed as a store failure.
+              if (!job.cancelRequested) console.error('[deploy] Failed to store deploy service record after creating the Render service; continuing to poll the running deploy:', storeErr);
             }
           }
         }
@@ -2026,8 +2081,9 @@ export function startDeploy(opts: {
         }
         let { outcome, detail } = await pollRenderDeploy(
           serviceId, deployId, apiKey, deployPollIntervalMsForTests ?? undefined,
+          () => job.cancelRequested === true,
         );
-        if (adoptedDeploy && outcome !== 'timeout') {
+        if (adoptedDeploy && outcome !== 'timeout' && outcome !== 'cancel-requested') {
           // R2-P3-S10-M1: the adopted deploy belonged to another
           // job — its going live (or failing) says nothing about
           // THIS job's commit, which may never have been published.
@@ -2049,9 +2105,23 @@ export function startDeploy(opts: {
           adoptedDeploy = false;
           ({ outcome, detail } = await pollRenderDeploy(
             serviceId, deployId, apiKey, deployPollIntervalMsForTests ?? undefined,
+            () => job.cancelRequested === true,
           ));
         }
-        throwIfDeployCancelled();
+        // C09-L3: cancel observed during poll — but if the deploy
+        // already reached live, report live (cancel arrived too late)
+        // instead of flipping a live site to cancelled/failed.
+        if (outcome === 'cancel-requested') {
+          update({
+            stage: 'triggered',
+            message: 'Deploy cancel requested while Render was deploying — the deploy may still go live; check the Render dashboard.',
+            liveUrl: serviceUrl || envLiveUrl || undefined,
+            guardHoldUntil: guardHoldUntilFromNow(TRIGGERED_DEPLOY_GUARD_TTL_MS),
+            dashboardUrl: renderDashboardUrl(serviceId),
+          });
+          return;
+        }
+        if (job.cancelRequested && outcome !== 'live') throwIfDeployCancelled();
         if (outcome === 'live') {
           const url = serviceUrl || (await fetchRenderServiceUrl(serviceId, apiKey)) || envLiveUrl || undefined;
           // VER-M3: Render saying "live" is not proof the site serves —
@@ -2072,7 +2142,7 @@ export function startDeploy(opts: {
               probeStatus = null;
             }
             if (probeStatus === 200) {
-              update({ stage: 'live', message: 'Deployed — the site is live.', liveUrl: url });
+              update({ stage: 'live', message: job.cancelRequested ? 'Deployed — the site is live (cancel arrived too late to stop it).' : 'Deployed — the site is live.', liveUrl: url });
             } else {
               update({ stage: 'error', message: `Render reports the deploy as live, but the site did not answer HTTP 200 at ${url} (got ${probeStatus === null ? 'no response' : `HTTP ${String(probeStatus)}`}) — check that index.html is at the publish root.`, error: `Live probe of ${url} failed (HTTP ${probeStatus === null ? 'no response' : String(probeStatus)}).` });
             }

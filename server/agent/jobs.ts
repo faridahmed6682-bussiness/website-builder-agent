@@ -122,8 +122,43 @@ export function setJobsMirror(mirror: CloudMirror<Job[]> | null): void {
 // B09-H1: cloud saves coalesce/serialise — rapid create→working→done
 // transitions can no longer race whole-document transactions.
 const jobsSaver = new CoalescingMirrorSaver<Job[]>();
+/** C09-M3: byte-budget the cloud snapshot (durableRegistries refuses
+ * >900 KB, after which durability silently ends). Oldest finished
+ * rows shed filesChanged/text first, then drop entirely; live rows
+ * are never trimmed. Exported for tests. */
+export const JOBS_CLOUD_SNAPSHOT_BUDGET_BYTES = 850_000;
+export function jobsSnapshotForCloud(list: Job[], budgetBytes = JOBS_CLOUD_SNAPSHOT_BUDGET_BYTES): Job[] {
+  const snapshot = list.map((j) => ({ ...j }));
+  const bytes = (): number => Buffer.byteLength(JSON.stringify(snapshot), 'utf-8');
+  if (bytes() <= budgetBytes) return snapshot;
+  const finishedOldestFirst = snapshot
+    .filter((j) => j.status === 'done' || j.status === 'failed')
+    .sort((a, b) => a.createdAt - b.createdAt);
+  for (const j of finishedOldestFirst) {
+    if (bytes() <= budgetBytes) break;
+    if (j.filesChanged?.length) { j.filesChanged = undefined; }
+  }
+  for (const j of finishedOldestFirst) {
+    if (bytes() <= budgetBytes) break;
+    j.summary = j.summary?.slice(0, 500);
+    j.note = undefined;
+    j.error = j.error?.slice(0, 500);
+    j.tokenUsage = j.tokenUsage
+      ? { promptTokens: j.tokenUsage.promptTokens, completionTokens: j.tokenUsage.completionTokens }
+      : undefined;
+  }
+  while (bytes() > budgetBytes) {
+    const idx = snapshot.findIndex((j) => j.status === 'done' || j.status === 'failed');
+    if (idx === -1) break;
+    snapshot.splice(idx, 1);
+  }
+  if (snapshot.length !== list.length) {
+    console.error(`[jobs] Cloud snapshot byte budget: dropped ${String(list.length - snapshot.length)} oldest finished job row(s) to stay under ${String(budgetBytes)} bytes.`);
+  }
+  return snapshot;
+}
 function mirrorJobsToCloud(): void {
-  if (jobsMirror) jobsSaver.enqueue(jobsMirror, jobs.map((j) => ({ ...j })), Date.now());
+  if (jobsMirror) jobsSaver.enqueue(jobsMirror, jobsSnapshotForCloud(jobs), Date.now());
 }
 /** B09-M5: shutdown flush for the jobs cloud mirror. */
 export async function flushJobsToCloud(timeoutMs = 5000): Promise<MirrorFlushStatus> {
@@ -235,14 +270,29 @@ function enforceMergedJobCaps(list: Job[]): Job[] {
 /** Merge the cloud job list into the file list (union by id; the row
  * with the later activity timestamp wins), re-apply restart
  * transitions, and persist. Returns true when a cloud record existed. */
+// C09-L4: unsettled boot hydrate retries lazily on first job access.
+let jobsHydrateSettled = false;
+let jobsHydrateInFlight: Promise<void> | null = null;
+let jobsHydrateLastAttemptMs = 0;
+async function ensureJobsHydrated(): Promise<void> {
+  if (jobsHydrateSettled || !jobsMirror) return;
+  if (jobsHydrateInFlight) return jobsHydrateInFlight;
+  if (Date.now() - jobsHydrateLastAttemptMs < 30_000) return;
+  jobsHydrateLastAttemptMs = Date.now();
+  jobsHydrateInFlight = hydrateJobsFromCloud()
+    .then(() => undefined, () => undefined)
+    .finally(() => { jobsHydrateInFlight = null; });
+  return jobsHydrateInFlight;
+}
 export async function hydrateJobsFromCloud(): Promise<{ settled: boolean; fromCloud: boolean }> {
-  if (!jobsMirror) return { settled: true, fromCloud: false };
+  if (!jobsMirror) { jobsHydrateSettled = true; return { settled: true, fromCloud: false }; }
   let cloud: { updatedAtMs: number; data: Job[] } | null;
   try {
     cloud = await jobsMirror.load();
   } catch {
     return { settled: false, fromCloud: false };
   }
+  jobsHydrateSettled = true;
   await loadJobs();
   if (!cloud) {
     // No cloud record yet: push the file list up so the next redeploy
@@ -254,7 +304,15 @@ export async function hydrateJobsFromCloud(): Promise<{ settled: boolean; fromCl
   const byId = new Map(jobs.map((j) => [j.id, j]));
   for (const cj of sanitizeCloudJobs(cloud.data)) {
     const local = byId.get(cj.id);
-    if (!local || activity(cj) >= activity(local)) byId.set(cj.id, { ...cj });
+    if (!local) { byId.set(cj.id, { ...cj }); continue; }
+    // C09-L4: never orphan the object the pump is running — a working
+    // local row keeps its identity and state (only a cloud-recorded
+    // cancel is adopted); other rows merge INTO the existing object.
+    if (local.status === 'working') {
+      if (cj.cancelRequested) local.cancelRequested = true;
+      continue;
+    }
+    if (activity(cj) >= activity(local)) Object.assign(local, { ...cj });
   }
   jobs = enforceMergedJobCaps([...byId.values()]);
   for (const j of jobs) {
@@ -390,10 +448,11 @@ async function doLoadJobs(): Promise<void> {
           const rec = tu as Record<string, unknown>;
           const byAgent: Record<string, { promptTokens: number; completionTokens: number }> = {};
           if (typeof rec.byAgent === 'object' && rec.byAgent !== null && !Array.isArray(rec.byAgent)) {
-            for (const [agent, entry] of Object.entries(rec.byAgent as Record<string, unknown>)) {
+            // C09-M3: cap disk byAgent like the cloud path (32 x 64).
+            for (const [agent, entry] of Object.entries(rec.byAgent as Record<string, unknown>).slice(0, 32)) {
               if (typeof entry !== 'object' || entry === null) continue;
               const e = entry as Record<string, unknown>;
-              byAgent[agent] = { promptTokens: nonNeg(e.promptTokens), completionTokens: nonNeg(e.completionTokens) };
+              byAgent[agent.slice(0, 64)] = { promptTokens: nonNeg(e.promptTokens), completionTokens: nonNeg(e.completionTokens) };
             }
           }
           job.tokenUsage = {
@@ -559,6 +618,9 @@ export function jobPromptTooLongMessage(length: number): string {
  * time window) — the owner check on GET/cancel is the only thing that
  * stood between enumerable ids and cross-pairing job reads. */
 export async function createJob(prompt: string, sessionId: string, pairingId?: string | null, googleSub?: string | null): Promise<Job> {
+  // C09-M4: producers stop at shutdown — no new job after the flush.
+  if (jobWorkerStopped) throw new Error('Server is shutting down — job not queued. Please try again in a moment.');
+  await ensureJobsHydrated();
   await loadJobs();
   const trimmedPrompt = (prompt || '').trim();
   if (!trimmedPrompt) throw new Error('Job prompt is empty — nothing was queued.'); // A09-L6
@@ -648,6 +710,7 @@ export async function createJob(prompt: string, sessionId: string, pairingId?: s
  * (ownerKeyForPairing(pairingId)) from routes; without it the legacy
  * strict filter applies (boot-resume callers list everything). */
 export async function listJobs(pairingId?: string | null, callerOwnerKey?: string): Promise<Job[]> {
+  await ensureJobsHydrated();
   await loadJobs();
   const sorted = [...jobs].sort((a, b) => b.createdAt - a.createdAt).map((j) => ({ ...j })); // A09-L6 copies
   if (pairingId === undefined) return sorted;
@@ -659,6 +722,7 @@ export async function listJobs(pairingId?: string | null, callerOwnerKey?: strin
 }
 
 export async function getJob(id: string): Promise<Job | null> {
+  await ensureJobsHydrated();
   await loadJobs();
   const found = jobs.find((j) => j.id === id);
   return found ? { ...found } : null; // A09-L6 copy
@@ -672,6 +736,9 @@ export async function cancelJob(id: string): Promise<boolean> {
     job.status = 'failed';
     job.error = 'Cancelled by the user.';
     job.finishedAt = Date.now();
+    // C09-L5: busy-wait bookkeeping must not leak per cancelled job.
+    jobBusySince.delete(job.id);
+    jobBusyAttempts.delete(job.id);
     // R2-P2-S17-L2: on save failure the in-memory cancel STAYS
     // applied (the stop must work) and the error still surfaces —
     // the route calls cancelJobTurn in a finally either way. Rolling
@@ -707,6 +774,8 @@ export async function cancelJobsForPairing(pairingId: string): Promise<{ failed:
       job.status = 'failed';
       job.error = 'Cancelled: the browser pairing that queued this job was revoked by the owner.';
       job.finishedAt = Date.now();
+      jobBusySince.delete(job.id);
+      jobBusyAttempts.delete(job.id);
       failed.push(job.id);
       changed = true;
     } else if (job.status === 'working') {

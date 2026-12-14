@@ -37,8 +37,7 @@ import {
   projectScriptChildEnv,
   tscChildEnv,
   inlineSkillFullText,
-  stopAllBackgroundTasks
-} from './server/agent/geminiService.ts';
+  stopAllBackgroundTasks, stopBackgroundTaskSpawns } from './server/agent/geminiService.ts';
 import { CODING_SKILLS_REGISTRY, getSkillByName } from './server/agent/skillsRegistry.ts';
 import { getFirebaseStatus, storeFirebaseConfig, deleteFirebaseConfig, parseFirebaseWebConfig, parseGoogleServicesJson, addFirebaseToProject, deployFirebaseHosting } from './server/agent/firebaseConnect.ts';
 import { getGitHubConnection, getGitHubToken, getGitHubTokenWithError, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthStateOwner, peekOAuthStateOwner, burnOAuthState, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, deleteStoredGitHubToken, disconnectGitHubToken, tokenRepoScope, revokeOAuthToken } from './server/agent/githubAuth.ts';
@@ -47,7 +46,7 @@ import { canRestoreServerKeys, isKeyPoolReadFailed, isKeyPoolDocInvalid, isPoolS
 import { listCloudSessions, getCloudSession, saveCloudSession, deleteCloudSession } from './server/agent/cloudSessions.ts';
 import { claimSession, projectDirStem, countSessionsForOwner, hasSessionAccessNoClaim, listSessionIdsForOwner, withProjectDirLock } from './server/agent/sessionOwnership.ts';
 import { decodeStaticPath, isLoopbackAddress, validPort, trustProxyEnabled, isCrossSiteMutation, mintShareToken, verifyShareToken, shareTokenExpiry, normalizeRoutePath, throttleIpKey, makeLogLimiter, SlidingWindowBuckets, checkTwoBucketSets, normalizeStaticSegment, verifiedShareBucketKey, apiGuardFamily, ReservationLedger } from './server/agent/auditPass1Guards.ts';
-import { startDeploy, getDeployJob, deployStatus, restoreDeployJobs, cancelDeployJob, flushDeployJobPersists } from './server/agent/deployService.ts';
+import { startDeploy, getDeployJob, deployStatus, restoreDeployJobs, cancelDeployJob, flushDeployJobPersists, stopDeployProducers } from './server/agent/deployService.ts';
 import { deployHtmlFile, refreshBlogRssForSessionDir } from './server/agent/websiteDeployer.ts';
 import {
   initModelChain,
@@ -64,7 +63,7 @@ import {
   type TaskKind,
 } from './server/agent/modelChain.ts';
 import { wireNexusScheduler, stopNexusSchedulerAndFlush } from './server/agent/nexusTools.ts';
-import { flushBrowseJobsToCloud } from './server/agent/browseJobRegistry.ts';
+import { flushBrowseJobsToCloud, stopBrowseJobRecording } from './server/agent/browseJobRegistry.ts';
 import { readUserMemory, appendUserMemory, setUserMemory, USER_MEMORY_MAX_BYTES, loadChat, listChats, listProjects, cloneProject, streamBackup } from './server/agent/memory.ts';
 import { SkippedList, StreamingZipWriter, ZIP_ENTRY_MAX_BYTES, ZIP_MAX_ENTRIES } from './server/agent/streamZip.ts';
 import { distStaticSetHeaders, generatedStaticSetHeaders, isMissingStaticAssetPath, NO_CACHE_CONTROL, distFileEtag, distNotModified } from './server/agent/staticCacheHeaders.ts';
@@ -96,6 +95,8 @@ import {
   waitForDetachedTurnActive,
   resolvePendingQuestion,
   pendingQuestionOwner,
+  pendingQuestionGoogleSub,
+  quarantineTurnSession,
   cancelTurn,
   cancelJobTurn,
   cancelTurnsForOwner,
@@ -2903,6 +2904,10 @@ export async function startServer() {
   }
   // Server-side Multi-Provider Orchestrated Streaming Chat endpoint
   app.post('/api/gemini/chat', toAsyncHandler(async (req, res) => {
+    // C04-L4: heartbeat ownership — cleared in finally unless the
+    // detached turn started (its settle handler then owns clearing).
+    let routeHeartbeat: ReturnType<typeof setInterval> | null = null;
+    let detachedStarted = false;
     try {
       // C4 (2026-12-02): the pairing id comes from the request cookie,
       // never from the chat body — it selects whose GitHub token the
@@ -2931,6 +2936,7 @@ export async function startServer() {
       let ownerTurnTracked = false;
       const heartbeat = setInterval(() => { if (freeSlotId) touchFreeSlot(freeSlotId); if (ownerTurnTracked) touchFreeTierOwnerTurn(); }, 30_000);
       heartbeat.unref?.();
+      routeHeartbeat = heartbeat;
       let sessionChecked: boolean = false;
       let routeHandedOff = false;
       let detached: ReturnType<typeof startDetachedChatTurn> | undefined;
@@ -3175,10 +3181,12 @@ export async function startServer() {
       } catch (startErr: unknown) {
         turnAdmission.release();
         clearInterval(heartbeat);
+        routeHeartbeat = null;
         if (freeSlotId) releaseFreeSlot(freeSlotId);
         if (ownerTurnTracked) noteFreeTierOwnerTurnEnd();
         throw startErr;
       }
+      detachedStarted = true;
       // Slot/owner release on turn settle (done/error/cancel) —
       // attached to the detached promise so a client disconnect
       // cannot leak the free concurrency slot.
@@ -3212,6 +3220,11 @@ export async function startServer() {
         // pollable queued outcome instead of holding this request (and
         // its route/free admission) open indefinitely. The client
         // polls turn status and attaches when the turn registers.
+        // C04-M4: release ROUTE admission at 202 — the queued turn
+        // must not hold HTTP admission for its whole queue wait. The
+        // free slot + owner tracking stay until settle (free-tier
+        // concurrency 1 and owner priority are preserved).
+        turnAdmission.release();
         if (!res.headersSent) {
           res.status(202).json({ queued: true, turnId: detached.turnId, sessionId: detached.sessionId, status: 'running' });
         }
@@ -3236,22 +3249,26 @@ export async function startServer() {
         if (record && record.turnId === detached.turnId) {
           streamPersistedTurnSnapshot(record, res);
         } else if (!res.headersSent) {
-          res.status(500).json({ error: outcome.error || 'Failed to start turn' });
+          // C04-M4: busy refusals are 429 + Retry-After, not 500.
+          const busy = /server busy|too many (?:queued|concurrent) turns|waited too long in the queue/i.test(outcome.error || '');
+          if (busy) res.setHeader('Retry-After', '30');
+          res.status(busy ? 429 : 500).json({ error: outcome.error || 'Failed to start turn', ...(busy ? { retryAfterSeconds: 30 } : {}) });
         }
       }
     } catch (err: unknown) {
       console.error("Orchestrated chat error:", scrubKeyMaterial(errMsg(err)));
       if (!res.headersSent) {
-        // R5 M1: same boundary as the global /api handler below — this
-        // route-level catch bypasses it, so scrub here too. errMsg is
-        // used only for this response, never for classification.
-        res.status(500).json({ error: scrubKeyMaterial(errMsg(err, "Failed to process chat")) });
+        const busy = /server busy|too many (?:queued|concurrent) turns|waited too long in the queue/i.test(errMsg(err));
+        if (busy) res.setHeader('Retry-After', '30');
+        res.status(busy ? 429 : 500).json({ error: scrubKeyMaterial(errMsg(err, "Failed to process chat")), ...(busy ? { retryAfterSeconds: 30 } : {}) });
       }
+    } finally {
+      if (!detachedStarted && routeHeartbeat) clearInterval(routeHeartbeat);
     }
   }));
 
   // Resume a paused ask_question tool call with user answers
-  app.post('/api/gemini/answer-question', (req, res) => {
+  app.post('/api/gemini/answer-question', toAsyncHandler(async (req, res) => {
     const body = bodyRecord(req);
     const questionId = body.questionId;
     if (!questionId || typeof questionId !== 'string') {
@@ -3262,7 +3279,23 @@ export async function startServer() {
     // pending (it is NOT consumed by the refused attempt).
     const asker = pendingQuestionOwner(questionId);
     if (asker !== null && !ownerMatches(asker, ownerKeyForPairing(resolvePairingId(req)))) {
-      return res.status(403).json({ success: false, error: 'এই প্রশ্নটি অন্য ব্রাউজারের — যে ব্রাউজার/অ্যাকাউন্টে চ্যাটটি তৈরি, সেখান থেকে উত্তর দিন।' });
+      // C04-L5: the same verified account on a new pairing may answer.
+      const askerUid = pendingQuestionGoogleSub(questionId);
+      let callerUid: string | null = null;
+      const authHeader = req.headers.authorization;
+      const bearer = typeof authHeader === 'string' && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (bearer) {
+        try { callerUid = (await verifyFirebaseIdToken(bearer)).uid; } catch { callerUid = null; }
+      }
+      if (!callerUid) {
+        const pairingId = resolvePairingId(req);
+        if (pairingId) {
+          try { callerUid = (await getGoogleIdentity(pairingId))?.uid ?? null; } catch { callerUid = null; }
+        }
+      }
+      if (!askerUid || !callerUid || askerUid !== callerUid) {
+        return res.status(403).json({ success: false, error: 'এই প্রশ্নটি অন্য ব্রাউজারের — যে ব্রাউজার/অ্যাকাউন্টে চ্যাটটি তৈরি, সেখান থেকে উত্তর দিন।' });
+      }
     }
     const resolved = resolvePendingQuestion(questionId, {
       answers: toStringArrayMap(body.answers),
@@ -3273,7 +3306,7 @@ export async function startServer() {
       return res.status(404).json({ success: false, error: 'Question session expired or not found' });
     }
     res.json({ success: true });
-  });
+  }));
 
   // Stop the running turn (Stop button / Browser-tab "Take over"). The
   // agent loops check the flag at every round boundary and stop issuing
@@ -10229,6 +10262,7 @@ service cloud.firestore {
       let lastJobEventAt = Date.now();
       let jobTurnTimer: ReturnType<typeof setInterval> | undefined;
       let jobTimedOut = false;
+      let releaseJobQuarantine: (() => void) | null = null;
       const armJobWatchdog = (): void => {
         jobTurnTimer = setInterval(() => {
           if (finished || jobTimedOut) return;
@@ -10242,6 +10276,18 @@ service cloud.firestore {
           cancelJobTurn(job.id);
           const timeoutError = `Job turn timed out after ${String(JOB_TURN_INACTIVITY_MS / 1000)}s without progress`;
           void forceFinalizeStuckTurn(job.sessionId, job.id, timeoutError).catch(() => undefined);
+          // C04-M6: bounded grace — if the zombie still has not
+          // settled in 5 min, quarantine its session (same-session
+          // work re-queues) and reject so the single pump moves on
+          // to other sessions instead of blocking forever.
+          const grace = setTimeout(() => {
+            if (finished) return;
+            finished = true;
+            releaseJobQuarantine = quarantineTurnSession(job.sessionId);
+            console.error(`[jobs] Job ${job.id} turn still hung 5m after force-finalize — session quarantined, pump released.`);
+            reject(new Error(timeoutError));
+          }, 5 * 60_000);
+          grace.unref?.();
         }, 30_000);
         jobTurnTimer.unref?.();
       };
@@ -10341,6 +10387,7 @@ service cloud.firestore {
       // pairing — there is no live token and no request cookie at run
       // time. Null for jobs queued without a verified token.
       handleOrchestratedChat({ messages: [{ role: 'user', parts: [{ text: job.prompt }] }], sessionId: job.sessionId, pairingId: job.pairingId ?? null, googleSub: job.googleSub ?? null, jobId: job.id }, fakeRes).then(() => {
+        releaseJobQuarantine?.(); releaseJobQuarantine = null;
         // Turn settled without end() (e.g. pre-registration throw path
         // resolved) — a timed-out zombie rejects here, freeing the pump.
         if (jobTimedOut && !finished) {
@@ -10349,6 +10396,7 @@ service cloud.firestore {
           reject(new Error(`Job turn timed out after ${String(JOB_TURN_INACTIVITY_MS / 1000)}s without progress`));
         }
       }).catch((e: unknown) => {
+        releaseJobQuarantine?.(); releaseJobQuarantine = null;
         if (!finished) { finished = true; if (jobTurnTimer) clearInterval(jobTurnTimer); reject(jobTimedOut ? new Error(`Job turn timed out after ${String(JOB_TURN_INACTIVITY_MS / 1000)}s without progress`) : (e instanceof Error ? e : new Error(errMsg(e)))); }
       });
     });
@@ -10662,6 +10710,13 @@ service cloud.firestore {
     // A09-M6: stop new background work first, close listener early.
     try { stopJobWorker(); } catch { /* ignore */ }
     try { stopDetachedAdmission(); } catch { /* ignore */ }
+    // C09-M4 (F3a slice): gate every producer this group owns BEFORE
+    // flushing, so no browse/deploy/daemon write lands after its
+    // final flush snapshot.
+    try { stopBrowseJobRecording(); } catch { /* ignore */ }
+    try { stopDeployProducers(); } catch { /* ignore */ }
+    try { stopBackgroundTaskSpawns(); } catch { /* ignore */ }
+    const shutdownStartedAt = Date.now();
     // BVF plan §5 step 5: memory snapshot on SIGTERM/SIGINT — Render
     // sends SIGTERM on redeploy/sleep AND on OOM-kill restart, so this
     // line is what distinguishes a clean shutdown from a kill at the
@@ -10686,10 +10741,13 @@ service cloud.firestore {
     // Pass2 B01-L5: unique sentinel — a void flush resolving
     // undefined used to read as a timeout and log a false failure.
     const SHUTDOWN_TIMEOUT = Symbol('shutdown-timeout');
-    // Pass3 C01-M8: per-phase budgets sum inside the 10 s grace —
-    // an 8 s phase-1 stall used to starve the registry flush.
-    const PHASE_BUDGETS_MS = [2500, 3000, 2500, 1500];
+    // Pass3 merge (C01-M8 + C09-M4): per-phase budgets sum inside the
+    // 10 s grace (final phase reserved for file-store mirrors), and
+    // each flush is also capped by the time actually remaining
+    // before the forced-exit deadline (1.5 s reserve).
+    const PHASE_BUDGETS_MS = [2500, 4500, 1500];
     const withTimeout = async <T>(p: Promise<T>, label: string, budgetMs: number): Promise<T | typeof SHUTDOWN_TIMEOUT> => {
+      const remainingMs = Math.max(250, 10_000 - (Date.now() - shutdownStartedAt) - 1500);
       let timer: NodeJS.Timeout | undefined;
       try {
         return await Promise.race([
@@ -10698,7 +10756,7 @@ service cloud.firestore {
             timer = setTimeout(() => {
               console.error(`[shutdown] ${label} timed out — continuing shutdown.`);
               resolve(SHUTDOWN_TIMEOUT);
-            }, budgetMs);
+            }, Math.min(budgetMs, remainingMs));
           }),
         ]);
       } finally {
@@ -10736,8 +10794,9 @@ service cloud.firestore {
         ['memory', () => flushMemoryWrites()],
         ['router usage', () => flushRouterUsage()],
         ['deploy job persists', () => flushDeployJobPersists(5000)],
-      ],
-      [
+        // C09-M4: registry/cloud mirrors run in the SAME parallel
+        // phase (producers already gated above) so jobs/browse
+        // mirrors cannot starve behind a sequential phase boundary.
         ['pairing registry', () => flushPairingRegistryToCloud()],
         ['session owners', () => flushSessionOwnersToCloud()],
         ['cookie claims', () => flushCookieStoreClaimsToCloud()],

@@ -161,6 +161,15 @@ export interface PersistedTurnRecord {
   origin?: string;
   preferOnlyCustomKeys?: boolean;
   stickyKeyId?: string | null;
+  /** C04-M1: free-lane eligibility stamped at turn start so a
+   * restart-resumed turn ranks as free in the semaphore, not ahead
+   * of genuinely free turns. No slot id is persisted (slots die
+   * with the process; resume re-admits). */
+  freeTier?: boolean;
+  useFreeLanes?: boolean;
+  /** C04-M3: this record was written at detached-enqueue time
+   * (before execution) so a queued/refused turn is durable. */
+  queuedCheckpoint?: boolean;
   status: TurnStatus;
   startedAt: number;
   updatedAt: number;
@@ -568,7 +577,8 @@ const RECORD_KEYS: ReadonlySet<string> = new Set([
   'turnId', 'sessionId', 'ownerKey', 'googleSub', 'jobId', 'mode', 'prompt',
   'selectedModel', 'preferredProvider', 'developerPersona',
   'customSystemInstruction', 'outputFormat', 'multiAgent', 'coderEngine',
-  'origin', 'preferOnlyCustomKeys', 'stickyKeyId', 'status', 'startedAt',
+  'origin', 'preferOnlyCustomKeys', 'stickyKeyId', 'freeTier', 'useFreeLanes',
+  'queuedCheckpoint', 'status', 'startedAt',
   'updatedAt', 'finishedAt', 'actionSteps', 'activityLogs', 'actionLog',
   'modifiedFiles', 'committedText', 'latestImageUrl', 'imageUrls', 'previewUrl',
   'keyInfo', 'teamStatuses', 'pendingQuestion', 'usage', 'failedApis',
@@ -856,6 +866,9 @@ export function normalizePersistedTurnRecord(value: unknown): PersistedTurnRecor
     coderEngine: optStr(value.coderEngine, 64),
     origin: optStr(value.origin, 64),
     preferOnlyCustomKeys: typeof value.preferOnlyCustomKeys === 'boolean' ? value.preferOnlyCustomKeys : undefined,
+    freeTier: typeof value.freeTier === 'boolean' ? value.freeTier : undefined,
+    useFreeLanes: typeof value.useFreeLanes === 'boolean' ? value.useFreeLanes : undefined,
+    queuedCheckpoint: typeof value.queuedCheckpoint === 'boolean' ? value.queuedCheckpoint : undefined,
     stickyKeyId:
       typeof value.stickyKeyId === 'string'
         ? value.stickyKeyId.slice(0, 200)
@@ -925,6 +938,9 @@ function sanitizeRecordForDisk(record: PersistedTurnRecord): PersistedTurnRecord
     origin: capPlainOptional(record.origin, 64),
     preferOnlyCustomKeys:
       typeof record.preferOnlyCustomKeys === 'boolean' ? record.preferOnlyCustomKeys : undefined,
+    freeTier: typeof record.freeTier === 'boolean' ? record.freeTier : undefined,
+    useFreeLanes: typeof record.useFreeLanes === 'boolean' ? record.useFreeLanes : undefined,
+    queuedCheckpoint: typeof record.queuedCheckpoint === 'boolean' ? record.queuedCheckpoint : undefined,
     stickyKeyId:
       typeof record.stickyKeyId === 'string'
         ? record.stickyKeyId.slice(0, 200)
@@ -1629,6 +1645,8 @@ export function createActiveTurn(params: {
   origin?: string;
   preferOnlyCustomKeys?: boolean;
   stickyKeyId?: string | null;
+  freeTier?: boolean;
+  useFreeLanes?: boolean;
   turnId?: string;
   initialFailedApis?: FailedApiAttempt[];
   initialModifiedFiles?: string[];
@@ -1677,6 +1695,8 @@ export function createActiveTurn(params: {
     origin: capPlainOptional(params.origin, 64),
     preferOnlyCustomKeys: params.preferOnlyCustomKeys,
     stickyKeyId: typeof params.stickyKeyId === 'string' ? params.stickyKeyId.slice(0, 200) : params.stickyKeyId,
+    freeTier: params.freeTier,
+    useFreeLanes: params.useFreeLanes,
     status: 'running',
     startedAt: now,
     updatedAt: now,

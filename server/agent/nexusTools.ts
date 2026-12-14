@@ -28,7 +28,7 @@ import { translateLivePage, normalizeTranslateLang, TRANSLATE_TARGET_LANGS } fro
 import { searchWeb, formatSearchResults } from './webSearch.ts';
 import { chatOnce, codingChain } from './llmClient.ts';
 import { browserVisionChain, isVisionRefusal, isLoginPage, gemmaVisionChain } from './vision.ts';
-import { loadStore, saveStoreSoon, enforceVectorStoreCap, enforceNexusStoreCaps, enforceDeshCacheCaps, newId, startNexusScheduler, stopNexusScheduler, flushNexusStore, onReminder, onWatchHit, type VectorEntry, type WatchEntry } from './nexusStore.ts';
+import { loadStore, saveStoreSoon, enforceVectorStoreCap, enforceNexusStoreCaps, enforceDeshCacheCaps, newId, startNexusScheduler, stopNexusScheduler, flushNexusStore, waitForNexusSchedulerTicks, onReminder, onWatchHit, type VectorEntry, type WatchEntry } from './nexusStore.ts';
 import { isSecretPath, isSecretDirName, isArchiveExcludedBasename } from './secretDenyList.ts';
 import * as googleApis from './googleApis.ts';
 import { startDeploy } from './deployService.ts';
@@ -4710,6 +4710,9 @@ let schedulerWired = false;
 /** B09-M5: shutdown stop+flush for the scheduler/store. */
 export async function stopNexusSchedulerAndFlush(): Promise<void> {
   stopNexusScheduler();
+  // C09-M4: in-flight watch/reminder ticks finish (bounded) BEFORE the
+  // final flush, so a completing check cannot saveStoreSoon after it.
+  await waitForNexusSchedulerTicks(3000);
   await flushNexusStore();
 }
 export function wireNexusScheduler(): void {

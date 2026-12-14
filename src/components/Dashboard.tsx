@@ -537,10 +537,11 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
       setNewKey('');
       setBulkText('');
       setBulkGroup('');
-      setJobs([]);
+      // C09-L6: keep jobs + prev-status on close so terminal
+      // notifications still fire with the panel closed (uid change
+      // above still clears them — no prior-account leakage).
       setJobPrompt('');
       setSelectedJobId(null);
-      prevJobStatusRef.current = new Map();
       setBulkResults([]);
     }
   }, [open]);
@@ -572,12 +573,27 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
   }, [jobs]);
   const hasActiveJobs = jobs.some((j) => j.status === 'queued' || j.status === 'working');
   useEffect(() => {
-    // A09-M8: no poll when hidden or idle (no active jobs).
-    if (!open || tab !== 'jobs' || !hasActiveJobs) return;
+    if (!hasActiveJobs) return;
+    // C09-L6: poll while active jobs exist even with the panel closed
+    // or another tab selected (30 s, jobs-only fetch) so the terminal
+    // Notification fires overnight; 5 s full load only on the open
+    // Jobs tab. Hidden documents still get the minimal poll.
+    const jobsOnly = async (): Promise<void> => {
+      try {
+        const r = await fetch('/api/jobs', { signal: AbortSignal.timeout(15_000) });
+        const d: unknown = await loadJson(r);
+        setJobs(asJobRows(isRecord(d) ? d.jobs : undefined));
+      } catch { /* notification poll is best-effort */ }
+    };
+    const fast = open && tab === 'jobs';
     const t = setInterval(() => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      void load(true);
-    }, 5000);
+      if (fast) {
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+        void load(true);
+      } else {
+        void jobsOnly();
+      }
+    }, fast ? 5000 : 30_000);
     return () => { clearInterval(t); };
   }, [open, tab, load, hasActiveJobs]);
 
@@ -815,6 +831,13 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
 
   const createJob = async () => {
     if (!jobPrompt.trim() || creatingJob) return;
+    // C09-L6: request Notification permission on the create gesture
+    // (best-effort; never blocks queueing).
+    try {
+      if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
+        void Notification.requestPermission().catch(() => undefined);
+      }
+    } catch { /* best-effort */ }
     setCreatingJob(true);
     try {
       // F8d: queue-time token identity — the server verifies this Bearer

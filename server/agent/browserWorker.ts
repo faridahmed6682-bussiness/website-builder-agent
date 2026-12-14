@@ -1012,6 +1012,10 @@ export async function runBrowseJob(input: BrowseJobInput, opts?: { preferSeconda
       return {
         jobId,
         workerUrl: base,
+        // C09-M1: the paused path must carry `recorded` too — omitting
+        // it made execBrowseJob promise browse_resume for a job whose
+        // ownership record never landed.
+        recorded,
         status,
         error: 'Job paused — it needs you (CAPTCHA / login). Solve the challenge in your browser, then resume the job.',
       };

@@ -4,6 +4,7 @@
 // a redeploy may reset it; the tools always degrade gracefully to empty.
 // No secrets are ever stored here (tokens live in githubAuth's encrypted store).
 import fs from 'fs/promises';
+import crypto from 'node:crypto';
 import path from 'path';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -357,7 +358,8 @@ export function saveStoreSoon(): void {
 }
 
 export function newId(prefix: string): string {
-  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  // C09-L6: unguessable ids (was timestamp + 5 base36 chars).
+  return `${prefix}_${crypto.randomUUID().replace(/-/g, '')}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -376,6 +378,24 @@ export function onWatchHit(handler: WatchHandler): void { watchHandlers.add(hand
 let schedulerStarted = false;
 let schedulerTimers: NodeJS.Timeout[] = [];
 const watchesInFlight = new Set<string>();
+// C09-M2/M4: one watch pool at a time (ticks skip while a pool runs,
+// instead of stacking pools of 3), and in-flight ticks are tracked so
+// shutdown can await them before the final store flush.
+let watchTickRunning = false;
+const schedulerTicksInFlight = new Set<Promise<void>>();
+function trackSchedulerTick(tick: Promise<void>): Promise<void> {
+  schedulerTicksInFlight.add(tick);
+  void tick.finally(() => { schedulerTicksInFlight.delete(tick); });
+  return tick;
+}
+/** C09-M4: await in-flight reminder/watch/sweep ticks (bounded). */
+export async function waitForNexusSchedulerTicks(timeoutMs = 3000): Promise<void> {
+  if (!schedulerTicksInFlight.size) return;
+  await Promise.race([
+    Promise.allSettled([...schedulerTicksInFlight]),
+    new Promise((r) => setTimeout(r, timeoutMs)),
+  ]);
+}
 export const WATCH_CHECK_CONCURRENCY = 3;
 
 /** B09-M5/L5: stop scheduler intervals (shutdown/tests). */
@@ -399,13 +419,35 @@ export function startNexusScheduler(): void {
       const now = new Date();
       const due = store.reminders.filter((r) => !r.fired && new Date(r.dueAt) <= now);
       if (due.length) {
-        for (const r of due) r.fired = true;
-        await saveStore();
-        for (const r of due) for (const h of reminderHandlers) { try { h(r); } catch { /* ignore */ } }
+        // C09-M7: deliver FIRST, persist fired only after handlers ran.
+        // A save failure rolls fired back so the next tick retries
+        // instead of losing the reminder for the whole boot; a handler
+        // failure likewise leaves that reminder unfired for retry.
+        const delivered: ReminderEntry[] = [];
+        for (const r of due) {
+          let ok = true;
+          for (const h of reminderHandlers) {
+            try { h(r); } catch (err) { ok = false; console.error('[nexus-reminder] handler failed, will retry:', err); }
+          }
+          if (ok) delivered.push(r);
+        }
+        if (delivered.length) {
+          for (const r of delivered) r.fired = true;
+          try {
+            await saveStore();
+          } catch (err) {
+            for (const r of delivered) r.fired = false;
+            console.error('[nexus-reminder] save failed after delivery — rolled back, next tick retries:', err);
+          }
+        }
       }
     } catch { /* scheduler must never crash the server */ }
   };
   const watchTick = async (): Promise<void> => {
+    // C09-M2: global guard — a tick that finds the previous pool still
+    // running skips; concurrency stays WATCH_CHECK_CONCURRENCY total.
+    if (watchTickRunning) return;
+    watchTickRunning = true;
     try {
       const store = await loadStore();
       const now = Date.now();
@@ -430,7 +472,12 @@ export function startNexusScheduler(): void {
             for (const h of watchHandlers) await h(w, '');
             w._lastRun = Date.now();
           } catch { /* failed check: _lastRun untouched, retry next tick */ }
-          finally { watchesInFlight.delete(w.id); }
+          finally {
+            watchesInFlight.delete(w.id);
+            // C09-M2: persist attempt/run stamps per check, not per
+            // pool — a restart mid-pool must not recheck everything.
+            saveStoreSoon();
+          }
         }
       };
       await Promise.all(Array.from(
@@ -438,7 +485,7 @@ export function startNexusScheduler(): void {
         () => worker(),
       ));
       if (due.length) saveStoreSoon();
-    } catch { /* ignore */ }
+    } catch { /* ignore */ } finally { watchTickRunning = false; }
   };
   const sweepTick = async (): Promise<void> => {
     try {
@@ -448,12 +495,12 @@ export function startNexusScheduler(): void {
   };
   // B09-L5: immediate first ticks (overdue reminders/watches fire at
   // boot, not up to 1/5 minutes later); intervals unref'd + stoppable.
-  void reminderTick();
-  void watchTick();
+  void trackSchedulerTick(reminderTick());
+  void trackSchedulerTick(watchTick());
   schedulerTimers = [
-    setInterval(() => { void reminderTick(); }, 60000),
-    setInterval(() => { void watchTick(); }, 5 * 60 * 1000),
-    setInterval(() => { void sweepTick(); }, 60 * 60 * 1000),
+    setInterval(() => { void trackSchedulerTick(reminderTick()); }, 60000),
+    setInterval(() => { void trackSchedulerTick(watchTick()); }, 5 * 60 * 1000),
+    setInterval(() => { void trackSchedulerTick(sweepTick()); }, 60 * 60 * 1000),
   ];
   for (const t of schedulerTimers) t.unref?.();
 }

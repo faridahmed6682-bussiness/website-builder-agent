@@ -698,6 +698,11 @@ export interface DetachedTurnJob {
   status: DetachedTurnStatus;
   /** B04-H3: true while waiting in the admission queue (not executing). */
   queued?: boolean;
+  /** C04-L5: watchdog settled this job but the underlying turn is
+   * still executing (zombie) — retained until the handle returns. */
+  zombie?: boolean;
+  /** Background job id when this detached turn drives a job. */
+  jobId?: string;
   startedAt: number;
   finishedAt?: number;
   error?: string;
@@ -711,6 +716,7 @@ export interface DetachedTurnStatusSnapshot {
   sessionId: string;
   status: DetachedTurnStatus;
   queued?: boolean;
+  zombie?: boolean;
   startedAt: number;
   finishedAt?: number;
   error?: string;
@@ -722,6 +728,7 @@ function detachedTurnSnapshot(job: DetachedTurnJob): DetachedTurnStatusSnapshot 
     sessionId: job.sessionId,
     status: job.status,
     ...(job.queued ? { queued: true } : {}),
+    ...(job.zombie ? { zombie: true } : {}),
     startedAt: job.startedAt,
     ...(job.finishedAt !== undefined ? { finishedAt: job.finishedAt } : {}),
     ...(job.error !== undefined ? { error: job.error } : {}),
@@ -749,9 +756,77 @@ interface TurnSlotWaiter {
   timer?: ReturnType<typeof setInterval>;
 }
 const turnSlotWaiters: TurnSlotWaiter[] = [];
-export const TURN_SLOT_WAIT_MAX_MS = 30 * 60_000;
 export function turnSemaphoreStatsForTests(): { running: number; queued: number } {
   return { running: runningTurnSlots, queued: turnSlotWaiters.length };
+}
+/** C04-H1: a repo-work coder sub-turn inherits its parent turn's
+ * semaphore slot (the parent already holds one and is blocked waiting
+ * for the sub-turn — re-acquiring deadlocks at cap). Nesting is
+ * depth-capped so only genuine sub-turns inherit. */
+export const MAX_TURN_SLOT_INHERIT_DEPTH = 2;
+export function shouldInheritTurnSlot(req: { turnSlotHeld?: boolean; turnSlotDepth?: number }): boolean {
+  return req.turnSlotHeld === true && (req.turnSlotDepth ?? 0) <= MAX_TURN_SLOT_INHERIT_DEPTH;
+}
+/** C04-H2: watchdog hung decision. After Stop, fire when no progress
+ * for 2 min since the last post-cancel update, capped at 5 min from
+ * cancel (continuous post-cancel progress cannot defeat it forever);
+ * or 60 min with no progress at all. Exported for tests. */
+export function watchdogShouldForceFinalize(args: {
+  nowMs: number;
+  cancelSeenAtMs: number;
+  lastProgressMs: number;
+}): 'hung-after-cancel' | 'hung-no-progress' | null {
+  const { nowMs, cancelSeenAtMs, lastProgressMs } = args;
+  if (cancelSeenAtMs > 0) {
+    const sinceCancel = nowMs - cancelSeenAtMs;
+    if (sinceCancel >= 5 * 60_000) return 'hung-after-cancel';
+    if (sinceCancel >= 120_000 && nowMs - lastProgressMs >= 120_000) return 'hung-after-cancel';
+  }
+  if (nowMs - lastProgressMs >= 60 * 60_000) return 'hung-no-progress';
+  return null;
+}
+/** C04-H2/C04-M6: sessions quarantined while a watchdog/job zombie
+ * may still write files. Detached starts for a quarantined session
+ * stay queued (pump skips them); direct starts refuse as
+ * already-running (job pump re-queues). Released when the zombie
+ * handle actually returns. */
+const quarantinedSessions = new Map<string, number>();
+export function quarantineTurnSession(sessionId: string): () => void {
+  quarantinedSessions.set(sessionId, (quarantinedSessions.get(sessionId) ?? 0) + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const remaining = (quarantinedSessions.get(sessionId) ?? 1) - 1;
+    if (remaining <= 0) quarantinedSessions.delete(sessionId);
+    else quarantinedSessions.set(sessionId, remaining);
+    pumpDetachedAdmission();
+  };
+}
+/** C04-H3/C04-M5: checkpoint resume eligibility + fresh-turn progress.
+ * Same verified account on a new pairing is eligible; fresh resume
+ * requires file/pending/plan progress (rounds/text alone do not). */
+export function checkpointResumeEligible(
+  prior: { ownerKey?: string; googleSub?: string | null; status?: string },
+  turnOwnerKey: string,
+  turnGoogleSub: string | null,
+): boolean {
+  return (ownerMatches(prior.ownerKey ?? null, turnOwnerKey)
+    || Boolean(prior.googleSub && turnGoogleSub && prior.googleSub === turnGoogleSub))
+    && (prior.status === 'running' || prior.status === 'exhausted' || prior.status === 'error');
+}
+export function checkpointHasFileProgress(prior: {
+  pendingFiles?: string[]; doneFiles?: string[]; failedFiles?: string[];
+  checkpoint?: { mutatedFiles?: string[]; planCompleted?: boolean } | null;
+}): boolean {
+  return (prior.pendingFiles?.length ?? 0) > 0
+    || (prior.doneFiles?.length ?? 0) > 0
+    || (prior.failedFiles?.length ?? 0) > 0
+    || (prior.checkpoint?.mutatedFiles?.length ?? 0) > 0
+    || prior.checkpoint?.planCompleted === true;
+}
+export function isTurnSessionQuarantined(sessionId: string): boolean {
+  return quarantinedSessions.has(sessionId);
 }
 /** Pass2 union (B28-M10 + B09-M6): queued waiters carry a deadline
  * (free 5 min, non-free 15 min) and a cancel poll; priority owner >
@@ -802,6 +877,8 @@ function releaseTurnSlot(): void {
   }
 }
 
+export { acquireTurnSlot as acquireTurnSlotForTests, releaseTurnSlot as releaseTurnSlotForTests };
+
 const detachedTurnJobsById = new Map<string, DetachedTurnJob>();
 const detachedTurnJobsBySession = new Map<string, DetachedTurnJob>();
 
@@ -825,7 +902,7 @@ function pruneDetachedTurnJobs(): void {
   if (detachedTurnJobsById.size <= DETACHED_TURN_JOBS_MAX_ENTRIES) return;
   for (const [turnId, job] of detachedTurnJobsById) {
     if (detachedTurnJobsById.size <= DETACHED_TURN_JOBS_MAX_ENTRIES) break;
-    if (job.status === 'running') continue;
+    if (job.status === 'running' || job.zombie) continue;
     detachedTurnJobsById.delete(turnId);
     if (detachedTurnJobsBySession.get(job.sessionId) === job) {
       detachedTurnJobsBySession.delete(job.sessionId);
@@ -913,6 +990,10 @@ export const MAX_CONCURRENT_DETACHED_TURNS_PER_OWNER = 2;
  * entry retains its full request (messages/image) on a 512MB box. */
 export const MAX_QUEUED_DETACHED_TURNS = 16;
 export const MAX_QUEUED_DETACHED_TURNS_PER_OWNER = 6;
+/** C04-M1: owner priority is not owner exclusion — owner entries may
+ * fill at most this many of the 16 queue slots, reserving a visitor
+ * lane. Owner priority (jump ahead, executing caps) is unchanged. */
+export const MAX_QUEUED_DETACHED_TURNS_OWNER_TOTAL = 10;
 export const DETACHED_QUEUE_MAX_WAIT_MS = 30 * 60_000;
 let detachedTurnsExecuting = 0;
 const detachedExecutingByOwner = new Map<string, number>();
@@ -938,7 +1019,12 @@ export function detachedAdmissionStatsForTests(): { executing: number; queued: n
 function jobCancelFlagProtected(jobId: string): boolean {
   if (detachedAdmissionQueue.some((e) => e.jobId === jobId)) return true;
   for (const job of detachedTurnJobsById.values()) {
-    if (job.status !== 'running') continue;
+    // C09-L5: a launched job waiting for a turn slot / in identity
+    // resolution has no ActiveTurn yet and is no longer queued — its
+    // detached record still protects the flag. C04-L3: direct
+    // runJobTurn jobs are covered via active records below.
+    if (job.status === 'running' && job.jobId === jobId) return true;
+    if (job.status !== 'running' && !job.zombie) continue;
     const active = getTurnById(job.turnId);
     if (active?.record.jobId === jobId) return true;
   }
@@ -978,6 +1064,7 @@ function pumpDetachedAdmission(): void {
   for (let i = 0; i < detachedAdmissionQueue.length; i++) {
     if (detachedTurnsExecuting >= MAX_CONCURRENT_DETACHED_TURNS) return;
     const entry = detachedAdmissionQueue[i];
+    if (isTurnSessionQuarantined(entry.sessionId)) continue;
     if ((detachedExecutingByOwner.get(entry.ownerKey) ?? 0) >= MAX_CONCURRENT_DETACHED_TURNS_PER_OWNER) continue;
     detachedAdmissionQueue.splice(i, 1);
     i--;
@@ -1002,6 +1089,7 @@ export function startDetachedChatTurn(req: OrchestratedChatRequest, hooks?: { on
     turnId,
     sessionId,
     status: 'running',
+    ...(req.jobId ? { jobId: req.jobId } : {}),
     startedAt,
     promise,
   };
@@ -1099,10 +1187,84 @@ export function startDetachedChatTurn(req: OrchestratedChatRequest, hooks?: { on
       pumpDetachedAdmission();
     };
     let watchdogSettled = false;
+    // C04-M3: durable record at enqueue / refusal. Merges any prior
+    // checkpoint's progress (never overwrites a live other turn or a
+    // foreign owner's record), so queue-full/timeout/shutdown turns
+    // survive a restart: 'running' boot-resumes, 'exhausted' is
+    // explicitly resumable, 'cancelled' stays stopped.
+    const persistQueuedCheckpoint = (status: 'running' | 'exhausted' | 'cancelled', error?: string): void => {
+      void (async (): Promise<void> => {
+        try {
+          if (getTurnById(turnId)) return;
+          const prior = await loadTurnCheckpoint(sessionId).catch(() => null);
+          if (getTurnById(turnId)) return;
+          if (prior && prior.turnId !== turnId && prior.status === 'running' && !prior.queuedCheckpoint) return;
+          if (prior && prior.turnId !== turnId
+            && !ownerMatches(prior.ownerKey, ownerKey)
+            && !(prior.googleSub && req.googleSub && prior.googleSub === req.googleSub)) return;
+          let prompt = req.resumeCheckpoint?.prompt || '';
+          const msgs = Array.isArray(req.messages) ? req.messages : [];
+          for (let i = msgs.length - 1; i >= 0 && !prompt; i--) {
+            const m = msgs[i] as Record<string, unknown> | null;
+            if (!m || typeof m !== 'object') continue;
+            if (typeof m.content === 'string' && m.content.trim()) prompt = m.content;
+            else if (Array.isArray(m.parts)) {
+              const joined = m.parts.map((part) => (part && typeof part === 'object' && typeof (part as Record<string, unknown>).text === 'string' ? String((part as Record<string, unknown>).text) : '')).join('\n');
+              if (joined.trim()) prompt = joined;
+            }
+          }
+          const now = Date.now();
+          const base = prior && prior.turnId !== turnId ? prior : null;
+          const record: PersistedTurnRecord = {
+            turnId,
+            sessionId,
+            ownerKey,
+            googleSub: req.googleSub ?? base?.googleSub ?? null,
+            jobId: req.jobId,
+            mode: req.mode || base?.mode || 'general',
+            prompt: prompt || base?.prompt || '',
+            selectedModel: req.selectedModel ?? base?.selectedModel,
+            preferredProvider: req.preferredProvider ?? base?.preferredProvider,
+            developerPersona: req.developerPersona ?? base?.developerPersona,
+            customSystemInstruction: req.customSystemInstruction ?? base?.customSystemInstruction,
+            outputFormat: req.outputFormat ?? base?.outputFormat,
+            multiAgent: req.multiAgent ?? base?.multiAgent,
+            coderEngine: req.coderEngine ?? base?.coderEngine,
+            origin: req.origin ?? base?.origin,
+            preferOnlyCustomKeys: req.preferOnlyCustomKeys ?? base?.preferOnlyCustomKeys,
+            stickyKeyId: req.stickyKeyId ?? base?.stickyKeyId,
+            freeTier: req.freeTier === true || Boolean(req.freeTierSlotId) || base?.freeTier,
+            useFreeLanes: req.useFreeLanes ?? base?.useFreeLanes,
+            queuedCheckpoint: true,
+            status,
+            startedAt,
+            updatedAt: now,
+            ...(status === 'running' ? {} : { finishedAt: now }),
+            actionSteps: base?.actionSteps ?? [],
+            activityLogs: base?.activityLogs ?? [],
+            actionLog: base?.actionLog ?? null,
+            modifiedFiles: base?.modifiedFiles ?? [],
+            committedText: base?.committedText ?? '',
+            teamStatuses: base?.teamStatuses ?? [],
+            pendingQuestion: base?.pendingQuestion ?? null,
+            failedApis: base?.failedApis ?? [],
+            doneFiles: base?.doneFiles ?? [],
+            pendingFiles: base?.pendingFiles ?? [],
+            failedFiles: base?.failedFiles ?? [],
+            ...(error ? { finalError: error } : {}),
+            ...(base?.checkpoint ? { checkpoint: base.checkpoint } : {}),
+          };
+          await saveTurnCheckpoint(record);
+        } catch { /* durability is best-effort; never fail the turn */ }
+      })();
+    };
     const launch = (counted = true): void => {
       admissionCounted = counted;
       job.queued = false;
       if (detachedAdmissionStopped) {
+        // C04-M3: keep the checkpoint 'running' so boot resume
+        // re-drives this turn after the restart.
+        persistQueuedCheckpoint('running');
         settle('error', 'Server is shutting down — turn not started.');
         releaseAdmissionOnce();
         return;
@@ -1116,6 +1278,16 @@ export function startDetachedChatTurn(req: OrchestratedChatRequest, hooks?: { on
       // B04-M8: launch-time hook (boot resume marks/counts here).
       try { hooks?.onLaunch?.(); } catch { /* hook must not kill the turn */ }
       let watchdog: ReturnType<typeof setInterval> | undefined;
+      // C04-H2/C09-M5: semaphore slot released exactly once — by the
+      // watchdog settlement or the turn's own finally, whichever first.
+      let slotHeld = false;
+      let slotReleased = false;
+      const releaseSlotOnce = (): void => {
+        if (!slotHeld || slotReleased) return;
+        slotReleased = true;
+        releaseTurnSlot();
+      };
+      let releaseQuarantine: (() => void) | null = null;
       void (async (): Promise<void> => {
         const free = (req as { freeTier?: boolean }).freeTier === true
           || Boolean(req.freeTierSlotId) || req.useFreeLanes === true;
@@ -1130,10 +1302,12 @@ export function startDetachedChatTurn(req: OrchestratedChatRequest, hooks?: { on
             settle('cancelled');
             return;
           }
+          persistQueuedCheckpoint('exhausted', 'Server busy: too many concurrent turns. Try again shortly.');
           throw new Error('Server busy: too many concurrent turns. Try again shortly.');
         }
+        slotHeld = true;
         // B04-H2: a watchdog-settled job must never start executing.
-        if (watchdogSettled || settled || isTurnCancelledFor({ sessionId, turnId, jobId: req.jobId })) { releaseTurnSlot(); if (!watchdogSettled) settle('cancelled'); return; }
+        if (watchdogSettled || settled || isTurnCancelledFor({ sessionId, turnId, jobId: req.jobId })) { releaseSlotOnce(); if (!watchdogSettled) settle('cancelled'); return; }
         // A09-H2 watchdog, clock starting at EXECUTION (B04-H2: queue
         // time is not "no progress"). After a cancel with no checkpoint
         // progress for 2 min (or 60 min with no progress at all),
@@ -1146,30 +1320,40 @@ export function startDetachedChatTurn(req: OrchestratedChatRequest, hooks?: { on
           const lastProgress = active?.record.updatedAt ?? executionStartedAt;
           const cancelled = isTurnCancelledFor({ sessionId, turnId, jobId: req.jobId });
           if (cancelled && cancelSeenAt === 0) cancelSeenAt = Date.now();
-          const hungAfterCancel = cancelled && cancelSeenAt > 0
-            && Date.now() - cancelSeenAt >= 120_000 && lastProgress <= cancelSeenAt;
-          const hungNoProgress = Date.now() - lastProgress >= 60 * 60_000;
-          if (hungAfterCancel || hungNoProgress) {
+          const hung = watchdogShouldForceFinalize({
+            nowMs: Date.now(),
+            cancelSeenAtMs: cancelled ? cancelSeenAt : 0,
+            lastProgressMs: lastProgress,
+          });
+          if (hung) {
             if (watchdog) clearInterval(watchdog);
             watchdogSettled = true;
+            job.zombie = true;
+            // C04-H2: quarantine the session until the zombie handle
+            // returns — same-session starts wait, other sessions run.
+            releaseQuarantine = quarantineTurnSession(sessionId);
             // Flag the zombie cancelled so it stops at its next
             // boundary instead of writing on beside a newer turn.
             cancelTurn(sessionId, turnId);
-            void forceFinalizeStuckTurn(sessionId, req.jobId,
-              hungAfterCancel ? 'Turn stopped — force-finalized after hanging past Stop with no progress.' : 'Turn force-finalized after 60 minutes with no progress.',
-              turnId)
-              .catch(() => false)
-              .then(() => {
-                settle(hungAfterCancel ? 'cancelled' : 'error',
-                  hungAfterCancel ? undefined : 'Turn force-finalized after 60 minutes with no progress.');
-                releaseAdmissionOnce();
-              });
+            // C09-M5: race force-finalize — a hung finalize must not
+            // leak admission/slot (watchdog interval already cleared).
+            void Promise.race([
+              forceFinalizeStuckTurn(sessionId, req.jobId,
+                hung === 'hung-after-cancel' ? 'Turn stopped — force-finalized after hanging past Stop with no progress.' : 'Turn force-finalized after 60 minutes with no progress.',
+                turnId).catch(() => false),
+              new Promise<boolean>((r) => { const t = setTimeout(() => r(false), 10_000); t.unref?.(); }),
+            ]).then(() => {
+              settle(hung === 'hung-after-cancel' ? 'cancelled' : 'error',
+                hung === 'hung-after-cancel' ? undefined : 'Turn force-finalized after 60 minutes with no progress.');
+              releaseAdmissionOnce();
+              releaseSlotOnce();
+            });
           }
         }, 30_000);
         watchdog.unref();
         try {
           await handleOrchestratedChat({ ...req, turnId, turnSlotHeld: true }, headlessRes);
-        } finally { releaseTurnSlot(); }
+        } finally { releaseSlotOnce(); }
       })().then(
     async () => {
       if (watchdogSettled) return;
@@ -1198,20 +1382,27 @@ export function startDetachedChatTurn(req: OrchestratedChatRequest, hooks?: { on
       ).finally(() => {
         if (watchdog) clearInterval(watchdog);
         releaseAdmissionOnce();
+        // Zombie handle returned: unmark + lift the session quarantine.
+        job.zombie = false;
+        releaseQuarantine?.();
+        releaseQuarantine = null;
       });
     };
     if (isTurnCancelledFor({ sessionId, turnId, jobId: req.jobId })) {
       settle('cancelled');
     } else if (detachedAdmissionStopped) {
+      persistQueuedCheckpoint('running');
       settle('error', 'Server is shutting down — turn not started.');
-    } else if (detachedAdmissionQueue.length >= (isOwnerKey(ownerKey)
-        ? MAX_QUEUED_DETACHED_TURNS + 4
-        : MAX_QUEUED_DETACHED_TURNS - 2) // Pass3 C28-M6 owner reserve
+    } else if ((isOwnerKey(ownerKey)
+        ? detachedAdmissionQueue.length >= MAX_QUEUED_DETACHED_TURNS + 4 // Pass3 C28-M6 owner reserve
+          || detachedAdmissionQueue.filter((e) => e.owner).length >= MAX_QUEUED_DETACHED_TURNS_OWNER_TOTAL // C04-M1
+        : detachedAdmissionQueue.length >= MAX_QUEUED_DETACHED_TURNS - 2)
       || (!isOwnerKey(ownerKey)
         && detachedAdmissionQueue.filter((e) => e.ownerKey === ownerKey).length >= MAX_QUEUED_DETACHED_TURNS_PER_OWNER)) {
       // B04-H3: bounded queue — excess settles honestly as busy
-      // instead of retaining unbounded requests. Owner queueing is
-      // exempt from the per-owner cap (owner priority unchanged).
+      // instead of retaining unbounded requests. C04-M1: owner entries
+      // are capped at 10 of 16 so a visitor lane always remains.
+      persistQueuedCheckpoint('exhausted', 'Server busy: too many queued turns. Please try again shortly.');
       settle('error', 'Server busy: too many queued turns. Please try again shortly.');
     } else {
       job.queued = true;
@@ -1220,7 +1411,12 @@ export function startDetachedChatTurn(req: OrchestratedChatRequest, hooks?: { on
         ownerKey, owner, turnId, sessionId, jobId: req.jobId,
         enqueuedAt: Date.now(), launch,
         settleQueued: (status, error) => {
-          if (status === 'cancelled') clearTurnCancellationForFinishedTurn(sessionId, turnId, req.jobId);
+          if (status === 'cancelled') {
+            clearTurnCancellationForFinishedTurn(sessionId, turnId, req.jobId);
+            persistQueuedCheckpoint('cancelled');
+          } else {
+            persistQueuedCheckpoint('exhausted', error);
+          }
           settle(status, error);
         },
       };
@@ -1237,6 +1433,8 @@ export function startDetachedChatTurn(req: OrchestratedChatRequest, hooks?: { on
       } else {
         detachedAdmissionQueue.push(entry);
       }
+      // C04-M3: durable queued record before any launch attempt.
+      persistQueuedCheckpoint('running');
       pumpDetachedAdmission();
     }
   }
@@ -3840,6 +4038,31 @@ export function parallelBuildSummaryNote(
   return `${base} Planned but never assigned to a coder: ${lines.join('; ')}.`;
 }
 
+/** C04-M7: per-tool dispatch timeout. Generous (browse polls run
+ * 10 min, deploys ~5 min + push) but bounded — one hung tool can no
+ * longer hold the semaphore slot until the 60-min watchdog. On
+ * timeout dispatch settles with an error and the turn is marked
+ * zombie-tool (the tool itself may continue in the background). */
+export const TOOL_DISPATCH_TIMEOUT_MS = 15 * 60_000;
+export const MAX_TOOL_CALLS_PER_BATCH = 16;
+export async function raceToolDispatch<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+): Promise<{ timedOut: false; value: T } | { timedOut: true }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise.then((value) => ({ timedOut: false as const, value })),
+      new Promise<{ timedOut: true }>((resolve) => {
+        timer = setTimeout(() => resolve({ timedOut: true }), timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export async function executeToolWithLiveEvents(
   callName: string,
   callArgs: unknown,
@@ -3907,14 +4130,25 @@ export async function executeToolWithLiveEvents(
   // MCP tools (mcp_<server>_<tool>) run through the MCP client, not
   // executeServerTool — this is the single dispatch point for both
   // agent loops (OpenAI-compatible + Gemini).
-  const rawToolResult: unknown = isMcpToolName(callName)
-    ? await executeMcpTool(callName, argsObj, execCtx)
-    : await executeServerTool(
+  const toolPromise: Promise<unknown> = isMcpToolName(callName)
+    ? executeMcpTool(callName, argsObj, execCtx)
+    : executeServerTool(
       callName,
       argsObj,
       (action) => { sendEvent({ type: "action", action }); },
       execCtx
     );
+  const raced = await raceToolDispatch(toolPromise, TOOL_DISPATCH_TIMEOUT_MS);
+  let rawToolResult: unknown;
+  if (raced.timedOut) {
+    // C04-M7: settle dispatch accounting; mark the turn zombie-tool.
+    execCtx.zombieTool = callName;
+    console.error(`[tool-dispatch] Tool ${callName} timed out after ${String(TOOL_DISPATCH_TIMEOUT_MS / 1000)}s — dispatch settled, tool may still be running (zombie).`);
+    void toolPromise.catch(() => undefined);
+    rawToolResult = { error: `Tool '${callName}' timed out after ${String(Math.round(TOOL_DISPATCH_TIMEOUT_MS / 60000))} minutes and was abandoned — it may still be running in the background, so verify state before retrying.`, timedOut: true, zombie: true };
+  } else {
+    rawToolResult = raced.value;
+  }
   let toolResult: Record<string, unknown> = isRecord(rawToolResult)
     ? rawToolResult
     : typeof rawToolResult === 'string'
@@ -4319,6 +4553,9 @@ interface PendingQuestionEntry {
   /** Owner key of the pairing whose turn asked the question (S01 M-4,
    * R1): the answer route 403s any other pairing. */
   ownerKey: string;
+  /** C04-L5: verified uid of the asking account — the same account
+   * on a new pairing may answer its own question. */
+  googleSub?: string | null;
   /** A20-M20: session/job the question belongs to, so a cancel of that
    * turn wakes it (foreign-session cancels must not). */
   sessionId?: string;
@@ -4379,6 +4616,9 @@ export function registerPendingQuestionForTest(
  * without resolving (and therefore without consuming) the question. */
 export function pendingQuestionOwner(questionId: string): string | null {
   return pendingQuestionResolvers.get(questionId)?.ownerKey ?? null;
+}
+export function pendingQuestionGoogleSub(questionId: string): string | null {
+  return pendingQuestionResolvers.get(questionId)?.googleSub ?? null;
 }
 
 export function resolvePendingQuestion(
@@ -4826,6 +5066,49 @@ export function elideExecutedWriteArgs(messages: OpenAIMessage[]): void {
       m.content = `${m.content.slice(0, 500)}\n…[executed write tool-call elided from history (${String(m.content.length)} chars); the file is on disk]`;
     }
   }
+}
+
+/** C04-L1: Gemini mirror of elideExecutedWriteArgs — elide executed
+ * write-tool argument bodies from Gemini Content history (functionCall
+ * parts + tool-call-shaped text) so long turns do not retain/resend
+ * every file body. Exported for tests. */
+export function elideGeminiWriteArgs(contents: unknown): void {
+  if (!Array.isArray(contents)) return;
+  const WRITE_TOOLS = new Set(['write_to_file', 'fileWrite', 'replace_file_content', 'fileEdit', 'multi_replace_file_content']);
+  for (const content of contents) {
+    if (!isRecord(content) || !Array.isArray(content.parts)) continue;
+    for (const part of content.parts) {
+      if (!isRecord(part)) continue;
+      const fc = isRecord(part.functionCall) ? part.functionCall : null;
+      if (fc && typeof fc.name === 'string' && WRITE_TOOLS.has(fc.name) && isRecord(fc.args)) {
+        const serialized = JSON.stringify(fc.args);
+        if (serialized.length > 500) {
+          const target = String(fc.args.TargetFile ?? fc.args.filePath ?? fc.args.path ?? '');
+          fc.args = {
+            _elided: true,
+            ...(target ? { TargetFile: target } : {}),
+            _note: `Executed write arguments elided from history (${String(serialized.length)} chars); the file is on disk and the following tool result records the outcome.`,
+          };
+        }
+      }
+      if (typeof part.text === 'string' && part.text.length > 4000
+        && /write_to_file|replace_file_content/.test(part.text)
+        && (/\"(?:name|tool)\"\s*:\s*\"(?:write_to_file|replace_file_content)\"/.test(part.text)
+          || part.text.includes('<tool_call>')
+          || /```[\s\S]{2000,}```/.test(part.text))) {
+        part.text = `${part.text.slice(0, 500)}\n…[executed write tool-call elided from history (${String(part.text.length)} chars); the file is on disk]`;
+      }
+    }
+  }
+}
+/** Elide the SDK chat's internal history in place (runtime property;
+ * getHistory() deep-copies, so it cannot be used for this). Guarded:
+ * any shape mismatch is a no-op. */
+function elideGeminiChatHistory(chat: unknown): void {
+  try {
+    const history = (chat as { history?: unknown } | null)?.history;
+    elideGeminiWriteArgs(history);
+  } catch { /* elision is best-effort */ }
 }
 
 export function openAiTailForCheckpoint(messages: readonly OpenAIMessage[]): PersistedOpenAIMessageSummary[] {
@@ -8320,6 +8603,17 @@ The server will execute it immediately and send back the result so you can conti
         content: roundText || null,
         tool_calls: nativeCalls,
       });
+      // C04-M7: per-batch cap — excess calls are answered as errors,
+      // never executed.
+      if (nativeCalls.length > MAX_TOOL_CALLS_PER_BATCH) {
+        for (const excess of nativeCalls.splice(MAX_TOOL_CALLS_PER_BATCH)) {
+          openAiMessages.push({
+            role: 'tool',
+            tool_call_id: excess.id,
+            content: JSON.stringify({ error: `Tool batch cap (${String(MAX_TOOL_CALLS_PER_BATCH)}) exceeded — call not executed. Re-issue it in the next round if still needed.` }),
+          });
+        }
+      }
 
       // R1 M1: identical calls twice in one batch execute once — a
       // duplicate is answered with the first call's result (Qwen's
@@ -8372,7 +8666,18 @@ The server will execute it immediately and send back the result so you can conti
         const tc = nativeCalls[nativeCallIdx];
         // A20-M20: Stop ends the batch — a later call in the same batch
         // must not run after the user stopped the turn.
-        if (isTurnCancelledFor(execCtx)) break;
+        // C04-M7: answer every unexecuted call with a synthetic
+        // cancelled result so the checkpoint tail never dangles.
+        if (isTurnCancelledFor(execCtx)) {
+          for (let rest = nativeCallIdx; rest < nativeCalls.length; rest++) {
+            openAiMessages.push({
+              role: 'tool',
+              tool_call_id: nativeCalls[rest].id,
+              content: JSON.stringify({ error: 'Turn stopped — tool call not executed.', cancelled: true }),
+            });
+          }
+          break;
+        }
         let parsedArgs: Record<string, unknown> = {};
         try {
           const rawParsed: unknown = tc.function.arguments ? JSON.parse(tc.function.arguments) : {};
@@ -8486,6 +8791,11 @@ The server will execute it immediately and send back the result so you can conti
         content: roundText,
       });
       const resultSummaries: Array<{ tool: string; result: unknown }> = [];
+      if (textParsedCalls.length > MAX_TOOL_CALLS_PER_BATCH) {
+        for (const excess of textParsedCalls.splice(MAX_TOOL_CALLS_PER_BATCH)) {
+          resultSummaries.push({ tool: excess.name, result: { error: `Tool batch cap (${String(MAX_TOOL_CALLS_PER_BATCH)}) exceeded — call not executed.` } });
+        }
+      }
       // R1 M1: identical calls twice in one batch execute once — a
       // duplicate is answered with the first call's result (see the
       // native-calls branch above).
@@ -8526,7 +8836,12 @@ The server will execute it immediately and send back the result so you can conti
       for (let textCallIdx = 0; textCallIdx < textParsedCalls.length; textCallIdx++) {
         const tc = textParsedCalls[textCallIdx];
         // A20-M20: Stop ends the batch (see the native branch above).
-        if (isTurnCancelledFor(execCtx)) break;
+        if (isTurnCancelledFor(execCtx)) {
+          for (let rest = textCallIdx; rest < textParsedCalls.length; rest++) {
+            resultSummaries.push({ tool: textParsedCalls[rest].name, result: { error: 'Turn stopped — tool call not executed.', cancelled: true } });
+          }
+          break;
+        }
         // A duplicate of an earlier call in this batch: answer it with
         // the first call's result instead of executing it again — unless
         // it is a read of a file mutated after that first call (R2 N3).
@@ -9032,6 +9347,7 @@ export async function runGeminiAgentLoop(
   // MCP tools for this turn (lazy start; [] when signed out / none
   // enabled / all down — never throws).
   const mcpToolsForTurn = allowTools ? await getMcpTools(execCtx) : [];
+  elideGeminiWriteArgs(history);
   const chat = client.chats.create({
     model: targetModel,
     config: {
@@ -9690,6 +10006,15 @@ export async function runGeminiAgentLoop(
       // in order, and a plan step counts only on a successful, non-empty
       // result (isRealPlanResult).
       const validResponses: Part[] = [];
+      if (functionCalls.length > MAX_TOOL_CALLS_PER_BATCH) {
+        for (const excess of functionCalls.splice(MAX_TOOL_CALLS_PER_BATCH)) {
+          if (!excess.name) continue;
+          const excessFr = new FunctionResponse();
+          excessFr.name = excess.name;
+          excessFr.response = { output: JSON.stringify({ error: `Tool batch cap (${String(MAX_TOOL_CALLS_PER_BATCH)}) exceeded — call not executed.` }) };
+          validResponses.push({ functionResponse: excessFr });
+        }
+      }
       // R1 M1: identical calls twice in one batch execute once — a
       // duplicate is answered with the first call's result (Qwen's
       // duplicate rule), never re-executed. (Nameless calls are skipped
@@ -9736,7 +10061,17 @@ export async function runGeminiAgentLoop(
         const call = functionCalls[geminiCallIdx];
         // A20-M20: Stop ends the batch — a later call in the same batch
         // must not run after the user stopped the turn.
-        if (isTurnCancelledFor(execCtx)) break;
+        if (isTurnCancelledFor(execCtx)) {
+          for (let rest = geminiCallIdx; rest < functionCalls.length; rest++) {
+            const restCall = functionCalls[rest];
+            if (!restCall.name) continue;
+            const cancelFr = new FunctionResponse();
+            cancelFr.name = restCall.name;
+            cancelFr.response = { output: JSON.stringify({ error: 'Turn stopped — tool call not executed.', cancelled: true }) };
+            validResponses.push({ functionResponse: cancelFr });
+          }
+          break;
+        }
         if (!call.name) continue;
         // A duplicate of an earlier call in this batch: answer it with
         // the first call's result instead of executing it again — unless
@@ -9830,6 +10165,7 @@ export async function runGeminiAgentLoop(
         geminiResults.set(call, okOutput);
         validResponses.push({ functionResponse: okFr });
       }
+      elideGeminiChatHistory(chat);
       if (validResponses.length === 0) break;
       // R2 F-02: a repair brief rides WITH the tool results (a text
       // part after the functionResponse parts) — overwriting nextPayload
@@ -9875,6 +10211,11 @@ export async function runGeminiAgentLoop(
     if (textParsedCalls.length > 0) {
       calledAnyTool = true;
       const results: Array<{ tool: string; result: unknown }> = [];
+      if (textParsedCalls.length > MAX_TOOL_CALLS_PER_BATCH) {
+        for (const excess of textParsedCalls.splice(MAX_TOOL_CALLS_PER_BATCH)) {
+          results.push({ tool: excess.name, result: { error: `Tool batch cap (${String(MAX_TOOL_CALLS_PER_BATCH)}) exceeded — call not executed.` } });
+        }
+      }
       // R1 M1: identical calls twice in one batch execute once — a
       // duplicate is answered with the first call's result (see the
       // functionCalls branch above).
@@ -9915,7 +10256,12 @@ export async function runGeminiAgentLoop(
       for (let geminiTextCallIdx = 0; geminiTextCallIdx < textParsedCalls.length; geminiTextCallIdx++) {
         const tc = textParsedCalls[geminiTextCallIdx];
         // A20-M20: Stop ends the batch (see the functionCalls branch).
-        if (isTurnCancelledFor(execCtx)) break;
+        if (isTurnCancelledFor(execCtx)) {
+          for (let rest = geminiTextCallIdx; rest < textParsedCalls.length; rest++) {
+            results.push({ tool: textParsedCalls[rest].name, result: { error: 'Turn stopped — tool call not executed.', cancelled: true } });
+          }
+          break;
+        }
         // A duplicate of an earlier call in this batch: answer it with
         // the first call's result instead of executing it again — unless
         // it is a read of a file mutated after that first call (R2 N3).
@@ -10450,6 +10796,9 @@ export interface OrchestratedChatRequest {
   freeTierIsBuild?: boolean;
   /** Internal: detached launcher already holds a global turn slot. */
   turnSlotHeld?: boolean;
+  /** C04-H1: nesting depth of a slot-inheriting sub-turn (repo-work
+   * coder). Inheritance is refused past MAX_TURN_SLOT_INHERIT_DEPTH. */
+  turnSlotDepth?: number;
   /** Raw Firebase ID token for this turn, set server-side from the
    * chat request's Authorization: Bearer header — never accepted from
    * the chat body/query. The turn's uid is resolved from this token
@@ -11089,8 +11438,20 @@ function buildRepoWorkStepDeps(params: RepoWorkStepDepsParams): RepoWorkFlowDeps
             googleSub: ctx.googleSub,
             mode: 'coding',
             multiAgent: true,
+            // C04-H1: inherit the parent turn's semaphore slot — the
+            // parent holds one and blocks on this sub-turn, so
+            // re-acquiring deadlocks deterministically at cap.
+            turnSlotHeld: true,
+            turnSlotDepth: 1,
           },
         );
+        // C04-H1: on timeout the coder may still be writing the
+        // import dir — cancel it and await actual settlement before
+        // snapshot/verify/publish, never publish beside a zombie.
+        if (sub.stillRunning) {
+          cancelTurn(ctx.importSessionId);
+          await sub.stillRunning;
+        }
       } finally {
         if (cancelPoll) clearInterval(cancelPoll);
         releaseImportUse();
@@ -11257,19 +11618,25 @@ export async function handleOrchestratedChat(
   // (jobs/voice used to bypass it, so real concurrency exceeded the
   // 512MB budget). The detached launcher already holds a slot and
   // passes turnSlotHeld to avoid double-acquiring.
+  // C04-M8: fail-closed preliminary identity — unverified uid / admin
+  // flag are never visible to consumers during identity resolution.
   const preliminaryIdentity = {
     ownerKey: (req.resumeFromRestart && req.resumeCheckpoint?.ownerKey)
       ? req.resumeCheckpoint.ownerKey
       : ownerKeyForPairing(req.pairingId ?? null),
-    googleSub: req.googleSub ?? null,
-    isOwnerOrAdmin: isOwnerPairing(req.pairingId ?? null),
+    googleSub: null,
+    isOwnerOrAdmin: false,
   };
   return runWithTurnIdentity(preliminaryIdentity, async () => {
-    if (req.turnSlotHeld) return handleOrchestratedChatInner(req, res);
+    if (shouldInheritTurnSlot(req)) return handleOrchestratedChatInner(req, res);
     const free = req.freeTier === true || Boolean(req.freeTierSlotId) || req.useFreeLanes === true;
-    const acquired = await acquireTurnSlot(free, () => isTurnCancelledFor({
-      sessionId: req.sessionId, turnId: req.turnId ?? req.resumeCheckpoint?.turnId, jobId: req.jobId,
-    }));
+    // C04-M1: direct entries (owner job/voice) rank as owner too.
+    const acquired = await acquireTurnSlot(free, {
+      owner: isOwnerPairing(req.pairingId ?? null),
+      isCancelled: () => isTurnCancelledFor({
+        sessionId: req.sessionId, turnId: req.turnId ?? req.resumeCheckpoint?.turnId, jobId: req.jobId,
+      }),
+    });
     if (!acquired) {
       if (isTurnCancelledFor({ sessionId: req.sessionId, turnId: req.turnId, jobId: req.jobId })) {
         throw new Error('Turn cancelled before it started.');
@@ -11346,8 +11713,11 @@ async function handleOrchestratedChatInner(
   let priorCheckpointAtEntry: PersistedTurnRecord | null = null;
   let turnGoogleSub: Awaited<ReturnType<typeof resolveTurnGoogleSub>>;
   try {
+    // C04-M5: load by effectiveSessionId — a no-session turn runs
+    // under the deterministic default/visitor session and must see
+    // (and owner-check) that session's prior checkpoint.
     priorCheckpointAtEntry = req.resumeCheckpoint
-      ?? (sessionId ? await loadTurnCheckpoint(sessionId).catch(() => null) : null);
+      ?? await loadTurnCheckpoint(effectiveSessionId).catch(() => null);
     turnGoogleSub = await resolveTurnGoogleSub(req);
   } catch (err) {
     // A04-H1: identity failure before finishTurn exists must not leak
@@ -11369,6 +11739,7 @@ async function handleOrchestratedChatInner(
   // quota) is deferred to first actual free-model use below
   // (admitFreeTierOnce) so direct commands / cache hits / refused
   // turns never burn a visitor's daily budget, and isBuild is known.
+  let turnIsAdmin = false;
   let freeTierCandidate = false;
   let freeTierTurn = false; // admitted + synthetic keys injected (task path)
   let freeTierAdmitted = false;
@@ -11456,7 +11827,7 @@ async function handleOrchestratedChatInner(
   let freeHeartbeat: ReturnType<typeof setInterval> | null = null;
   const ensureFreeHeartbeat = (): void => {
     if (freeHeartbeat) return;
-    freeHeartbeat = setInterval(() => { if (freeTierSlotId) touchFreeSlot(freeTierSlotId); if (req.freeTierSlotId) touchFreeSlot(req.freeTierSlotId); }, 30_000);
+    freeHeartbeat = setInterval(() => { if (freeTierSlotId) touchFreeSlot(freeTierSlotId); }, 30_000);
     freeHeartbeat.unref?.();
   };
   const stopFreeHeartbeat = (): void => {
@@ -11486,7 +11857,9 @@ async function handleOrchestratedChatInner(
     stopFreeHeartbeat();
     if (freeTierSlotId) {
       try { releaseFreeSlot(freeTierSlotId); } catch { /* idempotent */ }
+      freeTierSlotId = null;
     }
+    req.freeTierSlotId = undefined;
   };
   if (isFreeTierConfigured() && freeTierEnabled()) {
     const clientKeys = reqUserKeys || reqKeys || [];
@@ -11564,6 +11937,7 @@ async function handleOrchestratedChatInner(
           poolReadFailed = true; // fail closed, normal path errors honestly
         }
       }
+      turnIsAdmin = isAdmin;
       freeTierCandidate = evaluateFreeTierEligibility({
         configured: true,
         pairingId: req.pairingId ?? null,
@@ -11578,11 +11952,19 @@ async function handleOrchestratedChatInner(
       }).eligible;
     }
   }
+  // C04-M8: resolved admin flag joins the identity (replace, not mutate).
+  if (turnIsAdmin) {
+    updateTurnIdentity({ ownerKey: turnOwnerKey, googleSub: turnGoogleSub, isOwnerOrAdmin: true });
+  }
   if (!freeTierCandidate && !req.freeTierSlotId) stopFreeHeartbeat();
   if (req.freeTierSlotId && !freeTierCandidate) {
     // Route admitted but orchestrator eligibility differs: release
     // the slot immediately instead of holding it during an own-key turn.
+    // C04-L2: clear the field so the heartbeat can never touch a
+    // released (potentially reused) slot id again.
     try { releaseFreeSlot(req.freeTierSlotId); } catch { /* idempotent */ }
+    req.freeTierSlotId = undefined;
+    stopFreeHeartbeat();
   }
   const messages = Array.isArray(rawMessages) ? rawMessages : [];
   const promptFallback = req.resumeCheckpoint?.prompt || '';
@@ -11613,6 +11995,14 @@ async function handleOrchestratedChatInner(
     throw new Error('This chat belongs to another browser or account — sign in with that account or start a new chat.');
   }
 
+  // C04-H2/C04-M6: a quarantined session's zombie may still write —
+  // direct starts refuse as already-running (job pump re-queues;
+  // detached starts queue in admission instead of reaching here).
+  if (isTurnSessionQuarantined(effectiveSessionId) && !req.turnSlotHeld) {
+    stopFreeHeartbeat();
+    releaseImportUse?.();
+    throw new Error('A turn is already running for this session (previous turn is still settling); wait for it to finish or stop it before starting another.');
+  }
   let activeTurn: ActiveTurn;
   try {
     activeTurn = createActiveTurn({
@@ -11631,6 +12021,8 @@ async function handleOrchestratedChatInner(
     origin: req.origin,
     preferOnlyCustomKeys,
     stickyKeyId: reqStickyKeyId,
+    freeTier: req.freeTier === true || Boolean(req.freeTierSlotId) || freeTierCandidate,
+    useFreeLanes: req.useFreeLanes,
     turnId: req.turnId ?? req.resumeCheckpoint?.turnId,
     initialFailedApis: req.resumeCheckpoint?.failedApis,
     initialModifiedFiles: req.resumeCheckpoint?.modifiedFiles,
@@ -12266,27 +12658,23 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
   // Load any saved incomplete checkpoint for this session (post-restart recovery
   // or follow-up prompt after previous API exhaustion).
   const loadedSavedCheckpoint = priorCheckpointAtEntry
-    && (req.resumeCheckpoint || priorCheckpointAtEntry.turnId !== turnId)
+    && (req.resumeCheckpoint || priorCheckpointAtEntry.turnId !== turnId || priorCheckpointAtEntry.queuedCheckpoint)
     ? priorCheckpointAtEntry
     : null;
+  // C04-H3: same predicate as the pre-create owner gate — a verified
+  // same-account checkpoint on a new pairing resumes instead of
+  // being silently overwritten.
   const validPriorCheckpoint = loadedSavedCheckpoint &&
-    ownerMatches(loadedSavedCheckpoint.ownerKey, turnOwnerKey) &&
-    (loadedSavedCheckpoint.status === 'running' || loadedSavedCheckpoint.status === 'exhausted' || loadedSavedCheckpoint.status === 'error')
+    checkpointResumeEligible(loadedSavedCheckpoint, turnOwnerKey, turnGoogleSub)
       ? loadedSavedCheckpoint
       : null;
-  // B04-M1: status alone is not progress — an empty failed checkpoint
-  // (no files/plan/rounds) must not poison the next unrelated turn
-  // into a "resume". Restart resumes of the same turn always count.
-  const priorCheckpointHasProgress = Boolean(validPriorCheckpoint && (
-    (validPriorCheckpoint.pendingFiles?.length ?? 0) > 0 ||
-    (validPriorCheckpoint.doneFiles?.length ?? 0) > 0 ||
-    (validPriorCheckpoint.failedFiles?.length ?? 0) > 0 ||
-    (validPriorCheckpoint.checkpoint?.mutatedFiles?.length ?? 0) > 0 ||
-    (validPriorCheckpoint.checkpoint?.roundsCompleted ?? 0) > 0 ||
-    validPriorCheckpoint.checkpoint?.planCompleted === true ||
-    validPriorCheckpoint.checkpoint?.calledAnyTool === true ||
-    Boolean(validPriorCheckpoint.committedText)
-  ));
+  // B04-M1 + C04-M5: fresh-turn resume requires file/pending/plan
+  // progress — rounds/text/tool-call alone (one errored model round,
+  // no files) must not turn the next unrelated prompt into a resume.
+  // Restart resume (resumeFromRestart) still counts any progress via
+  // hasIncompleteCheckpoint below.
+  const priorCheckpointHasProgress = Boolean(validPriorCheckpoint
+    && checkpointHasFileProgress(validPriorCheckpoint));
   const hasIncompleteCheckpoint = Boolean(
     validPriorCheckpoint && (req.resumeFromRestart || priorCheckpointHasProgress)
   );
@@ -13525,7 +13913,8 @@ When modifying or adding features to the current session app, FIRST inspect the 
                   resolve({ answers: {}, skipped: true, notes: 'Timed out waiting for response.' });
                 }
               }, 120000);
-              pendingQuestionResolvers.set(questionId, { resolve, timer, ownerKey: ownerKeyForPairing(req.pairingId ?? null), sessionId, jobId: req.jobId });
+              timer.unref?.();
+              pendingQuestionResolvers.set(questionId, { resolve, timer, ownerKey: ownerKeyForPairing(req.pairingId ?? null), googleSub: turnGoogleSub ?? null, sessionId, jobId: req.jobId });
               // Note: page reload/disconnect must NOT auto-skip ask_question;
               // the modal re-hydrates when the client re-attaches, and
               // explicit Stop / Take over cancels via cancelPendingQuestions.
@@ -14634,6 +15023,23 @@ When modifying or adding features to the current session app, FIRST inspect the 
  * server restart. Turns belonging to active background jobs (`jobs.ts`) are
  * skipped here because `startJobWorker()` re-queues and drives them.
  */
+/** C04-M2: per-boot resume cap + delayed re-sweep for the excess. */
+export const MAX_BOOT_RESUME_PER_SWEEP = 20;
+let resumeSweepTimer: ReturnType<typeof setTimeout> | null = null;
+let resumeSweepRunning = false;
+function scheduleResumeSweep(): void {
+  if (resumeSweepTimer) return;
+  resumeSweepTimer = setTimeout(() => {
+    resumeSweepTimer = null;
+    if (resumeSweepRunning) { scheduleResumeSweep(); return; }
+    resumeSweepRunning = true;
+    void resumeInterruptedChatTurns()
+      .catch(() => 0)
+      .finally(() => { resumeSweepRunning = false; });
+  }, 5 * 60_000);
+  resumeSweepTimer.unref?.();
+}
+
 export async function resumeInterruptedChatTurns(): Promise<number> {
   // R2-P3-S07-H3: background work fails closed on an unsettled
   // pairing hydrate — the bounded ensure used to time out / cool
@@ -14743,15 +15149,31 @@ export async function resumeInterruptedChatTurns(): Promise<number> {
     }
     toResume.push(cp);
   }
+  // C04-M2: cap per sweep (oldest first — the lister sorts oldest
+  // first); the excess is re-swept in 5 minutes instead of waiting
+  // for the next boot.
+  if (toResume.length > MAX_BOOT_RESUME_PER_SWEEP) {
+    console.log(`[turnState] ${String(toResume.length)} interrupted turns — resuming ${String(MAX_BOOT_RESUME_PER_SWEEP)} now, re-sweeping the rest shortly.`);
+    toResume.length = MAX_BOOT_RESUME_PER_SWEEP;
+    scheduleResumeSweep();
+  }
   // A04-H2/A09-H1: launch through the detached registry's admission
   // queue (global + per-owner caps) instead of fire-and-forgetting
-  // every interrupted turn at once; uid revalidation runs in
-  // parallel so starts are not serialised behind Admin-SDK checks.
-  // Count only turns actually registered.
-  const googleSubs = await Promise.all(toResume.map((cp) => resolveCheckpointedUid(cp).catch(() => null)));
+  // every interrupted turn at once; uid revalidation runs with
+  // bounded concurrency (C04-M2) so a mass resume cannot stampede
+  // the Admin SDK / Firestore.
+  const googleSubs: Array<string | null> = new Array(toResume.length).fill(null);
+  let uidCursor = 0;
+  await Promise.all(Array.from({ length: Math.min(4, toResume.length) }, async () => {
+    while (uidCursor < toResume.length) {
+      const idx = uidCursor++;
+      googleSubs[idx] = await resolveCheckpointedUid(toResume[idx]).catch(() => null);
+    }
+  }));
   for (let i = 0; i < toResume.length; i++) {
     const cp = toResume[i];
     console.log(`[turnState] Resuming interrupted turn ${cp.turnId} for session ${cp.sessionId}`);
+    let launched = false;
     const job = startDetachedChatTurn({
       messages: [{ role: 'user', parts: [{ text: cp.prompt || 'Continue from saved checkpoint.' }] }],
       sessionId: cp.sessionId,
@@ -14770,18 +15192,22 @@ export async function resumeInterruptedChatTurns(): Promise<number> {
       preferOnlyCustomKeys: cp.preferOnlyCustomKeys,
       stickyKeyId: cp.stickyKeyId,
       jobId: cp.jobId,
+      // C04-M1: checkpointed free eligibility ranks the resume as
+      // free (no slot id is persisted or reused).
+      freeTier: cp.freeTier,
+      useFreeLanes: cp.useFreeLanes,
       resumeCheckpoint: cp,
       resumeFromRestart: true,
     }, {
       // B04-M8: mark resume-started at launch, not enqueue — a resume
       // cancelled/settled in queue must not suppress checkpoint reads.
-      onLaunch: () => markSessionResumeStarted(cp.sessionId),
+      // C04-M2: count only actual launches.
+      onLaunch: () => { launched = true; resumed++; markSessionResumeStarted(cp.sessionId); },
     });
-    // Count only accepted resumes (queued or launched), not ones the
-    // bounded admission queue refused as busy.
-    if (job.status === 'running') resumed++;
+    if (job.status !== 'running') scheduleResumeSweep();
     void job.promise.finally(() => {
-      markSessionResumeFinished(cp.sessionId);
+      // C04-M2: never mark finished a resume that never launched.
+      if (launched) markSessionResumeFinished(cp.sessionId);
     });
   }
   return resumed;

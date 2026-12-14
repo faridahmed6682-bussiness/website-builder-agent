@@ -68,10 +68,17 @@ export async function flushBrowseJobsToCloud(timeoutMs = 5000): Promise<MirrorFl
   await saveBrowseJobsChain.catch(() => undefined);
   return browseJobsSaver.flush(timeoutMs);
 }
+// C09-L4: an unsettled boot hydrate retries lazily on first access
+// (cooldown-bounded, deduped) instead of leaving cloud durability
+// gated off for the whole boot.
+let browseHydrateSettled = false;
+let browseHydrateInFlight: Promise<void> | null = null;
+let browseHydrateLastAttemptMs = 0;
 export async function hydrateBrowseJobsFromCloud(): Promise<{ settled: boolean; fromCloud: boolean }> {
-  if (!browseJobsMirror) return { settled: true, fromCloud: false };
+  if (!browseJobsMirror) { browseHydrateSettled = true; return { settled: true, fromCloud: false }; }
   let cloud: { updatedAtMs: number; data: Record<string, BrowseJobRecord> } | null;
   try { cloud = await browseJobsMirror.load(); } catch { return { settled: false, fromCloud: false }; }
+  browseHydrateSettled = true;
   await loadBrowseJobs();
   if (!cloud) return { settled: true, fromCloud: false };
   for (const [id, rec] of Object.entries(cloud.data)) {
@@ -81,6 +88,16 @@ export async function hydrateBrowseJobsFromCloud(): Promise<{ settled: boolean; 
   pruneBrowseJobs();
   await saveBrowseJobs();
   return { settled: true, fromCloud: true };
+}
+async function ensureBrowseJobsHydrated(): Promise<void> {
+  if (browseHydrateSettled || !browseJobsMirror) return;
+  if (browseHydrateInFlight) return browseHydrateInFlight;
+  if (Date.now() - browseHydrateLastAttemptMs < 30_000) return;
+  browseHydrateLastAttemptMs = Date.now();
+  browseHydrateInFlight = hydrateBrowseJobsFromCloud()
+    .then(() => undefined, () => undefined)
+    .finally(() => { browseHydrateInFlight = null; });
+  return browseHydrateInFlight;
 }
 /** A09-L1: cap/validate one stored record (disk or cloud). */
 /** Pass2 B07-L3: ONE id/pairing validator at record, disk load,
@@ -210,13 +227,13 @@ let saveBrowseJobsChain: Promise<void> = Promise.resolve();
 /** Atomic save (tmp file + rename, like jobs.ts). Best-effort: a save
  * failure is logged, never thrown — the job already runs on the
  * worker, and a failed tool call would not help the caller. */
-async function saveBrowseJobs(): Promise<void> {
+async function saveBrowseJobs(): Promise<boolean> {
   const run = saveBrowseJobsChain.then(() => doSaveBrowseJobs());
-  saveBrowseJobsChain = run.catch(() => undefined);
+  saveBrowseJobsChain = run.then(() => undefined, () => undefined);
   return run;
 }
 
-async function doSaveBrowseJobs(): Promise<void> {
+async function doSaveBrowseJobs(): Promise<boolean> {
   const file = browseJobsFilePath();
   const snapshot: Record<string, BrowseJobRecord> = {};
   for (const [id, rec] of browseJobs) snapshot[id] = rec;
@@ -226,20 +243,39 @@ async function doSaveBrowseJobs(): Promise<void> {
     await fs.promises.writeFile(tmp, JSON.stringify(snapshot, null, 2), 'utf-8');
     await fs.promises.rename(tmp, file);
     if (browseJobsMirror) browseJobsSaver.enqueue(browseJobsMirror, snapshot, Date.now());
+    return true;
   } catch (err: unknown) {
     console.error('[browse-jobs] Failed to persist browse-jobs.json (resumes may fail closed until the job is recreated):', err);
+    return false;
   }
 }
+
+// C09-M4: shutdown gate — no new records after producers stop, so a
+// record cannot land after the shutdown flush snapshot.
+let browseJobsShuttingDown = false;
+export function stopBrowseJobRecording(): void { browseJobsShuttingDown = true; }
 
 /** Record a job at creation (browse_job). Overwrites a same-id record
  * (a worker re-issuing an id is the same job); oldest records drop
  * past the cap. */
 export async function recordBrowseJob(jobId: string, pairingId: string | null, workerUrl: string): Promise<boolean> {
+  if (browseJobsShuttingDown) return false;
   if (!isValidBrowseJobId(jobId) || (pairingId !== null && !isValidBrowseJobId(pairingId)) || !validWorkerUrl(workerUrl)) return false;
+  await ensureBrowseJobsHydrated();
   await loadBrowseJobs();
   browseJobs.set(jobId, { jobId, pairingId: pairingId ?? null, workerUrl, createdAtMs: Date.now() });
   pruneBrowseJobs();
-  await saveBrowseJobs();
+  if (!browseJobs.has(jobId)) return false;
+  // C09-M1: report the DURABLE outcome — file save result, and when a
+  // cloud mirror is installed the mirror flush must actually save
+  // (gated/failed/timed-out read as not recorded, so callers never
+  // promise a resume that a redeploy would orphan).
+  const fileSaved = await saveBrowseJobs();
+  if (!fileSaved) return false;
+  if (browseJobsMirror) {
+    const status = await browseJobsSaver.flush(5000);
+    if (status !== 'saved' && status !== 'idle') return false;
+  }
   return browseJobs.has(jobId);
 }
 
@@ -247,6 +283,7 @@ export async function recordBrowseJob(jobId: string, pairingId: string | null, w
  * (or its record expired). Unknown = fail closed in browse_resume. */
 export async function getBrowseJob(jobId: string): Promise<BrowseJobRecord | null> {
   if (!jobId) return null;
+  await ensureBrowseJobsHydrated();
   await loadBrowseJobs();
   pruneBrowseJobs();
   return browseJobs.get(jobId) ?? null;
