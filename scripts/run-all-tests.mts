@@ -80,12 +80,13 @@ const runnerArgs: string[] = [];
 
 // A24-L5/C24-M1: minimum-count floors per directory — a deleted
 // test file must shrink the gate loudly, not silently. Floors track
-// the current counts (317/1/5/43 at 6dfbf7e) minus a 2-file churn
-// allowance on the agent dir only; the old 305/1/3/42 floors let 15
-// files vanish in one commit. Raise floors in the same commit that
-// adds files; lower only in the same commit that deletes them.
+// the current counts (328/1/6/43 at 812bbfd, incl.
+// test-browser-profile.ts) minus a 2-file churn allowance on the
+// agent dir only; the old 305/1/3/42 floors let 15 files vanish in
+// one commit. Raise floors in the same commit that adds files;
+// lower only in the same commit that deletes them.
 const FLOORS: ReadonlyArray<readonly [string, number, number]> = [
-  ['server/agent/__tests__', testFiles.length, 315],
+  ['server/agent/__tests__', testFiles.length, 326],
   ['server/worker/__tests__', workerTestFiles.length, 1],
   ['src/lib/__tests__', clientTestFiles.length, 5],
   ['scripts/*-proof.mts', proofFiles.length, 43],

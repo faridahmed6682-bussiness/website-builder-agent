@@ -494,6 +494,11 @@ export interface BrowserProfileEnvelope {
   /** Tombstone: profile deleted; both homes keep this so the cloud copy
    * cannot resurrect a deleted profile after a redeploy. */
   deleted?: true;
+  /** Last explicit delete (whole profile or one domain), epoch ms.
+   * Automatic capture-on-close from a tab opened at/before this time
+   * is skipped, so closing a pre-delete tab cannot resurrect what the
+   * user deleted; a tab opened after the delete captures normally. */
+  lastDeleteAtMs?: number;
   iv?: string;
   tag?: string;
   data?: string;
@@ -505,11 +510,18 @@ function validateBrowserProfileEnvelope(value: unknown): BrowserProfileEnvelope 
   const updatedAtMs = value.updatedAtMs;
   if (typeof updatedAtMs !== 'number' || !Number.isFinite(updatedAtMs)
     || updatedAtMs < 0 || updatedAtMs > Date.now() + 300_000) return null;
-  if (value.deleted === true) return { version: 1, updatedAtMs, deleted: true };
+  const lastDeleteRaw = value.lastDeleteAtMs;
+  const lastDeleteAtMs = typeof lastDeleteRaw === 'number' && Number.isFinite(lastDeleteRaw)
+    && lastDeleteRaw >= 0 && lastDeleteRaw <= Date.now() + 300_000
+    ? lastDeleteRaw
+    : undefined;
+  if (value.deleted === true) {
+    return { version: 1, updatedAtMs, deleted: true, ...(lastDeleteAtMs !== undefined ? { lastDeleteAtMs } : {}) };
+  }
   const { iv, tag, data } = value;
   if (typeof iv !== 'string' || typeof tag !== 'string' || typeof data !== 'string') return null;
   if (iv.length > 64 || tag.length > 64 || data.length > 1_200_000) return null;
-  return { version: 1, updatedAtMs, iv, tag, data };
+  return { version: 1, updatedAtMs, iv, tag, data, ...(lastDeleteAtMs !== undefined ? { lastDeleteAtMs } : {}) };
 }
 
 type MirrorFactory = (scopeHashHex: string) => CloudMirror<BrowserProfileEnvelope> | null;
@@ -561,6 +573,9 @@ function withScopeLock<T>(scope: string, fn: () => Promise<T>): Promise<T> {
 interface ReadResult {
   cookies: BrowserCookie[];
   meta: ProfileMeta;
+  /** Last explicit delete time, or null. Pre-marker tombstones fall
+   * back to their updatedAtMs (the delete time). */
+  lastDeleteAtMs: number | null;
 }
 
 const readCache = new Map<string, { atMs: number; result: ReadResult }>();
@@ -680,17 +695,18 @@ async function readProfile(scope: string, opts?: { forWrite?: boolean }): Promis
       storage,
       cloudSynced,
     },
+    lastDeleteAtMs: chosen ? (chosen.lastDeleteAtMs ?? (chosen.deleted ? chosen.updatedAtMs : null)) : null,
   };
   readCache.set(scope, { atMs: Date.now(), result });
   return result;
 }
 
-async function writeProfile(scope: string, cookies: BrowserCookie[]): Promise<ProfileMeta> {
+async function writeProfile(scope: string, cookies: BrowserCookie[], lastDeleteAtMs: number | null = null): Promise<ProfileMeta> {
   assertScope(scope);
   const updatedAtMs = Date.now();
   let envelope: BrowserProfileEnvelope;
   if (cookies.length === 0) {
-    envelope = { version: 1, updatedAtMs, deleted: true };
+    envelope = { version: 1, updatedAtMs, deleted: true, ...(lastDeleteAtMs !== null ? { lastDeleteAtMs } : {}) };
   } else {
     const plain = JSON.stringify({ cookies });
     if (Buffer.byteLength(plain, 'utf8') > MAX_PROFILE_BYTES) {
@@ -704,6 +720,7 @@ async function writeProfile(scope: string, cookies: BrowserCookie[]): Promise<Pr
     envelope = {
       version: 1,
       updatedAtMs,
+      ...(lastDeleteAtMs !== null ? { lastDeleteAtMs } : {}),
       iv: iv.toString('base64'),
       tag: cipher.getAuthTag().toString('base64'),
       data: data.toString('base64'),
@@ -724,7 +741,7 @@ async function writeProfile(scope: string, cookies: BrowserCookie[]): Promise<Pr
     storage: mirror ? (cloudSynced ? 'firestore' : 'file') : 'file',
     cloudSynced,
   };
-  readCache.set(scope, { atMs: Date.now(), result: { cookies, meta } });
+  readCache.set(scope, { atMs: Date.now(), result: { cookies, meta, lastDeleteAtMs } });
   return meta;
 }
 
@@ -737,17 +754,44 @@ export async function getBrowserProfileStatus(scope: string, nowMs = Date.now())
   return statusFromCookies(cookies, meta, nowMs);
 }
 
+export interface BrowserProfileCaptureResult {
+  status: BrowserProfileStatus;
+  imported: number;
+  skippedExpired: number;
+  skippedInvalid: number;
+  prunedOverCap: number;
+  /** Automatic capture skipped because the profile (or a domain in
+   * it) was deleted after the capturing tab opened. */
+  skippedDeleted: boolean;
+}
+
 /** Merge imported/captured cookies into the profile (same
  * domain+path+name replaces). Expired cookies — incoming and already
  * stored — are pruned on write; count/size caps prune oldest-existing
- * first so the fresh import survives. */
-export async function importBrowserCookies(
+ * first so the fresh import survives. Automatic capture
+ * (captureBrowserCookies) additionally refuses to re-import from a
+ * tab that was already open when the user deleted the profile or a
+ * domain in it — that close-time capture would resurrect the delete.
+ * Explicit import/capture is the user's own action and always lands. */
+async function mergeIntoProfile(
   scope: string,
   incoming: Array<Partial<BrowserCookie>>,
-  nowMs = Date.now(),
-): Promise<{ status: BrowserProfileStatus; imported: number; skippedExpired: number; skippedInvalid: number; prunedOverCap: number }> {
+  nowMs: number,
+  captureOpenedAtMs: number | null | undefined,
+): Promise<BrowserProfileCaptureResult> {
   return withScopeLock(scope, async () => {
-    const { cookies: existing } = await readProfile(scope, { forWrite: true });
+    const { cookies: existing, meta: existingMeta, lastDeleteAtMs } = await readProfile(scope, { forWrite: true });
+    if (captureOpenedAtMs !== undefined && lastDeleteAtMs !== null
+      && (captureOpenedAtMs === null || lastDeleteAtMs >= captureOpenedAtMs)) {
+      return {
+        status: statusFromCookies(existing, existingMeta, nowMs),
+        imported: 0,
+        skippedExpired: 0,
+        skippedInvalid: 0,
+        prunedOverCap: 0,
+        skippedDeleted: true,
+      };
+    }
     const merged = new Map<string, BrowserCookie>();
     for (const c of existing) {
       if (!isExpired(c, nowMs)) merged.set(cookieKey(c), c);
@@ -769,9 +813,36 @@ export async function importBrowserCookies(
       cookies = cookies.slice(1);
       prunedOverCap++;
     }
-    const meta = await writeProfile(scope, cookies);
-    return { status: statusFromCookies(cookies, meta, nowMs), imported, skippedExpired, skippedInvalid, prunedOverCap };
+    // Preserve the delete marker across writes: an unrelated explicit
+    // import must not clear it and let a pre-delete tab resurrect the
+    // deleted cookies on close.
+    const meta = await writeProfile(scope, cookies, lastDeleteAtMs);
+    return { status: statusFromCookies(cookies, meta, nowMs), imported, skippedExpired, skippedInvalid, prunedOverCap, skippedDeleted: false };
   });
+}
+
+export async function importBrowserCookies(
+  scope: string,
+  incoming: Array<Partial<BrowserCookie>>,
+  nowMs = Date.now(),
+): Promise<{ status: BrowserProfileStatus; imported: number; skippedExpired: number; skippedInvalid: number; prunedOverCap: number }> {
+  return mergeIntoProfile(scope, incoming, nowMs, undefined);
+}
+
+/** Automatic capture-on-close: like importBrowserCookies, but skipped
+ * (skippedDeleted) when the profile or a domain in it was deleted
+ * at/after `sessionOpenedAtMs` — the tab still holds the deleted
+ * cookies, and re-importing them would undo the user's delete. A tab
+ * opened after the delete (a fresh login) captures normally. Unknown
+ * open time (null, pre-tracking session) fails closed when a delete
+ * marker exists. */
+export async function captureBrowserCookies(
+  scope: string,
+  incoming: Array<Partial<BrowserCookie>>,
+  sessionOpenedAtMs: number | null,
+  nowMs = Date.now(),
+): Promise<BrowserProfileCaptureResult> {
+  return mergeIntoProfile(scope, incoming, nowMs, sessionOpenedAtMs);
 }
 
 export async function importBrowserCookieText(scope: string, text: string): Promise<BrowserProfileImportResult> {
@@ -795,14 +866,14 @@ export async function importBrowserCookieText(scope: string, text: string): Prom
 export async function deleteBrowserProfile(scope: string, domain?: string): Promise<BrowserProfileStatus> {
   return withScopeLock(scope, async () => {
     if (!domain) {
-      const meta = await writeProfile(scope, []);
+      const meta = await writeProfile(scope, [], Date.now());
       return statusFromCookies([], meta, Date.now());
     }
     const normalized = normalizeCookieDomain(domain);
     if (!normalized) throw new BrowserProfileError('That domain is not valid.', 'BAD_DOMAIN');
     const { cookies } = await readProfile(scope, { forWrite: true });
     const kept = cookies.filter((c) => !cookieMatchesHost(normalized, c.domain.replace(/^\./, '')));
-    const meta = await writeProfile(scope, kept);
+    const meta = await writeProfile(scope, kept, Date.now());
     return statusFromCookies(kept, meta, Date.now());
   });
 }
@@ -834,8 +905,10 @@ export async function mergeBrowserProfiles(fromScope: string, toScope: string, n
       || Buffer.byteLength(JSON.stringify({ cookies }), 'utf8') > MAX_PROFILE_BYTES) {
       cookies = cookies.slice(1);
     }
-    await writeProfile(toScope, cookies);
-    await writeProfile(fromScope, []);
+    await writeProfile(toScope, cookies, to.lastDeleteAtMs);
+    // Tombstone the source with a delete marker so a pre-merge tab's
+    // capture-on-close cannot resurrect the pairing profile.
+    await writeProfile(fromScope, [], Date.now());
     return true;
   }));
 }

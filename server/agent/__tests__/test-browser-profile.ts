@@ -25,6 +25,14 @@
 //   - Merge signed-out pairing profile -> uid profile (destination
 //     wins, source tombstoned), delete domain/all, re-import replace,
 //     expired prune on write, count cap prune.
+//   - Capture-on-close cannot resurrect a delete: a tab opened before
+//     a whole-profile or domain delete is skipped, a tab opened after
+//     captures normally, unknown open time fails closed, and explicit
+//     import after delete still lands.
+//   - Wiring pins: null pairing never maps to the owner scope in
+//     browserProfileScopeForExecCtx (explicit owner pairing / verified
+//     admin only, else no restore), and direct/browser-work exec
+//     contexts thread googleSub.
 //   - Key config: malformed env key fails loudly; production without a
 //     durable key refuses to store.
 import assert from 'node:assert';
@@ -45,6 +53,7 @@ const {
   parseCookieImport,
   importBrowserCookieText,
   importBrowserCookies,
+  captureBrowserCookies,
   getBrowserProfileStatus,
   getCookiesForRestore,
   deleteBrowserProfile,
@@ -305,6 +314,75 @@ await checkAsync('delete one domain incl subdomains, then delete all (tombstone)
   const status = await getBrowserProfileStatus(ownerScope);
   assert.equal(status.stored, false);
   assert.equal(status.total, 0);
+});
+
+await checkAsync('capture-on-close cannot resurrect a delete; post-delete tab captures', async () => {
+  const scope = browserProfileScopeId({ uid: 'capture-uid', ownerKey: 'f'.repeat(32), isOwnerKey: false });
+  const cookie = (domain: string, value: string) => ({
+    name: 'sid', value, domain, path: '/', expires: future, secure: true, httpOnly: false,
+  });
+  await importBrowserCookies(scope, [cookie('.gone.io', 'deleted-value'), cookie('.kept.io', 'kept-value')]);
+  const tabOpenedBeforeDelete = Date.now() - 60_000;
+  // Domain delete while the tab is open: its close-time capture still
+  // holds the deleted domain's cookie and must not re-import it (the
+  // kept domain is untouched either way).
+  await deleteBrowserProfile(scope, 'gone.io');
+  const skippedDomain = await captureBrowserCookies(
+    scope, [cookie('.gone.io', 'deleted-value'), cookie('.kept.io', 'kept-value')], tabOpenedBeforeDelete,
+  );
+  assert.equal(skippedDomain.skippedDeleted, true);
+  assert.equal(skippedDomain.imported, 0);
+  assert.ok(!(await getCookiesForRestore(scope)).some((c) => c.value === 'deleted-value'), 'deleted domain resurrected');
+  assert.ok((await getCookiesForRestore(scope)).some((c) => c.value === 'kept-value'));
+  // Whole-profile delete: pre-delete tab and unknown-open-time tab
+  // both fail closed; the tombstone stands.
+  await deleteBrowserProfile(scope);
+  const skippedAll = await captureBrowserCookies(scope, [cookie('.kept.io', 'kept-value')], tabOpenedBeforeDelete);
+  assert.equal(skippedAll.skippedDeleted, true);
+  const skippedUnknown = await captureBrowserCookies(scope, [cookie('.kept.io', 'kept-value')], null);
+  assert.equal(skippedUnknown.skippedDeleted, true);
+  assert.equal((await getBrowserProfileStatus(scope)).stored, false);
+  // A tab opened after the delete is a fresh login: capture lands.
+  await new Promise((r) => { setTimeout(r, 5); });
+  const fresh = await captureBrowserCookies(scope, [cookie('.kept.io', 'fresh-login')], Date.now());
+  assert.equal(fresh.skippedDeleted, false);
+  assert.equal(fresh.imported, 1);
+  assert.ok((await getCookiesForRestore(scope)).some((c) => c.value === 'fresh-login'));
+  // Explicit import after a delete is the user's own action: lands,
+  // and does not clear the marker for pre-delete tabs.
+  await deleteBrowserProfile(scope);
+  const explicit = await importBrowserCookies(scope, [cookie('.kept.io', 'explicit-value')]);
+  assert.equal(explicit.imported, 1);
+  const stillSkipped = await captureBrowserCookies(scope, [cookie('.kept.io', 'kept-value')], tabOpenedBeforeDelete);
+  assert.equal(stillSkipped.skippedDeleted, true);
+  assert.ok(!(await getCookiesForRestore(scope)).some((c) => c.value === 'kept-value'));
+  await deleteBrowserProfile(scope);
+});
+
+await checkAsync('wiring: null pairing is not owner scope; googleSub threaded', async () => {
+  const nexusTools = await fs.readFile(new URL('../nexusTools.ts', import.meta.url), 'utf-8');
+  const scopeFn = nexusTools.slice(
+    nexusTools.indexOf('async function browserProfileScopeForExecCtx'),
+    nexusTools.indexOf('/** Inject this identity'),
+  );
+  assert.ok(scopeFn.includes('if (!execCtx?.pairingId) return null;'), 'null pairing must mean no restore');
+  assert.ok(scopeFn.includes('isOwnerPairing(pairingId)'), 'owner scope needs an explicit owner pairing');
+  assert.ok(!scopeFn.includes('isOwnerKey(ownerKey)'), 'legacy owner slot must not grant owner scope');
+  assert.ok(nexusTools.includes('if (!scope) return 0;'), 'restore must no-op without a scope');
+  const orchestrator = await fs.readFile(new URL('../apiOrchestrator.ts', import.meta.url), 'utf-8');
+  assert.ok(
+    orchestrator.includes('const browserExecCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? null, googleSub: turnGoogleSub ?? null };'),
+    'direct browser exec ctx must thread googleSub',
+  );
+  assert.ok(
+    orchestrator.includes('const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? null, googleSub: turnGoogleSub ?? null };'),
+    'browser-work exec ctx must thread googleSub',
+  );
+  const server = await fs.readFile(new URL('../../../server.ts', import.meta.url), 'utf-8');
+  assert.ok(
+    server.includes('captureBrowserCookies(scope, usable, getLiveSessionCreatedAtMs(sessionId))'),
+    'capture-on-close must be tombstone-aware with the tab open time',
+  );
 });
 
 await checkAsync('count cap prunes oldest-existing, fresh import survives', async () => {

@@ -3931,31 +3931,39 @@ function livePausedError(err: unknown): string | null {
  * routes), merging a signed-out pairing profile into the uid profile
  * only when the pairing's stored identity is that same uid. */
 const mergedExecProfileScopes = new Set<string>();
-async function browserProfileScopeForExecCtx(execCtx?: LiveExecCtx): Promise<string> {
-  const ownerKey = ownerKeyForPairing(execCtx?.pairingId ?? null);
-  if (isOwnerKey(ownerKey)) return 'owner';
-  const uid = execCtx?.googleSub ?? null;
-  let isAdmin = false;
-  if (execCtx?.pairingId && uid) {
-    try {
-      const identity = await getGoogleIdentity(execCtx.pairingId);
-      isAdmin = identity?.role === 'admin' && identity.uid === uid;
-      const scope = browserProfileScopeId({ uid, isAdmin, ownerKey, isOwnerKey: false });
-      const pairingScope = `pairing:${ownerKey}`;
-      if (identity?.uid === uid && scope !== pairingScope && scope !== 'owner') {
-        const mergeKey = `${pairingScope}->${scope}`;
-        if (!mergedExecProfileScopes.has(mergeKey)) {
-          if (mergedExecProfileScopes.size > 1000) mergedExecProfileScopes.clear();
-          mergedExecProfileScopes.add(mergeKey);
-          await mergeBrowserProfiles(pairingScope, scope).catch(() => {
-            mergedExecProfileScopes.delete(mergeKey);
-          });
-        }
-      }
-      return scope;
-    } catch { /* identity unreadable — uid scope below still applies */ }
+async function browserProfileScopeForExecCtx(execCtx?: LiveExecCtx): Promise<string | null> {
+  // No pairing = no proven identity for a saved-login restore. A null
+  // pairing must NOT fall through ownerKeyForPairing to the 'legacy'
+  // owner slot: an anonymous/agent turn would receive the owner's
+  // saved logins. Owner scope requires an explicit owner pairing
+  // (strict registry check) or a verified admin identity stored for
+  // this pairing; anything else is uid/pairing scope, and no pairing
+  // at all means no restore.
+  if (!execCtx?.pairingId) return null;
+  const pairingId = execCtx.pairingId;
+  if (isOwnerPairing(pairingId)) return 'owner';
+  const ownerKey = ownerKeyForPairing(pairingId);
+  const uid = execCtx.googleSub ?? null;
+  let identity: Awaited<ReturnType<typeof getGoogleIdentity>> = null;
+  try { identity = await getGoogleIdentity(pairingId); } catch { identity = null; }
+  // The pairing's stored identity is the same proof the HTTP routes
+  // use; a threaded googleSub that disagrees with it wins for scope
+  // (and forfeits admin), never the other way round.
+  const effectiveUid = uid ?? identity?.uid ?? null;
+  const isAdmin = identity?.role === 'admin' && identity.uid === effectiveUid;
+  const scope = browserProfileScopeId({ uid: effectiveUid, isAdmin, ownerKey, isOwnerKey: false });
+  const pairingScope = `pairing:${ownerKey}`;
+  if (identity?.uid && identity.uid === effectiveUid && scope !== pairingScope && scope !== 'owner') {
+    const mergeKey = `${pairingScope}->${scope}`;
+    if (!mergedExecProfileScopes.has(mergeKey)) {
+      if (mergedExecProfileScopes.size > 1000) mergedExecProfileScopes.clear();
+      mergedExecProfileScopes.add(mergeKey);
+      await mergeBrowserProfiles(pairingScope, scope).catch(() => {
+        mergedExecProfileScopes.delete(mergeKey);
+      });
+    }
   }
-  return browserProfileScopeId({ uid, isAdmin, ownerKey, isOwnerKey: false });
+  return scope;
 }
 
 /** Inject this identity's saved cookies for `url`'s host into a tab it
@@ -3964,6 +3972,7 @@ async function browserProfileScopeForExecCtx(execCtx?: LiveExecCtx): Promise<str
 async function restoreSavedLogins(execCtx: LiveExecCtx | undefined, sessionId: string, url: string): Promise<number> {
   try {
     const scope = await browserProfileScopeForExecCtx(execCtx);
+    if (!scope) return 0;
     const cookies = await getCookiesForRestore(scope, url);
     if (cookies.length === 0) return 0;
     const result = await setLiveSessionCookies(sessionId, cookies);

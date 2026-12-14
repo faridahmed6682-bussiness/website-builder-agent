@@ -146,9 +146,9 @@ import {
   flushTurnCheckpointWrites,
   deleteTurnCheckpoint,
 } from './server/agent/turnState.ts';
-import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveSnapshot, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, restoreCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, ensureCookieStoreClaimsReady, flushCookieStoreClaimsToCloud, ensureLiveSessionOwnersReady, readoptLiveSessions, validateLiveSessionCookies, waitForWorkerReady, pingWorker, isWorkerConfigured, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES, validateLiveAction, validateLiveInput, base64DecodedByteLength, isValidBase64, contentDispositionAttachment, safeDownloadMimeType, clientSafeErrorMessage, isLargeLiveTransferBusyError, listCookieStoreClaimOwners, listLiveSessionOwnerKeys, flushLiveSessionOwnersToCloud } from './server/agent/browserWorker.ts';
+import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveSnapshot, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, getLiveSessionCreatedAtMs, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, restoreCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, ensureCookieStoreClaimsReady, flushCookieStoreClaimsToCloud, ensureLiveSessionOwnersReady, readoptLiveSessions, validateLiveSessionCookies, waitForWorkerReady, pingWorker, isWorkerConfigured, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES, validateLiveAction, validateLiveInput, base64DecodedByteLength, isValidBase64, contentDispositionAttachment, safeDownloadMimeType, clientSafeErrorMessage, isLargeLiveTransferBusyError, listCookieStoreClaimOwners, listLiveSessionOwnerKeys, flushLiveSessionOwnersToCloud } from './server/agent/browserWorker.ts';
 import { initDurableRegistries } from './server/agent/durableRegistries.ts';
-import { browserProfileScopeId, getBrowserProfileStatus, importBrowserCookieText, importBrowserCookies, deleteBrowserProfile, getCookiesForRestore, mergeBrowserProfiles, BrowserProfileError } from './server/agent/browserProfileStore.ts';
+import { browserProfileScopeId, getBrowserProfileStatus, importBrowserCookieText, importBrowserCookies, captureBrowserCookies, deleteBrowserProfile, getCookiesForRestore, mergeBrowserProfiles, BrowserProfileError } from './server/agent/browserProfileStore.ts';
 import { flushFileStoreMirrors, initFileStoreMirrors } from './server/agent/fileStoreMirror.ts';
 import { flushFreeTierCaps } from './server/agent/freeTierCaps.ts';
 import { flushDirectCache } from './server/agent/directTools.ts';
@@ -3679,7 +3679,12 @@ export async function startServer() {
     }
   }
   /** Capture a session's current cookies into this identity's profile
-   * so a login done inside the live browser persists. Best-effort. */
+   * so a login done inside the live browser persists. Best-effort.
+   * Automatic (close-time) capture only: tombstone-aware — if the
+   * profile or a domain in it was deleted after this tab opened, the
+   * capture is skipped so closing the tab cannot resurrect the
+   * deleted logins. Explicit capture (profile/capture route) stays
+   * an importBrowserCookies call, as the user's own action. */
   async function captureBrowserProfileFromSession(
     scope: string,
     sessionId: string,
@@ -3688,7 +3693,7 @@ export async function startServer() {
       const cookies = await getLiveSessionCookies(sessionId);
       const usable = cookies.filter((c) => typeof c.domain === 'string' && c.domain.length > 0);
       if (usable.length === 0) return { captured: 0 };
-      const result = await importBrowserCookies(scope, usable);
+      const result = await captureBrowserCookies(scope, usable, getLiveSessionCreatedAtMs(sessionId));
       return { captured: result.imported };
     } catch (err: unknown) {
       return { captured: 0, error: errMsg(err, 'Current browser logins could not be saved.') };

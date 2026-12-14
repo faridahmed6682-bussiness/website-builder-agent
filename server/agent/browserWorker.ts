@@ -1820,6 +1820,15 @@ export function canAccessLiveSession(sessionId: string, ownerKey: string): boole
   return allowed;
 }
 
+/** When a live session was opened (epoch ms), or null when it has no
+ * owner record (predates tracking). Login-persistence capture-on-close
+ * compares this against the profile's last delete time so closing a
+ * tab that predates a delete cannot resurrect the deleted logins. */
+export function getLiveSessionCreatedAtMs(sessionId: string): number | null {
+  pruneLiveSessionOwners();
+  return liveSessionOwners.get(sessionId)?.createdAtMs ?? null;
+}
+
 /** R1 H2 — the worker a live session runs on, or undefined when the
  * session predates per-session routing (it was created on the
  * primary, like every pre-fix session). */
@@ -1989,7 +1998,12 @@ async function liveSessionCountFor(owner: string): Promise<number> {
     if (probe === 'alive') {
       const rec = liveSessionOwners.get(id);
       if (rec) {
-        rec.createdAtMs = Date.now();
+        // Refresh lastSeen, never createdAtMs (same rule as
+        // canAccessLiveSession): createdAtMs is the true open time
+        // the C07-H1 claim comparison and login-persistence
+        // capture-on-close delete check depend on; pruning already
+        // uses max(createdAtMs, lastSeenMs).
+        rec.lastSeenMs = Date.now();
         // S08 L-1: persist the refresh too — the old code saved only
         // when a record dropped, so a refresh lived in memory only
         // and a restart pruned the session by its stale file time.

@@ -12577,7 +12577,7 @@ async function handleOrchestratedChatInner(
         // loop after it — it IS the turn — so there is no budget step to
         // count here (unlike the browser-work pre-turn goto, which seeds
         // browserWorkPreTurnDriveSteps for the loop that follows).
-        const browserExecCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? null };
+        const browserExecCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? null, googleSub: turnGoogleSub ?? null };
         const browserResult: unknown = await executeServerTool('browser_goto', direct.args, (a) => { sendEvent({ type: 'action', action: a }); }, browserExecCtx);
         const isBn = /[\u0980-\u09FF]/.test(initialLastMessage);
         const targetUrl = strField(direct.args, 'url') || '';
@@ -12607,7 +12607,7 @@ async function handleOrchestratedChatInner(
           // R2-P3-S20-L4: fingerprint BEFORE the run so a file changed
           // during it is not cached as fresh against the old result.
           const preRunFingerprint = await captureDirectToolFingerprint(direct.tool, direct.args, sessionId);
-          const result = await executeServerTool(direct.tool, direct.args, (a) => { sendEvent({ type: 'action', action: a }); }, { sessionId, pairingId: req.pairingId ?? null });
+          const result = await executeServerTool(direct.tool, direct.args, (a) => { sendEvent({ type: 'action', action: a }); }, { sessionId, pairingId: req.pairingId ?? null, googleSub: turnGoogleSub ?? null });
           await setCachedToolResult(direct.tool, direct.args, result, ownerKeyForPairing(req.pairingId ?? null), sessionId, preRunFingerprint);
           resultText = formatDirectResult(direct.tool, result);
         }
@@ -12670,7 +12670,7 @@ async function handleOrchestratedChatInner(
 // the live session was claimed for 'legacy' — the real caller could
 // not watch its own tab, and a cookie-less caller could drive it.
 // Thread the turn's pairing like the direct-command path above.
-const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? null };
+const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? null, googleSub: turnGoogleSub ?? null };
       const gotoResult: unknown = await executeServerTool('browser_goto', { url: browserWork.url }, (a) => { sendEvent({ type: 'action', action: a }); }, bwCtx);
       const liveSessionId = isRecord(gotoResult) ? strField(gotoResult, 'liveSessionId') : undefined;
       if (!isRecord(gotoResult) || gotoResult.error || !liveSessionId) {
