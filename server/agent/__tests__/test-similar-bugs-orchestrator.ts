@@ -410,13 +410,15 @@ await check('M16 cancelled parallel build: post-settled cancel closes every laun
 
 await check('M16 cancelled parallel build: retry-cancelled closes the retrying steps as error', async () => {
   const steps: AgentStep[] = [];
-  let calls = 0;
-  // isCancelled calls in order: pre-launch, post-settled, retry gate,
-  // retry-cancelled check — flip true only at the last one.
-  const isCancelled = (): boolean => {
-    calls++;
-    return calls >= 4;
-  };
+  let coderCalls = 0;
+  let cancelled = false;
+  // Flip cancellation only once a retry coder actually launches:
+  // counting isCancelled probes is brittle (wave acquisition, lease
+  // refresh and the abort watch all probe it, in load-dependent
+  // order), which could cancel before the retry gate and emit no
+  // retrying steps at all. The first two coder calls are pass 1;
+  // any later call is a retry, whose running step is already out.
+  const isCancelled = (): boolean => cancelled;
   const res = await runParallelCoders({
     task: 'build a shop',
     architecture: 'two pages',
@@ -433,7 +435,13 @@ await check('M16 cancelled parallel build: retry-cancelled closes the retrying s
       onAgentStep: (s) => { steps.push(s as AgentStep); },
     },
     // No file blocks: both parts write nothing, so the retry runs.
-    coderFn: async () => ({ text: 'no files here', model: 'test-model' }),
+    coderFn: async () => {
+      coderCalls++;
+      if (coderCalls > 2) cancelled = true;
+      return { text: 'no files here', model: 'test-model' };
+    },
+    // Both retries in one wave regardless of host heap pressure.
+    memoryCapFn: () => 2,
     isCancelled,
   });
   assert.strictEqual(res.cancelled, true, 'result records cancelled on the retry path');
