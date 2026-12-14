@@ -18,16 +18,16 @@ export function enterTurnIdentity(identity: TurnIdentity): void {
   storage.enterWith(identity);
 }
 
-/** B04-M5: update the identity of the CURRENT runWithTurnIdentity
- * context in place. enterWith would mutate the caller's async context
- * permanently, so a turn launched from a previous turn's settle/finally
- * inherited the previous caller's owner/uid during identity resolution.
- * Mutating the store object is visible to every async child of this
- * turn (they share the object) and to nobody outside it. */
+/** C04-M8: REPLACE the identity store, never mutate it. Async children
+ * spawned before resolution keep the fail-closed preliminary identity
+ * they started under; children spawned after see the resolved one.
+ * enterWith inside the runWithTurnIdentity callback rebinds only this
+ * async context (the caller's context is a different async resource),
+ * so a turn launched from a previous turn's settle/finally still
+ * cannot inherit the previous caller's identity. */
 export function updateTurnIdentity(identity: TurnIdentity): void {
   const store = storage.getStore();
-  if (store) Object.assign(store, identity);
-  else storage.enterWith(identity);
+  storage.enterWith(store ? { ...store, ...identity } : { ...identity });
 }
 
 export function currentTurnIdentity(): TurnIdentity | undefined {

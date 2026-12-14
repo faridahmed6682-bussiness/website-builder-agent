@@ -205,7 +205,7 @@ export function firestoreMirror<T>(
     fn(),
     new Promise<never>((_r, reject) => setTimeout(() => reject(new Error(`${label} timeout for ${docId}`)), 10_000)),
   ]);
-  const loadWithOutcome = async (): Promise<{ outcome: 'record' | 'empty' | 'unknown'; record: { updatedAtMs: number; data: T } | null }> => {
+  const loadWithOutcomeInner = async (): Promise<{ outcome: 'record' | 'empty' | 'unknown'; record: { updatedAtMs: number; data: T } | null }> => {
     try {
       const snap = await withTimeout(() => ref.get(), 'cloud load');
       if (!snap.exists) { loadOutcome = 'empty'; expectedVersion = 0; return { outcome: 'empty', record: null }; }
@@ -233,8 +233,28 @@ export function firestoreMirror<T>(
   };
   // B09-H1: saves serialise through one chain per document — two
   // rapid whole-document saves can no longer race their transactions.
+  // C09-L1: delete and external loads join the same chain, and a
+  // timed-out transaction is an UNKNOWN outcome — the next save
+  // reloads first instead of trusting a stale expectedVersion.
   let saveChain: Promise<boolean> = Promise.resolve(true);
+  let needsReloadBeforeSave = false;
+  const loadWithOutcome = async (): Promise<{ outcome: 'record' | 'empty' | 'unknown'; record: { updatedAtMs: number; data: T } | null }> => {
+    let result: { outcome: 'record' | 'empty' | 'unknown'; record: { updatedAtMs: number; data: T } | null } = { outcome: 'unknown', record: null };
+    let failure: unknown = null;
+    const run = saveChain.then(async () => {
+      try { result = await loadWithOutcomeInner(); } catch (err) { failure = err; }
+      return failure === null;
+    });
+    saveChain = run.catch(() => false);
+    await run;
+    if (failure !== null) throw failure;
+    return result;
+  };
   const saveOnce = async (data: T, updatedAtMs: number): Promise<boolean> => {
+      if (needsReloadBeforeSave) {
+        needsReloadBeforeSave = false;
+        try { await loadWithOutcomeInner(); } catch { /* attempt below surfaces it */ }
+      }
       const json = JSON.stringify(data);
       // A20-H3 + B20-M2: hard budget below Firestore 1 MiB, measured
       // in UTF-8 BYTES (json.length is UTF-16 units — Bengali-heavy
@@ -275,7 +295,7 @@ export function firestoreMirror<T>(
           // as the cloud record (LWW) — otherwise the newer cloud
           // record stands and the next local save carries forward.
           try {
-            const reloaded = await loadWithOutcome();
+            const reloaded = await loadWithOutcomeInner();
             if (reloaded.outcome !== 'unknown' && (!reloaded.record || updatedAtMs >= reloaded.record.updatedAtMs)) {
               return await attempt();
             }
@@ -283,6 +303,7 @@ export function firestoreMirror<T>(
             return false;
           } catch { /* reload failed; fall through to the log below */ }
         }
+        if (msg.includes('timeout')) needsReloadBeforeSave = true;
         console.error(`[durable-registries] Cloud save failed for ${docId} (file copy kept):`, msg);
         return false;
       }
@@ -299,8 +320,18 @@ export function firestoreMirror<T>(
       return run;
     },
     async delete(): Promise<boolean> {
-      try { await withTimeout(() => ref.delete(), 'cloud delete'); expectedVersion = 0; return true; }
-      catch (err) { console.error(`[durable-registries] Cloud delete failed for ${docId}:`, err instanceof Error ? err.message : 'unknown'); return false; }
+      // C09-L1: through the save chain — a delete can no longer
+      // interleave with an in-flight save and be overwritten by it.
+      const run = saveChain.then(async () => {
+        try { await withTimeout(() => ref.delete(), 'cloud delete'); expectedVersion = 0; return true; }
+        catch (err) {
+          if (err instanceof Error && err.message.includes('timeout')) needsReloadBeforeSave = true;
+          console.error(`[durable-registries] Cloud delete failed for ${docId}:`, err instanceof Error ? err.message : 'unknown');
+          return false;
+        }
+      });
+      saveChain = run.catch(() => false);
+      return run;
     },
   };
 }

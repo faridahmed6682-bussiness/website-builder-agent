@@ -64,6 +64,9 @@ export interface AskQuestionAnswerPayload {
 }
 
 export interface ToolExecutionContext {
+  /** C04-M7: name of a tool whose dispatch timed out (may still be
+   * running in the background as a zombie). */
+  zombieTool?: string;
   sessionId?: string;
   /** Background job this turn belongs to (S13-H3, 2026-12-02) — set by
    * the orchestrator for job turns, undefined for chat turns. The agent
@@ -570,6 +573,13 @@ interface BackgroundTask {
   /** True once older output was dropped by the F2 cap. */
   outputTruncated?: boolean;
   process?: ChildProcess;
+  /** C09-M6: process-group id retained after force-release of
+   * `process`, until close/error — the group stays killable and the
+   * record un-evictable while it may still be alive. */
+  pid?: number;
+  /** C09-M6: slot force-released (SIGKILL grace elapsed) while the
+   * group handle (pid) is still retained for killing. */
+  slotReleased?: boolean;
   /** R2 S01 M-5: pairing that spawned the task (owner key — 'legacy'
    * when the turn carried no pairing). Tasks spawned before this stamp
    * existed have no value and belong to the legacy owner. */
@@ -644,7 +654,7 @@ export function runningBackgroundTaskCount(ownerKey?: string): number {
   for (const t of backgroundTasks.values()) {
     // B09-H3: a killed task whose process group is not yet reaped
     // still occupies its slot.
-    if (t.status !== 'running' && !(t.status === 'killed' && t.process)) continue;
+    if (t.status !== 'running' && !(t.status === 'killed' && (t.process || t.pid) && !t.slotReleased)) continue;
     if (ownerKey !== undefined && (t.ownerKey ?? 'legacy') !== ownerKey) continue;
     n++;
   }
@@ -690,6 +700,8 @@ function taskOutput(task: BackgroundTask): string {
 export function pruneFinishedBackgroundTasks(now: number = Date.now()): number {
   let removed = 0;
   for (const [id, task] of backgroundTasks) {
+    // C09-M6: never prune a task whose process/group may still live.
+    if (task.process || task.pid) continue;
     if (task.status !== 'running' && task.finishedAt !== undefined && now - task.finishedAt > BACKGROUND_TASK_TTL_MS) {
       backgroundTasks.delete(id);
       removed++;
@@ -703,7 +715,11 @@ export function pruneFinishedBackgroundTasks(now: number = Date.now()): number {
 function scheduleTaskExpiry(taskId: string): void {
   const timer = setTimeout(() => {
     const task = backgroundTasks.get(taskId);
-    if (task && task.status !== 'running') backgroundTasks.delete(taskId);
+    if (!task || task.status === 'running') return;
+    // C09-M6: still-alive group — keep the record (killable) and
+    // re-check later instead of orphaning it.
+    if (task.process || task.pid) { scheduleTaskExpiry(taskId); return; }
+    backgroundTasks.delete(taskId);
   }, BACKGROUND_TASK_TTL_MS);
   timer.unref();
 }
@@ -733,26 +749,36 @@ export function listBackgroundTasks(ownerKey?: string) {
  * bash. Falls back to the child alone when no group exists. */
 export function killBackgroundTaskGroup(task: BackgroundTask, signal: NodeJS.Signals): void {
   const proc = task.process;
-  if (!proc) return;
-  if (process.platform !== 'win32' && typeof proc.pid === 'number') {
-    try { process.kill(-proc.pid, signal); return; } catch { /* group gone — fall through */ }
+  const pid = proc?.pid ?? task.pid;
+  if (!proc && typeof pid !== 'number') return;
+  if (process.platform !== 'win32' && typeof pid === 'number') {
+    try { process.kill(-pid, signal); return; } catch { /* group gone — fall through */ }
   }
-  try { proc.kill(signal); } catch { /* already dead */ }
+  try { proc?.kill(signal); } catch { /* already dead */ }
+  if (!proc && typeof pid === 'number') {
+    try { process.kill(pid, signal); } catch { /* already dead */ }
+  }
 }
 
 /** B09-M5: shutdown — kill every daemon group, bounded wait for reap. */
+// C09-M4: shutdown gate — no new daemon spawns after producers stop.
+let backgroundTasksShuttingDown = false;
+export function stopBackgroundTaskSpawns(): void { backgroundTasksShuttingDown = true; }
+
 export async function stopAllBackgroundTasks(timeoutMs = 5000): Promise<void> {
-  const running = [...backgroundTasks.values()].filter((t) => t.process);
+  backgroundTasksShuttingDown = true;
+  const running = [...backgroundTasks.values()].filter((t) => t.process || t.pid);
   for (const t of running) {
     if (t.status === 'running') { t.status = 'killed'; t.finishedAt = Date.now(); }
     killBackgroundTaskGroup(t, 'SIGTERM');
   }
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline && [...backgroundTasks.values()].some((t) => t.process)) {
+  while (Date.now() < deadline && [...backgroundTasks.values()].some((t) => t.process || t.pid)) {
     await new Promise((r) => setTimeout(r, 100));
   }
   for (const t of backgroundTasks.values()) {
-    if (t.process) { killBackgroundTaskGroup(t, 'SIGKILL'); t.process = undefined; }
+    // C09-M6: SIGKILL but retain the handle until close.
+    if (t.process || t.pid) { killBackgroundTaskGroup(t, 'SIGKILL'); t.slotReleased = true; }
   }
 }
 
@@ -779,6 +805,11 @@ export function manageBackgroundTask(action: 'list' | 'status' | 'kill' | 'send_
     };
   }
   if (action === 'kill') {
+    if ((task.process || task.pid) && task.status === 'killed') {
+      // C09-M6: retained group handle — escalate directly.
+      killBackgroundTaskGroup(task, 'SIGKILL');
+      return { success: true, id: task.id, status: task.status };
+    }
     if (task.process && task.status === 'running') {
       killBackgroundTaskGroup(task, 'SIGTERM');
       task.status = 'killed';
@@ -795,7 +826,7 @@ export function manageBackgroundTask(action: 'list' | 'status' | 'kill' | 'send_
         if (task.process === proc && task.status === 'killed') {
           killBackgroundTaskGroup(task, 'SIGKILL');
           // Force-release the slot if close never fires (pipes held).
-          const force = setTimeout(() => { if (task.process === proc) task.process = undefined; }, 1000);
+          const force = setTimeout(() => { if (task.process === proc) { task.process = undefined; task.slotReleased = true; } }, 1000);
           force.unref();
         }
       }, backgroundTaskKillGraceMs());
@@ -9575,6 +9606,9 @@ export async function executeServerTool(
         };
 
         if (toolArgs.IsDaemon) {
+          if (backgroundTasksShuttingDown) {
+            return { error: 'Server is shutting down — daemon task not started.' };
+          }
           // R3 MEMORY H2: refuse BEFORE spawning when the running cap
           // is hit — spawning first and evicting later is exactly how
           // the child list grew without bound (each daemon is ~5 MB of
@@ -9607,6 +9641,7 @@ export async function executeServerTool(
             startedAt: Date.now(),
             output: '',
             process: child,
+            pid: typeof child.pid === 'number' ? child.pid : undefined,
             // R2 S01 M-5: stamp the spawning pairing — manage-task only
             // ever lists/touches the caller's own tasks.
             ownerKey: modelToolOwnerKey(execCtx),
@@ -9624,6 +9659,7 @@ export async function executeServerTool(
               task.finishedAt = Date.now();
             }
             task.process = undefined;
+            task.pid = undefined;
             scheduleTaskExpiry(taskId);
           });
           child.on('close', (code) => {
@@ -9640,6 +9676,7 @@ export async function executeServerTool(
             // dead — the old code kept it (stdio streams included) in
             // the map until the TTL deleted the record.
             task.process = undefined;
+            task.pid = undefined;
             // R2 MEMORY F2: a finished task is deleted after the TTL
             // instead of living in the map until process restart.
             scheduleTaskExpiry(taskId);
@@ -9660,7 +9697,7 @@ export async function executeServerTool(
             const killTimer = setTimeout(() => {
               if (task.process === proc) {
                 killBackgroundTaskGroup(task, 'SIGKILL');
-                const force = setTimeout(() => { if (task.process === proc) task.process = undefined; }, 1000);
+                const force = setTimeout(() => { if (task.process === proc) { task.process = undefined; task.slotReleased = true; } }, 1000);
                 force.unref();
               }
             }, backgroundTaskKillGraceMs());
@@ -9674,7 +9711,8 @@ export async function executeServerTool(
           pruneFinishedBackgroundTasks();
           if (backgroundTasks.size >= BACKGROUND_TASK_MAX_TASKS) {
             for (const [id, t] of backgroundTasks) {
-              if (t.status !== 'running') { backgroundTasks.delete(id); break; }
+              // C09-M6: never evict a killed-but-alive group record.
+              if (t.status !== 'running' && !t.process && !t.pid) { backgroundTasks.delete(id); break; }
             }
           }
           backgroundTasks.set(taskId, task);
