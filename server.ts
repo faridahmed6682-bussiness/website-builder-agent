@@ -1034,6 +1034,18 @@ export async function startServer() {
   // elsewhere a caller-set X-Forwarded-For would reset every IP
   // bucket at will (Termux/LAN/VPS/direct-to-origin).
   if (trustProxyEnabled(process.env)) app.set('trust proxy', 1);
+  // A15-M6: baseline security headers on every response (headers,
+  // not auth gating — SEC-H1 owner decision untouched). No CSP yet:
+  // Sandpack/inline boot script need a careful policy first.
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    if (process.env.NODE_ENV === 'production') {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    next();
+  });
   const httpServer = http.createServer(app);
   // ERR-H1 (full-code audit, Phase 2): Node 22 defaults requestTimeout
   // to 300 s, but a build turn legitimately runs 300–600 s (TURN_MAX_MS
@@ -1876,6 +1888,12 @@ export async function startServer() {
       port: PORT,
       env: process.env.NODE_ENV || 'development',
       keyPoolStoreConfigured: Boolean(process.env.FIREBASE_SERVICE_ACCOUNT_JSON || process.env.GOOGLE_APPLICATION_CREDENTIALS),
+      // A15-M8: liveness stays 200 (Render must not flap), but the
+      // body now surfaces role + whether a worker is configured so
+      // a functionally degraded instance is visible, not just 'ok'.
+      role: serviceRole,
+      workerConfigured: Boolean(process.env.WORKER_URL),
+      freeTierEnabled: !/^(0|false|off|no)$/i.test((process.env.FREE_TIER_ENABLED || '').trim()),
       timestamp: Date.now(),
     });
   }));
@@ -8787,18 +8805,26 @@ service cloud.firestore {
   // D11: fail loudly at startup when the production build is missing —
   // otherwise the SPA catch-all serves nothing and /api/health reports
   // 'degraded' with no error in the log.
-  if (process.env.NODE_ENV === 'production') {
-    try {
-      await fs.access(path.join(process.cwd(), 'dist', 'index.html'));
-    } catch {
-      console.error('[startup] FATAL: dist/index.html is missing — the frontend build did not produce output. Refusing to start (run `npm run build` first).');
-      throw new Error('dist/index.html is missing');
-    }
+  // A15-M1: fail closed. Production static serving is the default
+  // whenever a built dist/ exists; the Vite dev middleware (unbuilt
+  // source + HMR) requires an EXPLICIT NODE_ENV=development. A
+  // hand-created/mirrored service missing NODE_ENV therefore serves
+  // the built app instead of silently becoming a public dev server.
+  let distExists = false;
+  try {
+    await fs.access(path.join(process.cwd(), 'dist', 'index.html'));
+    distExists = true;
+  } catch { /* no build yet */ }
+  const serveProduction = process.env.NODE_ENV === 'production'
+    || (process.env.NODE_ENV !== 'development' && distExists);
+  if (process.env.NODE_ENV === 'production' && !distExists) {
+    console.error('[startup] FATAL: dist/index.html is missing — the frontend build did not produce output. Refusing to start (run `npm run build` first).');
+    throw new Error('dist/index.html is missing');
   }
 
   // Vite Middleware — dynamic import only: vite (~25 MB RSS) must not
   // load at boot in production, where this branch never runs (RAM S01).
-  if (process.env.NODE_ENV !== 'production') {
+  if (!serveProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {

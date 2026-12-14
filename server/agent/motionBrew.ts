@@ -1,3 +1,9 @@
+// DEAD / REFERENCE-ONLY (A30-M1): no production call site imports
+// this module. The live Motion Brew path is prompt text in
+// skillsRegistry.ts (the model fetches component URLs itself).
+// Kept only because tests pin its helpers; do not wire it in
+// without re-reading this banner.
+//
 // Motion Brew animated React components — fetch + dependency helpers.
 //
 // Motion Brew (https://motion-brew.com) is a free library of 100 animated

@@ -1,3 +1,5 @@
+> **HISTORICAL branch/worktree header below — the work has since merged.** Read the design content, ignore branch/HOLD-PUSH lines.
+
 # Failover — Design Doc, Phases 5–9
 
 **Scope:** the multi-key failover system in this repo: per-project budgets,

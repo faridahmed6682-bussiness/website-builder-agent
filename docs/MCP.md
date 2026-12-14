@@ -271,3 +271,20 @@ version, so a spawn/list failure there is possible. That is
 exactly what the failure-isolation path is for (the server stays
 down, the turn proceeds); if Sequential Thinking is wanted in
 production, bump `NODE_VERSION` to 24 and verify the build first.
+
+## Provenance / maintenance status (A25-02/14/15, checked 2026-12-14)
+
+Each server below is spawned from installed `node_modules` (never
+`npx`) with per-user credentials in env. Review this table whenever
+a server is added or bumped.
+
+| Server | Package | Publisher | Status | Token scope |
+|---|---|---|---|---|
+| github | `@modelcontextprotocol/server-github@2025.4.8` | MCP project | **Archived/unmaintained** (lockfile deprecated note) — migration to the maintained official GitHub MCP server is deferred work, not done | user's GitHub token |
+| supabase | `@supabase/mcp-server-supabase` | Supabase | maintained | user's PAT, read-only default |
+| sentry | `@sentry/mcp-server@4.6.0` | Sentry | maintained; **FSL-1.1-ALv2** (source-available, competing-use restriction — owner acceptance for hosted multi-user use still to record) | user's Sentry token |
+| stripe | `@stripe/mcp@0.3.4` | Stripe | **No longer maintained** — hosted Stripe MCP is the successor; migration deferred | user's Stripe key |
+| railway | `@railway/cli@5.77.2` | Railway | maintained; postinstall fetches platform binary | user's Railway token |
+| context7 | `@upstash/context7-mcp` | Upstash | maintained | optional API key |
+| search-console | `@getmcpads/google-search-console-mcp-server@2.1.2` | small-scope publisher | verify before trusting with broad scopes | user's GSC OAuth |
+| sequential-thinking | `@modelcontextprotocol/server-sequential-thinking` | MCP project | maintained; `SEE LICENSE IN LICENSE`; needs Node >=24 (see limitation above) | none |

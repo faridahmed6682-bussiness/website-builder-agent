@@ -1,3 +1,5 @@
+> **HISTORICAL (2026-12-02 audit at `6d305fb`) — superseded.** Most findings are long fixed; do not act on this as current truth. Current audits live outside the repo tree.
+
 # Website Builder Agent — Full-Code Audit (20 agents) — REPORT
 
 - **Repo:** faridahmed6682-bussiness/website-builder-agent, site only (NOT the browser worker repo)

@@ -1,3 +1,5 @@
+> **HISTORICAL branch/worktree header below — the work has since merged.** Read the design content, ignore branch/HOLD-PUSH lines.
+
 # Chat agent — SITE phase: persona + durable memory + handoff
 
 Branch: `feat/chat-agent-site`, base origin/main `2fe0aa8`.

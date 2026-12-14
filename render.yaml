@@ -26,13 +26,19 @@ services:
     runtime: node
     region: oregon
     plan: free
-    buildCommand: npm install --include=dev && npm run build
+    buildCommand: npm ci --include=dev && npm run build:api
+    branch: main
+    buildFilter:
+      ignoredPaths:
+        - "*.md"
+        - "docs/**"
+        - "findings/**"
     # R3 PRECOMPILE (2026-12-02): plain-Node start — `npm run build` now
     # also bundles the server with esbuild (package.json build:server) into
     # dist-server/server.js, so the server runs on stock node with no tsx
     # (~160 MB RSS saved; boot RSS ~162 MB vs ~338 MB via tsx, R2 audit).
     # dist-server/ is gitignored build output, rebuilt on every deploy.
-    startCommand: node dist-server/server.js
+    startCommand: node --max-old-space-size=256 --max-semi-space-size=8 dist-server/server.js
     healthCheckPath: /api/health
     autoDeploy: true
     envVars:
@@ -67,8 +73,6 @@ services:
       # Old-space stays 256 (see above; test-r2-memory pins <= 256).
       # Do NOT add --optimize-for-size here: Node rejects it in
       # NODE_OPTIONS, and its CPU cost is unmeasured on a real turn.
-      - key: NODE_OPTIONS
-        value: --max-old-space-size=256 --max-semi-space-size=8
       # RAM S03: glibc (Render native Node = Debian) per-thread malloc
       # arenas retain freed native memory (Buffers/TLS/zlib/stacks);
       # cap arenas and return freed top-of-heap to the OS sooner.
@@ -224,9 +228,9 @@ services:
       # code executes there; the token must not be reachable from
       # it). Unset token = FreeAI lane off; the keyless lanes below
       # still run, bound by the same caps, unless
-      # FREE_TIER_ENABLED=off (kill switch, dashboard-only). The
+      # FREE_TIER_ENABLED=off (kill switch, declared below sync: false). The
       # salt keeps hashed cap identities stable across token
-      # rotation; set once, dashboard-only, never committed.
+      # rotation; set once, never committed.
       - key: FREEAI_API_TOKEN
         sync: false
       - key: FREE_TIER_IDENTITY_SALT
@@ -237,7 +241,7 @@ services:
       # every caller). Each lane is off until its key is set here;
       # keyless lanes (Kilo/Pollinations/AI Horde/UncloseAI) need
       # no env and are parked per-lane via
-      # FREE_PROVIDER_<ID>_ENABLED=false if ever needed.
+      # FREE_PROVIDER_<ID>_ENABLED=false if ever needed (declared below).
       - key: ZAI_API_KEY
         sync: false
       - key: AGNES_API_KEY
@@ -253,7 +257,7 @@ services:
       # a fallback to owner keys. Starter-credit lanes (Nscale/
       # Novita/PublicAI/Inference.net/Bytez/Morph/LongCat) park
       # on 402 when credit is spent. Per-lane kill switch:
-      # FREE_PROVIDER_<ID>_ENABLED=false (dashboard-only).
+      # FREE_PROVIDER_<ID>_ENABLED=false (declared below, sync: false).
       - key: XKIRO_API_KEY
         sync: false
       - key: SAMBANOVA_API_KEY
@@ -284,6 +288,153 @@ services:
         sync: false
       - key: LONGCAT_API_KEY
         sync: false
+      # A15-H1: every other production-read env var, declared
+      # sync: false (declaration only — values stay dashboard-set,
+      # never in the repo) so a fresh Blueprint deploy prompts for
+      # them and a sync cannot silently drop undeclared dashboard vars
+      # (incl. the FREE_TIER_ENABLED / FREE_PROVIDER_<ID>_ENABLED
+      # kill switches above). API service only, same rule as the
+      # lane keys. Platform/internal vars are deliberately NOT
+      # declared: PORT / RENDER_EXTERNAL_URL (Render-injected),
+      # PATH, NEXUS_WORKER_BOOTSTRAPPED (supervisor-internal).
+      - key: FREEAI_API_BASE_URL
+        sync: false
+      - key: FREE_PROVIDER_AGNES_ENABLED
+        sync: false
+      - key: FREE_PROVIDER_AIHORDE_ENABLED
+        sync: false
+      - key: FREE_PROVIDER_BAZAARLINK_ENABLED
+        sync: false
+      - key: FREE_PROVIDER_BYTEZ_ENABLED
+        sync: false
+      - key: FREE_PROVIDER_CLOUDFLARE_ENABLED
+        sync: false
+      - key: FREE_PROVIDER_FREEAI_ENABLED
+        sync: false
+      - key: FREE_PROVIDER_INFERENCE_NET_ENABLED
+        sync: false
+      - key: FREE_PROVIDER_KILO_ENABLED
+        sync: false
+      - key: FREE_PROVIDER_LONGCAT_ENABLED
+        sync: false
+      - key: FREE_PROVIDER_MORPH_ENABLED
+        sync: false
+      - key: FREE_PROVIDER_NARA_ENABLED
+        sync: false
+      - key: FREE_PROVIDER_NOVITA_ENABLED
+        sync: false
+      - key: FREE_PROVIDER_NSCALE_ENABLED
+        sync: false
+      - key: FREE_PROVIDER_POLLINATIONS_ENABLED
+        sync: false
+      - key: FREE_PROVIDER_PUBLICAI_ENABLED
+        sync: false
+      - key: FREE_PROVIDER_REQUESTY_ENABLED
+        sync: false
+      - key: FREE_PROVIDER_ROUTEWAY_ENABLED
+        sync: false
+      - key: FREE_PROVIDER_SAMBANOVA_ENABLED
+        sync: false
+      - key: FREE_PROVIDER_SEALION_ENABLED
+        sync: false
+      - key: FREE_PROVIDER_SENSENOVA_ENABLED
+        sync: false
+      - key: FREE_PROVIDER_TOKENHARBOR_ENABLED
+        sync: false
+      - key: FREE_PROVIDER_UNCLOSEAI_ENABLED
+        sync: false
+      - key: FREE_PROVIDER_XKIRO_ENABLED
+        sync: false
+      - key: FREE_PROVIDER_ZAI_ENABLED
+        sync: false
+      - key: AGENT_LOOP_MAX_OUTPUT_TOKENS
+        sync: false
+      - key: ALLOW_GITHUB_SYNC
+        sync: false
+      - key: DESH_API_BASE_URL
+        sync: false
+      - key: DISABLE_TURN_TIMEOUT
+        sync: false
+      - key: ENABLE_TURN_TIMEOUT
+        sync: false
+      - key: FREE_LLM_API_IMAGE_MODEL
+        sync: false
+      - key: FREE_TIER_USAGE_FILE
+        sync: false
+      - key: GEMINI_DAILY_BUDGET
+        sync: false
+      - key: GEMINI_DECISION_ENABLED
+        sync: false
+      - key: GITHUB_APP_INSTALLATION_ID
+        sync: false
+      - key: GITHUB_MCP_ALLOWED_REPOS
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: GSC_CLIENT_ID
+        sync: false
+      - key: GSC_CLIENT_SECRET
+        sync: false
+      - key: GSC_REFRESH_TOKEN
+        sync: false
+      - key: GSC_SITE_URL
+        sync: false
+      - key: GSC_SITE_URLS
+        sync: false
+      - key: HISTORY_WINDOW_TURNS
+        sync: false
+      - key: MCP_CONTEXT7_ENABLED
+        sync: false
+      - key: MCP_GITHUB_ENABLED
+        sync: false
+      - key: MCP_RAILWAY_ENABLED
+        sync: false
+      - key: MCP_SEARCH_CONSOLE_ENABLED
+        sync: false
+      - key: MCP_SENTRY_ENABLED
+        sync: false
+      - key: MCP_SEQUENTIAL_THINKING_ENABLED
+        sync: false
+      - key: MCP_STRIPE_ENABLED
+        sync: false
+      - key: MCP_SUPABASE_ENABLED
+        sync: false
+      - key: NEXUS_RESUME_STALENESS_MS
+        sync: false
+      - key: NEXUS_TURN_CHECKPOINTS_DIR
+        sync: false
+      - key: PARALLEL_CODERS_MAX
+        sync: false
+      - key: PUBLIC_URL
+        sync: false
+      - key: SITE_URL
+        sync: false
+      - key: RAILWAY_API_TOKEN
+        sync: false
+      - key: RAILWAY_MCP_ALLOW_WRITES
+        sync: false
+      - key: RENDER_OWNER_ID
+        sync: false
+      - key: SEARXNG_URL
+        sync: false
+      - key: SENTRY_AUTH_TOKEN
+        sync: false
+      - key: SENTRY_HOST
+        sync: false
+      - key: STRIPE_MCP_ALLOW_WRITES
+        sync: false
+      - key: STRIPE_SECRET_KEY
+        sync: false
+      - key: SUPABASE_ACCESS_TOKEN
+        sync: false
+      - key: SUPABASE_MCP_ALLOW_WRITES
+        sync: false
+      - key: SUPABASE_PROJECT_REF
+        sync: false
+      - key: TOOL_RESULT_MAX_CHARS
+        sync: false
   # Two-service split (RAM Wave2): second free web service from the
   # SAME repo/build, running the slim worker bundle (P07)
   # (verify + MCP children move here, out of the API service's
@@ -296,7 +447,7 @@ services:
   # https://website-builder-worker-de86.onrender.com, Oregon, Free,
   # build/start exactly as below, health check still the dashboard
   # default, env SERVICE_ROLE / NODE_ENV / NODE_VERSION /
-  # NODE_OPTIONS / MALLOC_ARENA_MAX / shared secret. It is NOT
+  # start-command heap cap / MALLOC_ARENA_MAX / shared secret. It is NOT
   # Blueprint-linked. Per Render's Blueprint docs ("Adding an
   # existing resource"), declaring it here with matching name/type
   # and its full current config makes the next sync ADOPT that
@@ -336,7 +487,13 @@ services:
     runtime: node
     region: oregon
     plan: free
-    buildCommand: npm install --include=dev && npm run build
+    buildCommand: npm ci --include=dev && npm run build:worker
+    branch: main
+    buildFilter:
+      ignoredPaths:
+        - "*.md"
+        - "docs/**"
+        - "findings/**"
     # P07 slim entry: same build, worker-only bundle (no vite/ts-morph/
     # genai import graph, ~80-95 MB less parent RSS for verify/MCP
     # peaks, plus bootstrap secret scrub). Rollback: dashboard/yaml
@@ -344,7 +501,7 @@ services:
     # worker branch in server.ts, same surface, fatter parent).
     # NOTE: the manually created dashboard service still starts
     # server.js until this line is mirrored there or adopted by sync.
-    startCommand: node dist-server/worker.js
+    startCommand: node --max-old-space-size=256 --max-semi-space-size=8 dist-server/worker.js
     healthCheckPath: /internal/health
     autoDeploy: true
     envVars:
@@ -352,8 +509,6 @@ services:
         value: production
       - key: NODE_VERSION
         value: "22"
-      - key: NODE_OPTIONS
-        value: --max-old-space-size=256 --max-semi-space-size=8
       - key: MALLOC_ARENA_MAX
         value: "2"
       # Yaml-only until the adopting sync (or a manual dashboard

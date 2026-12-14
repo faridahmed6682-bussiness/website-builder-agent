@@ -4,8 +4,9 @@
 // Exit 0 on pass, non-zero on failure.
 //
 // Config-only pins (R07-flags.md + DESIGN-two-service.md):
-//   - NODE_OPTIONS caps old-space at 256 AND semi-space at 8 on BOTH
-//     services (young gen default grows to ~64 MB under churn).
+//   - startCommand heap flags cap old-space at 256 AND semi-space
+//     at 8 on BOTH services (A15-H2: scoped to start so the build
+//     processes are not heap-capped by a NODE_OPTIONS env var).
 //   - MALLOC_ARENA_MAX=2 + MALLOC_TRIM_THRESHOLD_=65536 on both.
 //   - No --optimize-for-size anywhere (Node rejects it in
 //     NODE_OPTIONS; CPU cost unmeasured on a real turn).
@@ -124,13 +125,17 @@ check('render.yaml defines exactly the api + worker services', () => {
   assert.ok(api && worker);
 });
 
-check('both services cap old-space 256 + semi-space 8 (R07)', () => {
+check('both services cap old-space 256 + semi-space 8 on startCommand (R07/A15-H2)', () => {
   for (const svc of [api, worker]) {
     assert.ok(svc);
+    assert.ok(
+      svc.block.includes(`startCommand: node ${NODE_OPTIONS_VALUE} dist-server/`),
+      `${svc.name} startCommand must carry exactly "${NODE_OPTIONS_VALUE}"`,
+    );
     assert.strictEqual(
-      svc.env.get('NODE_OPTIONS')?.value,
-      NODE_OPTIONS_VALUE,
-      `${svc.name} NODE_OPTIONS must be exactly "${NODE_OPTIONS_VALUE}"`,
+      svc.env.get('NODE_OPTIONS'),
+      undefined,
+      `${svc.name} must not set NODE_OPTIONS env (it would heap-cap the build too)`,
     );
   }
   // test-r2-memory F1 pins the first cap <= 256; keep that true.
@@ -168,24 +173,29 @@ check('package.json start parity: api=server.js, worker=worker.js (P07)', () => 
   assert.strictEqual(pkg.scripts.start, 'node dist-server/server.js');
   assert.strictEqual(pkg.scripts['start:worker'], 'node dist-server/worker.js');
   assert.ok(api && worker);
+  // A15-H2: Render startCommands prepend the heap cap to the plain
+  // package.json start scripts (local `npm start` stays uncapped).
   assert.ok(
-    api.block.includes(`startCommand: ${pkg.scripts.start}`),
-    'api startCommand must match package.json start',
+    api.block.includes(`startCommand: node ${NODE_OPTIONS_VALUE} dist-server/server.js`),
+    'api startCommand must be heap-capped plain node on server.js',
   );
   assert.ok(
-    worker.block.includes(`startCommand: ${pkg.scripts['start:worker']}`),
-    'worker startCommand must match package.json start:worker (slim entry)',
+    worker.block.includes(`startCommand: node ${NODE_OPTIONS_VALUE} dist-server/worker.js`),
+    'worker startCommand must be heap-capped plain node on worker.js (slim entry)',
   );
   assert.ok(
-    !worker.block.includes('startCommand: node dist-server/server.js'),
+    !/startCommand:.*dist-server\/server\.js/.test(worker.block),
     'worker must not start the full bundle (P07 regression)',
   );
+  // A15-H2/A25-01: reproducible npm ci + per-role build (api builds
+  // client+server bundle, worker only its two bundles).
+  assert.ok(api.block.includes('buildCommand: npm ci --include=dev && npm run build:api'),
+    'api buildCommand must be npm ci + build:api');
+  assert.ok(worker.block.includes('buildCommand: npm ci --include=dev && npm run build:worker'),
+    'worker buildCommand must be npm ci + build:worker');
   for (const svc of [api, worker]) {
     assert.ok(svc);
-    assert.ok(
-      svc.block.includes('buildCommand: npm install --include=dev && npm run build'),
-      `${svc.name} buildCommand drifted`,
-    );
+    assert.ok(!svc.block.includes('npm install'), `${svc.name} must not use npm install (non-reproducible)`);
     assert.ok(/^ {2}- type: web$/m.test(svc.block), `${svc.name} must be type: web`);
     assert.ok(/^ {4}runtime: node$/m.test(svc.block), `${svc.name} runtime must be node`);
     assert.ok(/^ {4}region: oregon$/m.test(svc.block), `${svc.name} region must be oregon`);
@@ -217,7 +227,6 @@ check('worker env is minimal (no Firebase / key-pool / GitHub)', () => {
     'MALLOC_ARENA_MAX',
     'MALLOC_TRIM_THRESHOLD_',
     'NODE_ENV',
-    'NODE_OPTIONS',
     'NODE_VERSION',
     'SERVICE_ROLE',
     'WORKER_SHARED_SECRET',

@@ -1,0 +1,16 @@
+{
+  // Production build gate (A15-L5): typechecks shipped sources only,
+  // so a test/script-only type error cannot block a deploy and every
+  // Render build stops paying to check ~350 test files. The full
+  // check (tests + scripts included) stays `npm run lint` in CI.
+  "extends": "./tsconfig.json",
+  "exclude": [
+    "dist",
+    "server/agent/skills",
+    "server/agent/scaffold",
+    "server/agent/__tests__",
+    "server/worker/__tests__",
+    "src/lib/__tests__",
+    "scripts"
+  ]
+}
