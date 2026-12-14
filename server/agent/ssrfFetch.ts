@@ -513,6 +513,7 @@ export async function fetchAllowlisted(
       && !ArrayBuffer.isView(body as ArrayBufferView)
       && !(typeof Blob !== 'undefined' && body instanceof Blob)) {
       return res;
+    }
     // Pass1 A17-M3: credentials embedded in the Location are never
     // followed.
     next.username = '';

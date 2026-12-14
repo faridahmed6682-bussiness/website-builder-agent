@@ -35,7 +35,6 @@ import {
   withHeavyChildSlot,
   scrubbedChildEnv,
   projectScriptChildEnv,
-  installChildEnv,
   tscChildEnv,
   inlineSkillFullText
 } from './server/agent/geminiService.ts';
@@ -132,7 +131,6 @@ import { initDurableRegistries } from './server/agent/durableRegistries.ts';
 import { flushFileStoreMirrors, initFileStoreMirrors } from './server/agent/fileStoreMirror.ts';
 import { flushFreeTierCaps } from './server/agent/freeTierCaps.ts';
 import { flushDirectCache } from './server/agent/directTools.ts';
-import { flushTurnCheckpointCloudWrites } from './server/agent/turnState.ts';
 import { initDurableTurnStore, pruneDiskTurnCheckpoints, pruneDurableTurnCheckpoints } from './server/agent/durableTurnStore.ts';
 import { translateLivePage, normalizeTranslateLang } from './server/agent/liveTranslate.ts';
 import { registerLiveTabs, unregisterLiveTab } from './server/agent/liveKeepAlive.ts';
@@ -1374,7 +1372,7 @@ export async function startServer() {
   function fileListThrottleCheck(req: Request): { allowed: boolean; retryAfterSeconds: number } {
     return dualThrottleCheck(fileListThrottle, 20, 60_000, req);
   }
-  const cancelThrottle = new Map<string, { windowStart: number; count: number }>();
+  const cancelThrottle = new SlidingWindowBuckets();
   app.post('/api/auth/pair', toAsyncHandler(async (req, res) => {
     const pairVerdict = pairAttemptCheck(req);
     if (!pairVerdict.allowed) {
@@ -2767,12 +2765,12 @@ export async function startServer() {
   // registration/revocation are re-checked on every request, and
   // negatives are never cached (adding a key unlocks at once).
   const liveGateCache = new Map<string, number>();
-  const liveStartThrottle = new Map<string, { windowStart: number; count: number }>();
-  const liveHeavyThrottle = new Map<string, { windowStart: number; count: number }>();
-  const liveKeepaliveThrottle = new Map<string, { windowStart: number; count: number }>();
-  const liveStreamThrottle = new Map<string, { windowStart: number; count: number }>();
-  const liveInputThrottle = new Map<string, { windowStart: number; count: number }>();
-  const liveReadThrottle = new Map<string, { windowStart: number; count: number }>();
+  const liveStartThrottle = new SlidingWindowBuckets();
+  const liveHeavyThrottle = new SlidingWindowBuckets();
+  const liveKeepaliveThrottle = new SlidingWindowBuckets();
+  const liveStreamThrottle = new SlidingWindowBuckets();
+  const liveInputThrottle = new SlidingWindowBuckets();
+  const liveReadThrottle = new SlidingWindowBuckets();
   let liveStartsInFlight = 0;
   app.use('/api/browser/live', toAsyncHandler(async (req, res, next) => {
     res.setHeader('Cache-Control', 'no-store');
