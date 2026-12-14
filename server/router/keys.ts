@@ -186,7 +186,9 @@ function syncEnvKeys(): void {
       keys.push({
         id,
         provider,
-        name: `${provider} key ${String(suffix)} (env)`,
+        // Pass3 C13-L5: name by masked hint — the count-derived
+        // number collided after removal+addition.
+        name: `${provider} key …${value.slice(-4)} (env)`,
         key: value,
         source: 'env',
         cooldownUntil: 0,
@@ -1569,6 +1571,12 @@ export async function routerKeyStatus(ownerKey?: string, googleSub?: string | nu
   // (Gemini 500/day per project, configurable via GEMINI_DAILY_BUDGET;
   // Groq 1,000/day shared; OpenRouter 50/day shared).
   // C02-M5: collect ALL rows; priority dedupe below decides.
+  // Pass3 C13-H2: NO early-continue dedupe here. The old
+  // statusSeen() first-wins skip made the priority resolution
+  // below dead code: an env/secrets copy shadowed the caller's
+  // deletable pool row (no delete button, free-lane toggle hid).
+  // Every visible copy is collected; bestByValue picks by
+  // priority pool > dashboard > secrets > env.
   const gateLabelFor = async (provider: RouterProvider, apiKey: string, owner?: string | null): Promise<string | null> => {
     if (provider === 'gemini') {
       if (await isProjectOverDailyBudget(provider, apiKey, owner ?? undefined)) {
@@ -1726,16 +1734,11 @@ export async function routerKeyStatus(ownerKey?: string, googleSub?: string | nu
     if (!prev || entry.priority > prev.priority) bestByValue.set(dedupeKey, entry);
   }
   const kept = new Set([...bestByValue.values()].map((e) => e.row));
-  const seenIds = new Set<string>();
   for (const entry of collected) {
     if (!kept.has(entry.row)) continue;
-    // B13-M3: ids unique in the returned list (React keys).
-    if (seenIds.has(entry.row.id)) {
-      let suffix = 2;
-      while (seenIds.has(`${entry.row.id}-${String(suffix)}`)) suffix += 1;
-      entry.row.id = `${entry.row.id}-${String(suffix)}`;
-    }
-    seenIds.add(entry.row.id);
+    // Pass3 C13-M6: never mangle a duplicate id — the client
+    // separates its React key from the action id it sends back,
+    // so the real id must survive verbatim or delete 404s.
     list.push(entry.row);
   }
   return list;

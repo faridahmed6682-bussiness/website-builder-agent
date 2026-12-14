@@ -20,7 +20,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Mic, MicOff, PhoneOff, Loader2 } from 'lucide-react';
 import { LiveCallClient, type LiveCallState } from '../lib/liveCall';
-import { getFreshGoogleIdToken } from '../lib/useGoogleAuth';
+import { getFreshGoogleIdToken, trackGoogleAlignment } from '../lib/useGoogleAuth';
 
 export interface VoiceCallControl {
   end: () => void;
@@ -124,12 +124,14 @@ async function ensureBrowserCallSession(): Promise<{ ok: true } | { ok: false; m
           message: 'Sign in with Google first to start a live call, or use push-to-talk.',
         };
       }
-      const signInRes = await fetch('/api/google/signin', {
+      // Pass3 C27-M4: tracked alignment — sign-out awaits this too,
+      // and the header lets the server refuse it after disconnect.
+      const signInRes = await trackGoogleAlignment(fetch('/api/google/signin', {
         method: 'POST',
         credentials: 'include',
-        headers: { Authorization: `Bearer ${idToken}` },
+        headers: { Authorization: `Bearer ${idToken}`, 'x-google-align': '1' },
         signal: AbortSignal.timeout(PREPARE_FETCH_TIMEOUT_MS),
-      });
+      }));
       if (!signInRes.ok) {
         return {
           ok: false,

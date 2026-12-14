@@ -5066,6 +5066,9 @@ export async function startServer() {
     }
   }));
 
+  // Pass3 merge: secrets-save serialisation lives in mutateSecrets
+  // (C02-M4 mutex, same C13-M3 intent) — no second chain here.
+
   // Secrets: Save / sync API keys
   app.post('/api/secrets', toAsyncHandler(async (req, res) => {
     try {
@@ -5090,6 +5093,13 @@ export async function startServer() {
       // are known and never re-verified). Failed new keys are excluded
       // from the save and reported; one bad key never fails the sync.
       const keys = parseKeyConfigs(rawKeys);
+      // Pass3 C13-M2: per-provider cap BEFORE any live verify — a
+      // 60-300 key paste used to burn verifies, then 400 on the cap.
+      const postedPerProvider = new Map<string, number>();
+      for (const k of keys) postedPerProvider.set(k.provider, (postedPerProvider.get(k.provider) ?? 0) + 1);
+      if ([...postedPerProvider.values()].some((n) => n > 50)) {
+        return res.status(400).json({ error: 'Too many keys for one provider — at most 50 per provider.' });
+      }
       const current = await loadSecrets(googleSub ?? undefined);
       const knownValues = new Set(current.flatMap((k) => { const v=(k.apiKey||'').trim(); return v ? [`${k.provider}\u0000${v}`] : []; }));
       // S22-H2: throttle — saving verifies every NEW key against its
@@ -7648,6 +7658,19 @@ service cloud.firestore {
     const configured = isGoogleSignInConfigured();
     res.json({ configured, clientId: null });
   });
+  // Pass3 C27-M4: disconnect tombstones. A late alignment POST
+  // (x-google-align: 1) carrying a just-disconnected pairing must
+  // not resurrect its identity/owner claim; an explicit sign-in
+  // (no header) clears the tombstone. Entries expire in 10 min.
+  const googleDisconnectTombstones = new Map<string, number>();
+  const tombstoneFor = (pairingId: string | null): number | null => {
+    if (!pairingId) return null;
+    const at = googleDisconnectTombstones.get(pairingId);
+    if (at === undefined) return null;
+    if (Date.now() - at > 600_000) { googleDisconnectTombstones.delete(pairingId); return null; }
+    return at;
+  };
+
   app.post('/api/google/signin', toAsyncHandler(async (req, res) => {
     try {
       // The Firebase ID token rides ONLY as an Authorization Bearer
@@ -7688,6 +7711,11 @@ service cloud.firestore {
       // (forceNew, same as pair/local-session) before adoption/store.
       let registryKnown = await ensurePairingRegistryReady();
       const presentedPairingId = resolvePairingId(req);
+      const isAlignmentPost = req.headers['x-google-align'] === '1';
+      const tombstoneAtStart = tombstoneFor(presentedPairingId);
+      if (isAlignmentPost && tombstoneAtStart !== null) {
+        return res.status(409).json({ success: false, error: 'This browser was just signed out — sign in again to continue.' });
+      }
       // R2-P3-S06-M1: a hydrate timeout/cooldown means the registry
       // state is unknown — the presented id may be revoked in the
       // cloud record not yet seen. Storing identity and registering
@@ -7791,6 +7819,13 @@ service cloud.firestore {
         clearPairingIdCookie(res, req);
         return res.status(403).json({ success: false, error: 'This browser pairing was revoked by the owner. Pair again to continue.' });
       }
+      // Pass3 C27-M4: a disconnect landing during this handler
+      // tombstones the presented pairing — abort before storing
+      // (explicit sign-in racing sign-out: sign-out wins).
+      if (tombstoneFor(presentedPairingId) !== tombstoneAtStart
+        && tombstoneFor(presentedPairingId) !== null) {
+        return res.status(409).json({ success: false, error: 'Sign-out completed first — sign in again to continue.' });
+      }
       const identity = await storeFirebaseIdentity(pairingId, profile);
       // R2-P3-S06-M1: re-check revocation AFTER the store — a revoke
       // landing during the store await deleted the old identity,
@@ -7874,7 +7909,15 @@ service cloud.firestore {
         clearPairingIdCookie(res, req);
         return res.status(403).json({ success: false, error: 'This browser pairing was revoked by the owner. Pair again to continue.' });
       }
-      res.json({ success: true, pairingId, uid: identity.uid, email: identity.email, name: identity.name ?? null, picture: identity.picture ?? null, role: identity.role, ...(identity.warning ? { warning: identity.warning } : {}) });
+      if (tombstoneFor(presentedPairingId) !== tombstoneAtStart
+        && tombstoneFor(presentedPairingId) !== null) {
+        await disconnectFirebaseIdentity(pairingId).catch(() => undefined);
+        return res.status(409).json({ success: false, error: 'Sign-out completed first — sign in again to continue.' });
+      }
+      if (presentedPairingId) googleDisconnectTombstones.delete(presentedPairingId);
+      // Pass3 C27-L5c: pairingId is the HttpOnly cookie's value —
+      // never echo it to page JS.
+      res.json({ success: true, uid: identity.uid, email: identity.email, name: identity.name ?? null, picture: identity.picture ?? null, role: identity.role, ...(identity.warning ? { warning: identity.warning } : {}) });
     } catch (err: unknown) {
       // L6: the outer catch used to return 400 for every error,
       // including the storeFirebaseIdentity persistence failure
@@ -7911,7 +7954,11 @@ service cloud.firestore {
           if (profile.uid !== slotUid) {
             return res.json({ ...slot, mismatch: true, tokenUid: profile.uid });
           }
-        } catch { /* invalid/expired bearer — slot answer stands */ }
+        } catch {
+          // Pass3 C27-M2: distinguish "bad bearer" from "no bearer"
+          // so the client force-refresh recovery can actually fire.
+          return res.json({ ...slot, authRejected: true });
+        }
       }
       res.json(slot);
     } catch (err: unknown) { res.status(500).json({ error: errMsg(err) }); }
@@ -7924,6 +7971,16 @@ service cloud.firestore {
       if (!pairingId) return res.status(401).json({ error: 'Sign in with Google first — disconnect needs a signed-in account.' });
       const result = await disconnectFirebaseIdentity(pairingId);
       if (!result.success) return res.status(500).json({ error: result.error || 'Could not disconnect Google.' });
+      // Pass3 C27-M4/L5d: tombstone this pairing against late
+      // alignment POSTs. Sign-out = this browser + slot; the
+      // Firebase refresh token is deliberately not revoked
+      // server-side (other devices stay signed in).
+      googleDisconnectTombstones.set(pairingId, Date.now());
+      while (googleDisconnectTombstones.size > 500) {
+        const oldest = googleDisconnectTombstones.keys().next().value;
+        if (!oldest) break;
+        googleDisconnectTombstones.delete(oldest);
+      }
       // R2-P2-S06-L1: sign-out also relinquishes owner powers held
       // by this pairing — they used to survive disconnect on the
       // pairing cookie alone. A later verified-admin sign-in on
@@ -7944,7 +8001,8 @@ service cloud.firestore {
         registerPairing(freshPairingId, { claimOwnerIfNone: false });
         await flushPairingRegistryToCloud();
       } catch { /* cookie still rotates */ }
-      res.json({ success: true, ownerRelinquished, pairingId: freshPairingId });
+      void freshPairingId; // Pass3 C27-L5c: cookie value stays HttpOnly-only
+      res.json({ success: true, ownerRelinquished });
     } catch (err: unknown) { res.status(500).json({ error: errMsg(err) }); }
   }));
 

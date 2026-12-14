@@ -47,8 +47,7 @@ interface GoogleSignInButtonProps {
 }
 
 export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({ auth, variant = 'drawer', disabled = false }) => {
-  const { user, signingIn, loading, configured, error, signIn, signOut } = auth; // A27-M4: loading disables too
-  const [signingOut, setSigningOut] = useState(false);
+  const { user, signingIn, signingOut, loading, configured, error, signIn, signOut } = auth; // A27-M4: loading disables too
   const [localError, setLocalError] = useState<string | null>(null);
   const [avatarBroken, setAvatarBroken] = useState(false);
   // R2-P2-S25-L21: stale sign-out error/avatar must not follow a
@@ -59,21 +58,21 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({ auth, va
   // A27-L4: only https avatar URLs, never leak the page URL.
   const picture = user?.picture && /^https:\/\//i.test(user.picture) ? user.picture : undefined;
   useEffect(() => { setLocalError(null); setAvatarBroken(false); }, [userKey]);
+  // Pass3 C27-L5a: a changed picture URL for the same account
+  // retries the image instead of keeping the letter fallback.
+  useEffect(() => { setAvatarBroken(false); }, [picture]);
   // B27-L3: a later successful refresh clearing the hook error also
   // clears the stale local sign-out error.
   useEffect(() => { if (!error) setLocalError(null); }, [error]);
 
+  // Pass3 C27-L5b: signingOut is hook state — drawer + inline
+  // instances disable together.
   const handleSignOut = async () => {
-    setSigningOut(true);
     setLocalError(null);
     try {
       await signOut();
     } catch (err: unknown) {
-      // signOut already sets the hook error and (by design) leaves the
-      // user signed in; the local copy is what this row renders.
       setLocalError(err instanceof Error ? err.message : 'Google থেকে সাইন আউট হয়নি — আবার চেষ্টা করুন।');
-    } finally {
-      setSigningOut(false);
     }
   };
 
@@ -154,7 +153,7 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({ auth, va
       <div className="flex items-center gap-2 min-w-0 flex-wrap">
         <button
           onClick={() => { void signIn(); }}
-          disabled={signingIn || loading || disabled}
+          disabled={signingIn || signingOut || loading || disabled}
           title={configured ? 'Google দিয়ে সাইন ইন করুন — আপনার key pool দেখতে' : 'Google sign-in is not set up yet — Firebase config is missing on this server'}
           className="flex items-center gap-1.5 px-2.5 py-1.5 bg-white hover:bg-slate-100 disabled:opacity-60 text-slate-800 rounded-lg text-xs font-semibold transition-colors flex-shrink-0"
         >
@@ -169,7 +168,7 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({ auth, va
     <div className="px-3 pt-3">
       <button
         onClick={() => { void signIn(); }}
-        disabled={signingIn || loading || disabled}
+        disabled={signingIn || signingOut || loading || disabled}
         title={configured ? 'Google দিয়ে সাইন ইন করুন — আপনার key pool দেখতে' : 'Google sign-in is not set up yet — Firebase config is missing on this server'}
         className="w-full min-h-[40px] py-2 px-3 bg-white hover:bg-slate-100 disabled:opacity-60 text-slate-800 rounded-xl font-semibold text-xs flex items-center justify-center gap-2 transition-colors"
       >

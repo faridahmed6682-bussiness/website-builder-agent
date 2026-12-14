@@ -216,8 +216,9 @@ export function saveAccountKeys(accountId: string, keys: KeyConfig[]): void {
 export async function saveAccountKeysAndSync(
   accountId: string,
   keys: KeyConfig[],
+  timeoutMs?: number,
 ): Promise<{ ok: boolean; rejected: SyncRejectedItem[]; error?: string }> {
-  return persistKeyListAndSync(accountStorageKey(accountId), keys);
+  return persistKeyListAndSync(accountStorageKey(accountId), keys, timeoutMs);
 }
 
 export function addAccountKey(accountId: string, keyData: Partial<KeyConfig>): KeyConfig {
@@ -383,6 +384,9 @@ function persistKeyList(storageKey: string, keys: KeyConfig[]): void {
 async function persistKeyListAndSync(
   storageKey: string,
   keys: KeyConfig[],
+  // Pass3 C13-M2: bulk chunk saves verify sequentially server-side
+  // and need a longer window than the 30 s single-save default.
+  timeoutMs = 30_000,
 ): Promise<{ ok: boolean; rejected: SyncRejectedItem[]; error?: string }> {
   try {
     localStorage.setItem(storageKey, JSON.stringify(keys));
@@ -403,7 +407,7 @@ async function persistKeyListAndSync(
       body: JSON.stringify({ keys }),
       // R2-P3-S26-M1: a hung sync POST wedged the modal's serial
       // mutation queue forever (every control disabled, no cancel).
-      signal: AbortSignal.timeout(30_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     const ct = res.headers.get('content-type') || '';
     const data: unknown = ct.includes('application/json') ? await res.json().catch(() => null) : null;
@@ -459,8 +463,9 @@ export interface SyncRejectedItem {
 
 export async function saveLocalKeysAndSync(
   keys: KeyConfig[],
+  timeoutMs?: number,
 ): Promise<{ ok: boolean; rejected: SyncRejectedItem[]; error?: string }> {
-  return persistKeyListAndSync(STORAGE_KEY, keys);
+  return persistKeyListAndSync(STORAGE_KEY, keys, timeoutMs);
 }
 
 // Self-heal after a server redeploy wiped the server's key stores

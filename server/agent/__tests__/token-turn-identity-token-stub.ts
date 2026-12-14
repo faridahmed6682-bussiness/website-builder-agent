@@ -12,3 +12,8 @@ export async function getFreshGoogleIdToken(): Promise<string | undefined> {
   if (process.env.TOKEN_TEST_SIGNED_OUT === '1') return undefined;
   return 'fake-id-token-abc-123';
 }
+
+export async function getFreshGoogleIdTokenWithUid(): Promise<{ uid: string; token: string } | undefined> {
+  const token = await getFreshGoogleIdToken();
+  return token ? { uid: 'token-test-uid', token } : undefined;
+}

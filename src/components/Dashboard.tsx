@@ -13,12 +13,16 @@ import { GoogleSignInButton } from './GoogleSignInButton';
 import type { GoogleAuthState } from '../lib/useGoogleAuth';
 import { getFreshGoogleIdToken } from '../lib/useGoogleAuth';
 import { freeTierBannerCopy, getUseFreeLanes, setUseFreeLanes, type FreeTierStatus } from '../lib/freeTier';
+import { applyBulkChunkResults, type BulkKeyResultRow } from '../lib/bulkKeyResults';
 
 type Tab = 'keys' | 'usage' | 'chain' | 'projects' | 'jobs';
 
 // ---- API response shapes (narrowed from unknown JSON below) -------------
 interface ProviderKey {
   id: string;
+  /** Pass3 C13-M6: original server id for actions; `id` may carry a
+   * client-side uniqueness suffix for React keys only. */
+  actionId?: string;
   name: string;
   provider: string;
   source: string;
@@ -178,7 +182,7 @@ async function loadJson(res: Response): Promise<unknown> {
   return data;
 }
 
-function isProviderKey(value: unknown): value is ProviderKey {
+function isProviderKey(value: unknown): value is Omit<ProviderKey, 'actionId'> {
   if (!isRecord(value)) return false;
   // B13-L3: optional fields are type-validated too — a malformed
   // limitLabel/retryInSec must not reach the render.
@@ -210,7 +214,7 @@ function asProviderKeys(value: unknown): ProviderKey[] {
     }
     seenIds.add(id);
     out.push({
-      id, name: k.name, provider: k.provider, source: k.source, status: k.status,
+      id, actionId: k.id, name: k.name, provider: k.provider, source: k.source, status: k.status,
       uses: k.uses,
       ...(k.limitLabel ? { limitLabel: k.limitLabel } : {}),
       ...(k.retryInSec !== undefined ? { retryInSec: k.retryInSec } : {}),
@@ -415,7 +419,29 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
   dashUidRef.current = dashUid;
   const openRef = useRef(open);
   openRef.current = open;
-  const keyMutationAbortRef = useRef<AbortController | null>(null);
+  // Pass3 C13-M5: a SET of abort controllers + one busy flag —
+  // add/bulk/remove are mutually exclusive and close/identity
+  // aborts every in-flight mutation, not just the latest.
+  const keyMutationAbortsRef = useRef<Set<AbortController>>(new Set());
+  const keyMutationBusyRef = useRef(false);
+  const [keyMutationBusy, setKeyMutationBusy] = useState(false);
+  const abortKeyMutations = (): void => {
+    for (const c of keyMutationAbortsRef.current) c.abort();
+    keyMutationAbortsRef.current.clear();
+  };
+  const beginKeyMutation = (): AbortController | null => {
+    if (keyMutationBusyRef.current) return null;
+    keyMutationBusyRef.current = true;
+    setKeyMutationBusy(true);
+    const controller = new AbortController();
+    keyMutationAbortsRef.current.add(controller);
+    return controller;
+  };
+  const endKeyMutation = (controller: AbortController): void => {
+    keyMutationAbortsRef.current.delete(controller);
+    keyMutationBusyRef.current = false;
+    setKeyMutationBusy(false);
+  };
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [addingKey, setAddingKey] = useState(false);
   const [tab, setTab] = useState<Tab>('keys');
@@ -514,13 +540,20 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
   useEffect(() => {
     if (prevDashUidRef.current !== dashUid) {
       prevDashUidRef.current = dashUid;
-      keyMutationAbortRef.current?.abort();
+      abortKeyMutations();
       setKeys([]);
       setKeysLoaded(false);
       setNewKey('');
       setBulkText('');
       setBulkGroup('');
       setBulkResults([]);
+      // Pass3 C13-M4: usage/projects/chain/error are identity-
+      // scoped too — never render under the next account.
+      setUsage(null);
+      setAgentUsage(null);
+      setProjects([]);
+      setChain(null);
+      setError(null);
       // B09-L2: prior account's jobs/prompt/selection never linger.
       setJobs([]);
       setJobPrompt('');
@@ -532,11 +565,18 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
     if (!open) {
       // B13-H3/L5: close cancels in-flight key mutations and clears
       // bulk results too — stale outcomes must not greet reopen.
-      keyMutationAbortRef.current?.abort();
+      abortKeyMutations();
+      setKeys([]);
       setKeysLoaded(false);
       setNewKey('');
       setBulkText('');
       setBulkGroup('');
+      // Pass3 C13-M4: no previous-session flash on reopen.
+      setUsage(null);
+      setAgentUsage(null);
+      setProjects([]);
+      setChain(null);
+      setError(null);
       // C09-L6: keep jobs + prev-status on close so terminal
       // notifications still fire with the panel closed (uid change
       // above still clears them — no prior-account leakage).
@@ -607,7 +647,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
   }, [open, tab, selectedJobId]);
 
   const addKey = async () => {
-    if (!newKey.trim() || addingKeyRef.current) return;
+    if (!newKey.trim() || addingKeyRef.current || keyMutationBusyRef.current) return;
     // A13-M6: never send a key to the wrong provider — detect the
     // prefix and block a mismatch before anything leaves the browser.
     const detected = detectKeyProvider(newKey.trim());
@@ -619,14 +659,15 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
       setError('key-র ধরন চেনা যায়নি — Gemini (AIza…/AQ.…), Groq (gsk_…) বা OpenRouter (sk-or-v1-…) key বসান।');
       return;
     }
+    const abort = beginKeyMutation();
+    if (!abort) return;
     addingKeyRef.current = true;
     setAddingKey(true);
     setLoading(true);
+    const submittedKey = newKey;
     // B13-H3: capture identity; an account switch (or close) during
     // the verify must not land/report under the new account.
     const capturedUid = dashUidRef.current;
-    const abort = new AbortController();
-    keyMutationAbortRef.current = abort;
     try {
       const res = await fetch('/api/router/keys', {
         method: 'POST',
@@ -640,7 +681,8 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
       // before the !res.ok check ever ran.
       await loadJson(res);
       if (dashUidRef.current !== capturedUid || !openRef.current) return;
-      setNewKey('');
+      // Pass3 C13-L1: clear only the submitted value.
+      setNewKey((cur) => (cur === submittedKey ? '' : cur));
       void load();
     } catch (e: unknown) {
       if (dashUidRef.current === capturedUid && openRef.current) {
@@ -648,29 +690,37 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
           ? 'key যাচাইয়ে দেরি হচ্ছে — Keys তালিকা দেখে আবার চেষ্টা করুন।'
           : errorMessage(e));
       }
-    } finally { addingKeyRef.current = false; setAddingKey(false); setLoading(false); }
+    } finally { addingKeyRef.current = false; setAddingKey(false); setLoading(false); endKeyMutation(abort); }
   };
 
   const removeKey = async (id: string, label?: string) => {
+    if (keyMutationBusyRef.current) return;
     // C-LOW-17: confirm before a destructive delete. B13-L2: name
     // the exact row (provider + hint) so same-name keys are not
     // deleted by guesswork.
     if (!window.confirm(`Remove this provider key${label ? ` (${label})` : ''}? This cannot be undone.`)) return;
+    const abort = beginKeyMutation();
+    if (!abort) return;
     const capturedUid = dashUidRef.current;
     // S25 L6: the DELETE result used to be ignored entirely — a failed
     // delete was only discoverable because the key reappeared after
     // the refresh. Surface the failure instead of reloading over it.
     try {
-      const res = await fetch(`/api/router/keys/${encodeURIComponent(id)}`, { method: 'DELETE', signal: AbortSignal.timeout(30_000) });
+      const res = await fetch(`/api/router/keys/${encodeURIComponent(id)}`, { method: 'DELETE', signal: combinedAbortSignal(abort.signal, 30_000) });
       const d: unknown = await parseJsonSafe(res);
       // R2-P3-S25-M1: a 2xx wake-up HTML body is not a removal — only
       // a JSON record confirms it, else the key silently stayed.
       if (!res.ok || !isRecord(d)) throw new Error(d === null ? 'The server is waking up — the key was not removed. Please try again in a few seconds.' : (isRecord(d) ? asString(d.error) : undefined) || 'Could not remove the key — please try again.');
-      if (dashUidRef.current === capturedUid) void load();
+      if (dashUidRef.current === capturedUid && openRef.current) void load();
     } catch (e: unknown) {
-      setError(e instanceof Error && (e.name === 'TimeoutError' || e.name === 'AbortError')
-        ? 'key মুছতে দেরি হচ্ছে — আবার চেষ্টা করুন।'
-        : errorMessage(e));
+      // Pass3 C13-M5: identity-guard the error like add's.
+      if (dashUidRef.current === capturedUid && openRef.current && !abort.signal.aborted) {
+        setError(e instanceof Error && (e.name === 'TimeoutError' || e.name === 'AbortError')
+          ? 'key মুছতে দেরি হচ্ছে — আবার চেষ্টা করুন।'
+          : errorMessage(e));
+      }
+    } finally {
+      endKeyMutation(abort);
     }
   };
 
@@ -680,14 +730,16 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
   // only provider + a 4-char hint.
   // (bulk state declared with the other key state above)
   const [bulkBusy, setBulkBusy] = useState(false);
-  type BulkResult = { provider: string; hint: string; status: 'added' | 'exists' | 'failed' | 'unrecognized'; message?: string };
+  type BulkResult = BulkKeyResultRow;
   const [bulkResults, setBulkResults] = useState<BulkResult[]>([]);
 
   const detectProvider = detectKeyProvider;
 
   const addBulkKeys = async () => {
     const lines = bulkText.split('\n').map((l) => l.trim()).filter(Boolean);
-    if (!lines.length || bulkBusy) return;
+    if (!lines.length || bulkBusy || keyMutationBusyRef.current) return;
+    const abort = beginKeyMutation();
+    if (!abort) return;
     setBulkBusy(true);
     setBulkResults([]);
     // B13-H3: capture identity + an abort handle (close/identity
@@ -695,8 +747,6 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
     // state write, so chunks never land in another account and a
     // closed modal is never repopulated.
     const capturedUid = dashUidRef.current;
-    const abort = new AbortController();
-    keyMutationAbortRef.current = abort;
     const identityGone = (): boolean => dashUidRef.current !== capturedUid || !openRef.current || abort.signal.aborted;
 
     const results: BulkResult[] = [];
@@ -761,33 +811,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
             for (const item of chunkItems) {
               results[item.resultIdx] = { provider: item.provider, hint: item.hint, status: 'failed', message: msg };
             }
-          } else if (isRecord(d) && (Array.isArray(d.added) || Array.isArray(d.rejected))) {
-            const addedArr = Array.isArray(d.added) ? d.added : [];
-            const rejArr = Array.isArray(d.rejected) ? d.rejected : [];
-            for (const a of addedArr) {
-              if (!isRecord(a)) continue;
-              const idx = asNumber(a.index);
-              const item = idx !== undefined ? chunkItems[idx] : undefined;
-              if (item) {
-                results[item.resultIdx] = { provider: item.provider, hint: item.hint, status: 'added' };
-              }
-            }
-            for (const r of rejArr) {
-              if (!isRecord(r)) continue;
-              const idx = asNumber(r.index);
-              const item = idx !== undefined ? chunkItems[idx] : undefined;
-              const st = asString(r.status);
-              const status: BulkResult['status'] =
-                st === 'exists' || st === 'unrecognized' || st === 'failed' ? st : 'failed';
-              if (item) {
-                results[item.resultIdx] = {
-                  provider: item.provider,
-                  hint: item.hint,
-                  status,
-                  message: asString(r.reason) || 'ব্যর্থ হয়েছে',
-                };
-              }
-            }
+          } else if (applyBulkChunkResults(results, chunkItems, d)) {
+            // Pass3 C13-H1: index / results[] / hint-only contracts
+            // all map here; added wins, unmentioned = unconfirmed.
           } else {
             // R2-P1-S25-L2: a 200 in any other shape — say plainly
             // the reply was unexpected and point at the Keys list.
@@ -814,7 +840,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
     // B13-H3: identity changed / modal closed mid-bulk — write
     // nothing back (the identity/close effect already cleared the
     // drafts); already-submitted chunks are visible on next load.
-    if (identityGone()) return;
+    if (identityGone()) { endKeyMutation(abort); return; }
     if (stoppedForIdentity) {
       setError('অ্যাকাউন্ট বদলে গেছে — বাকি key যোগ করা হয়নি। আবার চেষ্টা করুন।');
     }
@@ -822,6 +848,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
     // R2-P2-S25-L1: keep failed/unrecognized lines for fix/retry —
     // only added/exists lines leave the box.
     setBulkText(lines.filter((_, i) => results[i]?.status === 'failed' || results[i]?.status === 'unrecognized').join('\n'));
+    endKeyMutation(abort);
     void load();
   };
 
@@ -1107,7 +1134,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                   (the server scopes it by the signed-in identity). */}
               {googleAuth && (
                 <div className="flex items-center justify-between gap-2 mb-3">
-                  <GoogleSignInButton auth={googleAuth} variant="inline" disabled={addingKey || bulkBusy} />
+                  <GoogleSignInButton auth={googleAuth} variant="inline" disabled={addingKey || bulkBusy || keyMutationBusy} />
                   {googleAuth.user && (
                     <span className="text-[10px] text-slate-500 flex-shrink-0">আপনার অ্যাকাউন্টের key pool</span>
                   )}
@@ -1131,12 +1158,15 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                   {freeTierBannerCopy(freeTierStatus ?? null, Boolean(googleAuth?.user)).body}
                 </p>
               )}
-              {googleAuth?.user && googleAuth.user.role !== 'admin'
+              {/* Pass3: visible to every signed-in key holder
+                  (default OFF) unless the server explicitly says
+                  the free tier is closed. */}
+              {googleAuth?.user
                 && keysLoaded && ownPoolKeys(keys).length > 0
-                && (freeTierStatus?.available === true || useFreeLanes) && (
+                && (freeTierStatus?.available !== false || useFreeLanes) && (
                 <div className="flex items-start justify-between gap-3 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 mb-3">
                   <p className="text-[11px] text-emerald-100/90 leading-relaxed">
-                    <span className="font-bold">ফ্রি সার্ভিস ব্যবহার করুন</span> — চালু করলে চ্যাট ও ওয়েবসাইট
+                    <span className="font-bold">ফ্রি লেন ব্যবহার করুন</span> — চালু করলে চ্যাট ও ওয়েবসাইট
                     বানানোর টার্নে নিজের API key-এর বদলে ফ্রি মডেল চলবে (টার্নের সংখ্যার সীমা নেই, একসঙ্গে একজন ফ্রি
                     ব্যবহারকারী; কিছু টুল ফ্রিতে নেই; কিছু ফ্রি মডেল আপনার প্রম্পট, কোড ও চ্যাটের ইতিহাস দেখতে বা শেখার কাজে ব্যবহার করতে পারে — গোপন/ব্যক্তিগত কিছু দেবেন না)।
                     ব্যাকগ্রাউন্ড জব ও লাইভ কল সবসময় নিজের key দিয়েই চলবে। বন্ধ থাকলে সাধারণত নিজের key চলবে — তবে নিজের
@@ -1146,7 +1176,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                     type="button"
                     role="switch"
                     aria-checked={useFreeLanes}
-                    aria-label="ফ্রি সার্ভিস ব্যবহার করুন"
+                    aria-label="ফ্রি লেন ব্যবহার করুন"
                     onClick={() => {
                       const next = !useFreeLanes;
                       // A13-M7: only flip when the choice persisted.
@@ -1169,7 +1199,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
               </p>
               <div className="space-y-2 mb-4">
                 {keys.length === 0 && !error && keysLoaded && <p className="text-xs text-slate-500">এখনো কোনো API key নেই — নিচে যোগ করুন।</p>}
-                {keys.map((k) => (
+                {keys.slice(0, 50).map((k) => (
                   // R3 N2: the row must fit 360px with the Remove button
                   // on-screen — the left group shrinks (min-w-0) and the
                   // name + status truncate into it; the uses count hides
@@ -1191,27 +1221,31 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                       <span className="hidden sm:inline text-slate-500">· {k.uses} uses</span>
                     </div>
                     {(k.source === 'dashboard' || k.source === 'pool') && (
-                      <button onClick={() => void removeKey(k.id, `${k.provider}${k.hint ? ` ${k.hint}` : ''}${k.group ? ` · ${k.group}` : ''}`)} className="p-1.5 flex-shrink-0 text-slate-400 hover:text-rose-400" title="Remove key" aria-label="Remove key">
+                      <button disabled={keyMutationBusy} onClick={() => void removeKey(k.actionId ?? k.id, `${k.provider}${k.hint ? ` ${k.hint}` : ''}${k.group ? ` · ${k.group}` : ''}`)} className="p-1.5 flex-shrink-0 text-slate-400 hover:text-rose-400" title="Remove key" aria-label="Remove key">
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
                     )}
                   </div>
                 ))}
+                {keys.length > 50 && (
+                  <p className="text-[11px] text-slate-500">আরও {String(keys.length - 50)}টি key আছে — প্রথম ৫০টি দেখানো হচ্ছে।</p>
+                )}
               </div>
               <div className="flex gap-2">
-                <select aria-label="Key provider" value={newProvider} onChange={(e) => { setNewProvider(e.target.value); }} className="bg-slate-800 border border-slate-700 rounded-xl px-2 py-2 text-xs text-white">
+                <select disabled={keyMutationBusy} aria-label="Key provider" value={newProvider} onChange={(e) => { setNewProvider(e.target.value); }} className="bg-slate-800 border border-slate-700 rounded-xl px-2 py-2 text-xs text-white">
                   <option value="gemini">Gemini</option>
                   <option value="groq">Groq</option>
                   <option value="openrouter">OpenRouter</option>
                 </select>
                 <input
                   type="password"
+                  disabled={keyMutationBusy}
                   value={newKey}
                   onChange={(e) => { setNewKey(e.target.value); }}
                   placeholder="Paste a provider API key…" aria-label="Provider API key" autoComplete="off" spellCheck={false}
                   className="flex-1 min-w-0 bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none"
                 />
-                <button onClick={() => void addKey()} disabled={!newKey.trim() || addingKey} className="px-3 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold flex items-center gap-1">
+                <button onClick={() => void addKey()} disabled={!newKey.trim() || addingKey || keyMutationBusy} className="px-3 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold flex items-center gap-1">
                   <Plus className="w-3.5 h-3.5" /> Add
                 </button>
               </div>
@@ -1224,12 +1258,14 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                 </p>
                 <input
                   type="text"
+                  disabled={keyMutationBusy}
                   value={bulkGroup}
                   onChange={(e) => { setBulkGroup(e.target.value); }}
                   placeholder="Gmail / Group নাম (ঐচ্ছিক, যেমন account1@gmail.com)" aria-label="Gmail / group name (optional)"
                   className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none mb-2"
                 />
                 <textarea
+                  disabled={keyMutationBusy}
                   value={bulkText}
                   onChange={(e) => { setBulkText(e.target.value); }}
                   placeholder={'AIza… / AQ.…\ngsk_…\nsk-or-v1-…'}
@@ -1238,7 +1274,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                   className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none font-mono resize-y"
                 />
                 <div className="flex items-center gap-2 mt-2">
-                  <button onClick={() => void addBulkKeys()} disabled={!bulkText.trim() || bulkBusy} className="px-3 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold flex items-center gap-1">
+                  <button onClick={() => void addBulkKeys()} disabled={!bulkText.trim() || bulkBusy || keyMutationBusy} className="px-3 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold flex items-center gap-1">
                     {bulkBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />} সবগুলো যোগ করুন
                   </button>
                   {bulkResults.length > 0 && (
@@ -1249,7 +1285,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                 </div>
                 {bulkResults.length > 0 && (
                   <div className="space-y-1.5 mt-3">
-                    {bulkResults.map((r, i) => (
+                    {bulkResults.slice(0, 50).map((r, i) => (
                       <div key={i} className="flex items-center gap-2 bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs">
                         <span className={`w-2 h-2 rounded-full shrink-0 ${r.status === 'added' ? 'bg-emerald-400' : r.status === 'exists' ? 'bg-amber-400' : 'bg-rose-400'}`} />
                         <span className="text-white font-medium">{r.provider}</span>
@@ -1260,6 +1296,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                         {r.message && <span className="text-slate-400 truncate">{r.message}</span>}
                       </div>
                     ))}
+                    {bulkResults.length > 50 && (
+                      <p className="text-[11px] text-slate-500">আরও {String(bulkResults.length - 50)}টি ফল আছে — প্রথম ৫০টি দেখানো হচ্ছে।</p>
+                    )}
                   </div>
                 )}
               </div>
@@ -1279,23 +1318,29 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
               </div>
               {usage.byModel.length === 0 && <p className="text-xs text-slate-500">No LLM usage yet — send a message and it appears here, per model and per step.</p>}
               <div className="space-y-2">
-                {usage.byModel.map((m) => (
+                {usage.byModel.slice(0, 50).map((m) => (
                   <div key={m.model} className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs flex flex-wrap gap-x-2 justify-between">
                     <span className="text-white font-mono break-all min-w-0">{m.model}{m.estimated ? ' ~est' : ''}</span>
                     <span className="text-slate-400">{m.requests} req · {m.promptTokens.toLocaleString()} in / {m.completionTokens.toLocaleString()} out</span>
                   </div>
                 ))}
+                {usage.byModel.length > 50 && (
+                  <p className="text-[11px] text-slate-500">আরও {String(usage.byModel.length - 50)}টি মডেল আছে — প্রথম ৫০টি দেখানো হচ্ছে।</p>
+                )}
               </div>
               {(usage.byKey?.length ?? 0) > 0 && (
                 <div className="mt-4">
                   <p className="text-xs font-semibold text-white mb-2">Per-key requests</p>
                   <div className="space-y-1.5">
-                    {(usage.byKey ?? []).map((k) => (
+                    {(usage.byKey ?? []).slice(0, 50).map((k) => (
                       <div key={k.keyPrefix} className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs flex flex-wrap gap-x-2 justify-between">
                         <span className="text-white font-mono">key {k.keyPrefix}…</span>
                         <span className="text-slate-400">{k.requests} req · last {k.lastUsedAt ? new Date(k.lastUsedAt).toLocaleString('bn-BD') : '—'}</span>
                       </div>
                     ))}
+                    {(usage.byKey ?? []).length > 50 && (
+                      <p className="text-[11px] text-slate-500">আরও {String((usage.byKey ?? []).length - 50)}টি key আছে — প্রথম ৫০টি দেখানো হচ্ছে।</p>
+                    )}
                   </div>
                 </div>
               )}
@@ -1312,7 +1357,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                     Main-loop turns the router store never sees — planner, coder, reviewer, parallel coders, vision. “~est” means the provider did not report usage, so the number is a character-count estimate. Tester makes no model calls, so it is always 0.
                   </p>
                   <div className="space-y-1.5 mb-4">
-                    {agentTotals(agentUsage).map(([agent, a]) => (
+                    {agentTotals(agentUsage).slice(0, 50).map(([agent, a]) => (
                       <div key={agent} className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
                         <span className="text-white font-medium">{agent}{a.estimated ? ' ~est' : ''}</span>
                         <span className="text-slate-500 font-mono truncate max-w-[45%]">{[...a.models].join(', ') || '—'}</span>
@@ -1364,12 +1409,15 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
               <p className="text-xs text-slate-500 mb-3 break-words">Catalog: {chain.catalog?.total ?? 0} live models ({(chain.catalog?.sources ?? []).join(', ')})</p>
               <p className="text-[11px] text-slate-500 mb-3 leading-relaxed">Chain-এর অবস্থা পুরো সার্ভারের — অন্য ব্যবহারকারীর সীমায় পৌঁছানো মডেলও এখানে limited দেখাতে পারে।</p>
               <div className="space-y-2">
-                {(chain.chain ?? []).map((e, i) => (
+                {(chain.chain ?? []).slice(0, 50).map((e, i) => (
                   <div key={`${e.provider}-${e.model}-${String(i)}`} className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs flex flex-wrap gap-x-2 justify-between items-center">
                     <span className="text-white font-mono break-all min-w-0">#{i + 1} {e.model}</span>
                     <span className="text-slate-400">{e.provider} · tier {e.tier} · {e.healthy ? 'healthy' : `limited (${e.limitLabel || e.limitKind || ''})`}</span>
                   </div>
                 ))}
+                {(chain.chain ?? []).length > 50 && (
+                  <p className="text-[11px] text-slate-500">আরও {String((chain.chain ?? []).length - 50)}টি এন্ট্রি আছে — প্রথম ৫০টি দেখানো হচ্ছে।</p>
+                )}
               </div>
               <p className="text-[11px] text-slate-500 mt-3">Quality-ordered failover: on 429 / 5xx / timeout the request moves to the next entry, same task, same tier if possible. Hydrogen is first for coding, rotated across the available Gemini keys before any fallback.</p>
             </div>
