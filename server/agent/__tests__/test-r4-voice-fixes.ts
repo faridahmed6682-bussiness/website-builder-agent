@@ -29,6 +29,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import WebSocket from 'ws';
 import { initServerAuth } from '../../auth.ts';
+import { registerPairing } from '../pairingRegistry.ts';
 import {
   attachVoiceLive,
   activeVoiceLiveCount,
@@ -275,6 +276,7 @@ const KEYS = ['key-A-111111'];
 async function main(): Promise<void> {
   process.env.SERVER_AUTH_TOKEN = TEST_TOKEN;
   await initServerAuth();
+  registerPairing('eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', { claimOwnerIfNone: false }); // pass1 A08-03 registered pairing
 
   // --- R4-1 source pins -------------------------------------------------
   check('R4-1: onLiveMessage accepts setupComplete only from the current attempt (settle identity)', () => {

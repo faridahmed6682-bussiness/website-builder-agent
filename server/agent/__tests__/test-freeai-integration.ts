@@ -173,7 +173,7 @@ await check('jobs, voice transcribe/speak and live-call are gated for free-tier 
   const createJobCall = serverTs.indexOf('job = await createJob(');
   assert.ok(jobsGate > 0 && jobsGate < createJobCall);
   assert.ok(serverTs.includes('FREE_TIER_VOICE_MESSAGE_BN'));
-  assert.ok(serverTs.includes('freeTierVoiceGate: (upgradeReq) => freeTierOnlyCaller(upgradeReq)'));
+  assert.ok(serverTs.includes('freeTierVoiceGate: (upgradeReq) => voiceCallerGated(upgradeReq)'));
   assert.ok(voiceLiveTs.includes('deps.freeTierVoiceGate'));
   // Eligibility itself also refuses jobs (defence in depth).
   const jobEligibility = evaluateFreeTierEligibility({

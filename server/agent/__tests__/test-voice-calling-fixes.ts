@@ -22,6 +22,8 @@ import {
   type VoiceLiveOptions,
   type VoiceTurnRequest,
 } from '../voiceLive.ts';
+import { registerPairing } from '../pairingRegistry.ts';
+import { ensureSessionAccess } from '../sessionOwnership.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..', '..', '..');
@@ -107,6 +109,8 @@ async function startWsHost(
 }
 
 async function run(): Promise<void> {
+  registerPairing('cccccccccccccccccccccccccccccccc', { claimOwnerIfNone: false }); // pass1 A08-03
+  ensureSessionAccess('conv-fix', 'cccccccccccccccccccccccccccccccc');
   // 1. classifyLiveError model-error detection & key scrubbing
   check('classifyLiveError marks WS 1008 model-not-found as isModelError', () => {
     const err = Object.assign(

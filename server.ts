@@ -81,7 +81,7 @@ import { canonicalizePath, canonicalInside } from './server/agent/pathSafety.ts'
 import { createJob, listJobs, getJob, cancelJob, cancelJobsForPairing, startJobWorker, stopJobWorker, JOB_QUEUE_FULL_MESSAGE, JOB_PAIRING_QUOTA_MESSAGE, MAX_JOB_PROMPT_CHARS, JobDeferredError, referencedJobPairingIds, type Job } from './server/agent/jobs.ts';
 import { mountRouter, routerStatus, routerUsageSummary } from './server/router/index.ts';
 import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion, flushPersistedUsage } from './server/agent/usage.ts';
-import { addRouterKey, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo, hasAnyConfiguredRouterKey, hasAnyRouterKey, type RouterProvider } from './server/router/keys.ts';
+import { addRouterKey, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo, hasAnyConfiguredRouterKey, hasAnyRouterKey, hasOwnRouterKey, type RouterProvider } from './server/router/keys.ts';
 import { classifyTask } from './server/agent/llmClient.ts';
 import { freeTierEnabled, shouldApplyFreeTierCaps, admitFreeTurn, releaseFreeSlot, ensureFreeTierCapsReady, noteFreeTierOwnerTurnStart, noteFreeTierOwnerTurnEnd, touchFreeTierOwnerTurn, touchFreeSlot, freeTierVisitorStatus, FREE_TIER_MESSAGES } from './server/agent/freeTierCaps.ts';
 import { freeProviderLaneStatus } from './server/agent/freeProviders.ts';
@@ -134,7 +134,7 @@ import { flushDirectCache } from './server/agent/directTools.ts';
 import { flushTurnCheckpointCloudWrites } from './server/agent/turnState.ts';
 import { initDurableTurnStore, pruneDiskTurnCheckpoints, pruneDurableTurnCheckpoints } from './server/agent/durableTurnStore.ts';
 import { translateLivePage, normalizeTranslateLang } from './server/agent/liveTranslate.ts';
-import { registerLiveTabs } from './server/agent/liveKeepAlive.ts';
+import { registerLiveTabs, unregisterLiveTab } from './server/agent/liveKeepAlive.ts';
 import { searchWeb } from './server/agent/webSearch.ts';
 import { attachVoiceLive, closeAllVoiceLiveSessions, closeVoiceLiveSessionsForOwner, bindVoiceConversationId, VOICE_LIVE_MODELS } from './server/agent/voiceLive.ts';
 import { registerPairing, removePairing, revokePairing, listPairings, adoptOwnerPairing, isPairingRevoked, isOwnerPairing, ensurePairingRegistryReady, flushPairingRegistryToCloud, canOwnerCancelRevokedWork, relinquishOwnerPairing, waitForPairingRegistryHydrated, onPairingRegistryHydrated, listRevokedPairingIds, setPairingReferenceProvider } from './server/agent/pairingRegistry.ts';
@@ -144,6 +144,7 @@ import { flushBuildCache } from './server/agent/buildCache.ts';
 import { handleVoiceSpeak, TTS_MODELS } from './server/agent/voiceTts.ts';
 import { createVoiceTurnExecutor } from './server/agent/voiceTaskBridge.ts';
 import { fetchAllowlisted, isSsrfRefusal } from './server/agent/ssrfFetch.ts';
+import { readCappedBodyText } from './server/agent/cappedBody.ts';
 import { registerInternalRoutes, resolveServiceRole } from './server/worker/internalRoutes.ts';
 import { startWorker } from './server/worker/workerBoot.ts';
 import { purgeWorkerMcp } from './server/mcp/remoteTransport.ts';
@@ -1359,7 +1360,14 @@ export async function startServer() {
     // UI isOwner:false until some other /api call hydrates.
     await ensurePairingRegistryReady();
     const pairingId = resolvePairingId(req);
-    res.json({ pairingId, isOwner: pairingId !== null && isOwnerPairing(pairingId) });
+    res.json({
+      pairingId,
+      isOwner: pairingId !== null && isOwnerPairing(pairingId),
+      // Pass1 A08-14: own-pairing registration state, so the voice
+      // client can fail fast instead of guessing from dead fields.
+      registered: pairingId !== null && listPairings().some((entry) => entry.id === pairingId),
+      revoked: isPairingRevoked(pairingId),
+    });
   }));
   // Local / Termux session bootstrap: only active when neither server-lock
   // nor Google sign-in is configured. Mints the same-origin nexus_pair_id
@@ -1558,12 +1566,18 @@ export async function startServer() {
   // transcribe/speak, live-call — so caps cannot be bypassed
   // through a side door (R04 §5). Owner/admin/own-key callers and
   // the no-lane deployment are never gated (old behaviour).
-  // A01-L8: eligibility-unknown (identity/pool read failure) fails
-  // CLOSED for these own-key-only surfaces (owner already returned
-  // above); env keys are the owner's, never the visitor's own.
-  async function freeTierOnlyCaller(req: { headers: { cookie?: string | string[]; authorization?: string | string[] } }): Promise<boolean> {
-    if (!freeTierEnabled()) return false;
-    if (isOwnerRequest(req)) return false;
+  // Eligibility-unknown (identity/pool read failure) is NOT
+  // gated: the normal path surfaces that failure honestly.
+  // Pass1 A08-01/A07-C1: own-key verdict for own-key-only surfaces
+  // (voice, live browser). Env/shared keys and the legacy pool are
+  // NOT the caller's own keys (hasOwnRouterKey) — counting them let
+  // keyless/cookie-less callers spend the owner's keys and browse
+  // signed in as the owner. 'unknown' = identity/pool read failure:
+  // voice/live fail closed on it, free-tier job gating does not.
+  async function ownKeyGateVerdict(
+    req: { headers: { cookie?: string | string[]; authorization?: string | string[] } },
+  ): Promise<'allow' | 'deny' | 'unknown'> {
+    if (isOwnerRequest(req)) return 'allow';
     const pairingId = resolvePairingId(req);
     let uid: string | null = null;
     let isAdmin = false;
@@ -1583,25 +1597,30 @@ export async function startServer() {
           isAdmin = identity.role === 'admin';
         }
       } catch {
-        return true; // fail closed for non-owner voice/jobs
+        return 'unknown';
       }
     }
-    if (isAdmin) return false;
+    if (isAdmin) return 'allow';
     try {
-      // Voice/jobs/live are own-key-only surfaces: gated exactly
-      // when the caller has no USABLE own keys (the chat free-lane
-      // toggle does not unlock them).
-      const hasOwnKeys = await hasAnyRouterKey(
-        undefined,
-        ownerKeyForPairing(pairingId),
-        uid,
-        null,
-        { excludeEnv: true },
-      );
-      return shouldApplyFreeTierCaps({ enabled: true, isOwner: false, isAdmin, hasOwnKeys });
+      const hasOwnKeys = await hasOwnRouterKey(ownerKeyForPairing(pairingId), uid);
+      return hasOwnKeys ? 'allow' : 'deny';
     } catch {
-      return true;
+      return 'unknown';
     }
+  }
+  async function freeTierOnlyCaller(req: { headers: { cookie?: string | string[]; authorization?: string | string[] } }): Promise<boolean> {
+    if (!freeTierEnabled()) return false;
+    const verdict = await ownKeyGateVerdict(req);
+    // Eligibility-unknown is NOT gated here (jobs): the normal path
+    // surfaces that failure honestly.
+    return verdict === 'deny';
+  }
+  // Voice gate for attachVoiceLive: own-key-only regardless of the
+  // free tier, fail closed (throw) on eligibility-unknown.
+  async function voiceCallerGated(req: { headers: { cookie?: string | string[]; authorization?: string | string[] } }): Promise<boolean> {
+    const verdict = await ownKeyGateVerdict(req);
+    if (verdict === 'unknown') throw new Error('voice gate eligibility unknown');
+    return verdict === 'deny';
   }
   const FREE_TIER_JOBS_MESSAGE_BN = 'ফ্রি সার্ভিসে ব্যাকগ্রাউন্ড জব চলবে না — চ্যাটে সরাসরি কাজ করুন, অথবা Keys ট্যাবে নিজের ফ্রি API key যোগ করুন।';
   const FREE_TIER_VOICE_MESSAGE_BN = 'ফ্রি সার্ভিসে ভয়েস চলবে না — লিখে মেসেজ পাঠান, অথবা Keys ট্যাবে নিজের ফ্রি API key যোগ করুন।';
@@ -2661,8 +2680,74 @@ export async function startServer() {
   // a restart whose boot hydrate was skipped or failed would 403 the
   // owner's own tab. The cookie routes do their own ensure (they
   // hydrate the cookie claims, not this map).
-  app.use('/api/browser/live', toAsyncHandler(async (_req, _res, next) => {
+  // Pass1 A07-C1/H2/L1: the live browser is owner/admin/own-key +
+  // REGISTERED-pairing only. The worker's cookie stores are global —
+  // every live session opens signed in with the stored cookies — so
+  // a keyless visitor, a cookie-less legacy caller, or an invented
+  // pairing id must never reach any live route. Positive verdicts
+  // cache per pairing for 5 min (frame/input routes are frequent);
+  // registration/revocation are re-checked on every request, and
+  // negatives are never cached (adding a key unlocks at once).
+  const liveGateCache = new Map<string, number>();
+  const liveStartThrottle = new Map<string, { windowStart: number; count: number }>();
+  const liveHeavyThrottle = new Map<string, { windowStart: number; count: number }>();
+  const liveKeepaliveThrottle = new Map<string, { windowStart: number; count: number }>();
+  const liveStreamThrottle = new Map<string, { windowStart: number; count: number }>();
+  const liveInputThrottle = new Map<string, { windowStart: number; count: number }>();
+  const liveReadThrottle = new Map<string, { windowStart: number; count: number }>();
+  let liveStartsInFlight = 0;
+  app.use('/api/browser/live', toAsyncHandler(async (req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
     await ensureLiveSessionOwnersReady();
+    await ensurePairingRegistryReady();
+    if (!isOwnerRequest(req)) {
+      const pairingId = resolvePairingId(req);
+      const registered = pairingId !== null
+        && !isPairingRevoked(pairingId)
+        && listPairings().some((entry) => entry.id === pairingId);
+      if (!registered) {
+        return res.status(403).json({
+          success: false,
+          code: 'LIVE_BROWSER_PAIRING_REQUIRED',
+          error: 'লাইভ ব্রাউজার শুধু মালিক ও নিজের API key থাকা ব্যবহারকারীর জন্য — Keys ট্যাবে নিজের ফ্রি API key যোগ করুন। (Live browser needs your own API key — add one in the Keys tab.)',
+        });
+      }
+      const cachedUntil = liveGateCache.get(pairingId as string) ?? 0;
+      if (cachedUntil <= Date.now()) {
+        const verdict = await ownKeyGateVerdict(req);
+        if (verdict === 'unknown') {
+          return res.status(503).json({ success: false, code: 'LIVE_BROWSER_GATE_UNAVAILABLE', error: 'Could not verify your keys — please try again.' });
+        }
+        if (verdict === 'deny') {
+          return res.status(403).json({
+            success: false,
+            code: 'LIVE_BROWSER_OWN_KEY_REQUIRED',
+            error: 'লাইভ ব্রাউজার শুধু মালিক ও নিজের API key থাকা ব্যবহারকারীর জন্য — Keys ট্যাবে নিজের ফ্রি API key যোগ করুন। (Live browser needs your own API key — add one in the Keys tab.)',
+          });
+        }
+        if (liveGateCache.size > 1000) liveGateCache.clear();
+        liveGateCache.set(pairingId as string, Date.now() + 5 * 60 * 1000);
+      }
+    }
+    // Pass1 A07-H2: dual pairing+IP throttles by route weight. Wake
+    // loops, pool exhaustion and large-transfer hogging were
+    // unbounded; input/read caps stay generous for panel polling.
+    const path = req.path;
+    const throttle = path === '/start'
+      ? dualThrottleCheck(liveStartThrottle, 10, 60_000, req)
+      : ((path === '/google-cookies' || path === '/site-cookies') && req.method !== 'GET') || path === '/pdf' || path.startsWith('/downloads/')
+        ? dualThrottleCheck(liveHeavyThrottle, 5, 60_000, req)
+        : path === '/keepalive'
+          ? dualThrottleCheck(liveKeepaliveThrottle, 12, 60_000, req)
+          : path === '/stream'
+            ? dualThrottleCheck(liveStreamThrottle, 20, 60_000, req)
+            : path === '/action' || path === '/input' || path === '/upload'
+              ? dualThrottleCheck(liveInputThrottle, 900, 60_000, req)
+              : dualThrottleCheck(liveReadThrottle, 600, 60_000, req);
+    if (!throttle.allowed) {
+      res.setHeader('Retry-After', String(throttle.retryAfterSeconds));
+      return res.status(429).json({ success: false, error: 'Too many live browser requests — please wait a minute and try again.' });
+    }
     next();
   }));
 
@@ -2681,6 +2766,12 @@ export async function startServer() {
   }));
 
   app.post('/api/browser/live/start', toAsyncHandler(async (req, res) => {
+    // Pass1 A07-H2: global live-start concurrency bound.
+    if (liveStartsInFlight >= 4) {
+      res.setHeader('Retry-After', '5');
+      return res.status(429).json({ success: false, error: 'Too many live browser starts at once — retry in a few seconds.' });
+    }
+    liveStartsInFlight += 1;
     try {
       const body = bodyRecord(req);
       // R2-P2-S08-L7: validate types explicitly — a non-string url
@@ -2732,6 +2823,8 @@ export async function startServer() {
         return;
       }
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to start a live browser session') });
+    } finally {
+      liveStartsInFlight -= 1;
     }
   }));
 
@@ -2802,7 +2895,7 @@ export async function startServer() {
       if ('error' in validatedInput) {
         return res.status(400).json({ success: false, error: validatedInput.error });
       }
-      await liveInput(sessionId, event);
+      await liveInput(sessionId, validatedInput.event);
       res.json({ success: true });
     } catch (err: unknown) {
       if (isWorkerSessionGoneError(err)) {
@@ -2815,16 +2908,25 @@ export async function startServer() {
   }));
 
   app.post('/api/browser/live/close', toAsyncHandler(async (req, res) => {
+    let sessionId = '';
     try {
-      const sessionId = strVal(bodyRecord(req).sessionId);
+      sessionId = strVal(bodyRecord(req).sessionId);
       if (!sessionId) return res.status(400).json({ success: false, error: 'sessionId is required' });
       // S18-H8: a pairing may only close a live session it opened.
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
         return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
       }
       await closeLiveSession(sessionId);
+      unregisterLiveTab(sessionId);
       res.json({ success: true });
     } catch (err: unknown) {
+      // Pass1 A07-L11: close is idempotent — an already-dead tab is
+      // the desired end state, not a 502.
+      if (isWorkerSessionGoneError(err)) {
+        unregisterLiveTab(sessionId);
+        res.json({ success: true, sessionGone: true });
+        return;
+      }
       // R4 S03-L7: a close that 409s while the user has taken over
       // answers the typed pause like the other 11 routes, not a
       // generic 502.
@@ -2871,7 +2973,15 @@ export async function startServer() {
         return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
       }
       const snapshot = await getLiveSnapshot(sessionId);
-      res.json({ success: true, ...snapshot });
+      // Pass1 A07-L12: cap at the HTTP layer (worker body already
+      // capped; the panel gets a truncation flag, not 256 KB).
+      const aria = typeof snapshot.ariaSnapshot === 'string' ? snapshot.ariaSnapshot : '';
+      res.json({
+        success: true,
+        ...snapshot,
+        ariaSnapshot: aria.slice(0, 64_000),
+        ...(aria.length > 64_000 ? { truncated: true } : {}),
+      });
     } catch (err: unknown) {
       if (isWorkerSessionGoneError(err)) {
         res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
@@ -2920,7 +3030,9 @@ export async function startServer() {
   app.post('/api/browser/live/keepalive', (req, res) => {
     try {
       const body = bodyRecord(req);
-      const ids = Array.isArray(body.sessionIds) ? body.sessionIds.filter((id): id is string => typeof id === 'string') : [];
+      const ids = Array.isArray(body.sessionIds)
+        ? body.sessionIds.filter((id): id is string => typeof id === 'string' && id.length <= 128).slice(0, 16)
+        : [];
       // S18-H8: a pairing may only keep alive its own live sessions —
       // foreign ids are dropped, never registered.
       const owner = ownerKeyForPairing(resolvePairingId(req));
@@ -2946,7 +3058,7 @@ export async function startServer() {
       const body = bodyRecord(req);
       const sessionId = strVal(body.sessionId);
       const query = strVal(body.query);
-      const index = Number(body.index) || 0;
+      const index = Math.min(10_000, Math.max(0, Math.floor(Number(body.index) || 0)));
       if (!sessionId || !query) return res.status(400).json({ success: false, error: 'sessionId and query are required' });
       // S18-H8: find reads that session's page — a pairing may only
       // search a live session it opened.
@@ -3013,6 +3125,9 @@ export async function startServer() {
       const fileName = strVal(body.fileName);
       const base64 = strVal(body.base64);
       if (!sessionId || !fileName || !base64) return res.status(400).json({ success: false, error: 'sessionId, fileName and base64 are required' });
+      if (fileName.length > 255 || strVal(body.mimeType).length > 128 || strVal(body.selector).length > 2000) {
+        return res.status(400).json({ success: false, error: 'fileName, mimeType or selector is too long' });
+      }
       // S18-H8: an upload lands a file on that session's page — a
       // pairing may only upload to a live session it opened.
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
@@ -3132,6 +3247,12 @@ export async function startServer() {
     try {
       const sessionId = strVal(req.params.sessionId);
       if (!sessionId) return res.status(400).json({ success: false, error: 'sessionId is required' });
+      // Pass1 A07-C1: cookie VALUES are owner-only, always — a
+      // non-owner who legitimately opened a session (own keys) still
+      // never receives the stored sign-in's values.
+      if (!isOwnerRequest(req)) {
+        return res.status(403).json({ success: false, code: 'COOKIE_VALUES_OWNER_ONLY', error: 'Cookie values belong to the owner.' });
+      }
       // S18-H8: cookies are that session's signed-in identity — a
       // pairing may only harvest a live session it opened.
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
@@ -3206,7 +3327,7 @@ export async function startServer() {
         return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
       }
       const popups = await listLivePopups(sessionId);
-      res.json({ success: true, sessionId, popups });
+      res.json({ success: true, sessionId, popups: Array.isArray(popups) ? popups.slice(0, 50) : popups });
     } catch (err: unknown) {
       if (isWorkerSessionGoneError(err)) {
         res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
@@ -3257,7 +3378,7 @@ export async function startServer() {
         return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
       }
       const permissions = await listLivePermissions(sessionId);
-      res.json({ success: true, sessionId, permissions });
+      res.json({ success: true, sessionId, permissions: Array.isArray(permissions) ? permissions.slice(0, 50) : permissions });
     } catch (err: unknown) {
       if (isWorkerSessionGoneError(err)) {
         res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
@@ -3519,9 +3640,9 @@ export async function startServer() {
       return;
     }
     res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Connection', 'keep-alive');
-    const state = { closed: false, inFlight: false, failures: 0 };
+    const state = { closed: false, inFlight: false, failures: 0, lastFrameKey: '', lastWriteAtMs: Date.now() };
     // R-HIGH-2: the 600 ms interval could overlap getLiveFrame calls
     // (slow worker → concurrent frames, out-of-order writes, writes after
     // the client disconnected). One frame in flight at a time, and every
@@ -3540,6 +3661,20 @@ export async function startServer() {
         const frame = await getLiveFrame(sessionId);
         state.failures = 0;
         if (isClosed()) return;
+        // Pass1 A07-L13: identical frames are not re-sent (a static
+        // page re-sent ~6.7 MB every 600 ms); a comment heartbeat
+        // every ~15 s keeps proxies/clients aware the stream lives.
+        const image = typeof frame.image === 'string' ? frame.image : '';
+        const frameKey = `${String(image.length)}:${image.slice(0, 64)}:${image.slice(-64)}`;
+        if (frameKey === state.lastFrameKey) {
+          if (Date.now() - state.lastWriteAtMs > 15_000) {
+            state.lastWriteAtMs = Date.now();
+            res.write(': heartbeat\n\n');
+          }
+          return;
+        }
+        state.lastFrameKey = frameKey;
+        state.lastWriteAtMs = Date.now();
         // R1 L5: no width/height — the frame fetch returns raw JPEG
         // bytes with no dimensions (see the /frame route).
         res.write(`data: ${JSON.stringify({ type: 'frame', image: frame.image })}\n\n`);
@@ -3655,6 +3790,17 @@ export async function startServer() {
     }
     return false;
   };
+  // Pass1 A07-M3: per-store mutex around seal+gate+claim+worker
+  // write+flush — concurrent import/delete used to interleave claim
+  // and worker state (delete releasing a claim under a landing
+  // import, two imports disagreeing whose cookies survived).
+  const cookieStoreMutexes = new Map<string, Promise<unknown>>();
+  function runCookieStoreExclusive<T>(store: 'google' | 'site', fn: () => Promise<T>): Promise<T> {
+    const prior = cookieStoreMutexes.get(store) ?? Promise.resolve();
+    const run = prior.then(fn, fn);
+    cookieStoreMutexes.set(store, run.catch(() => undefined));
+    return run;
+  }
   app.get('/api/browser/live/google-cookies', toAsyncHandler(async (req, res) => {
     try {
       // R4 S03-M3: a status GET never seals — the seal lives only in
@@ -3673,7 +3819,7 @@ export async function startServer() {
     }
   }));
 
-  app.post('/api/browser/live/google-cookies', toAsyncHandler(async (req, res) => {
+  app.post('/api/browser/live/google-cookies', toAsyncHandler((req, res) => runCookieStoreExclusive('google', async () => {
     try {
       await ensureCookieStoreClaimsReady();
       await sealCookieStoreIfOccupied('google', getGoogleCookiesStatus);
@@ -3703,7 +3849,7 @@ export async function startServer() {
         // R2-P1-S08-L7: restore ownerBefore, not just release — when
         // the import reclaimed an 'unknown'-sealed store, releasing
         // would spend the seal without a successful import.
-        if (owner !== 'legacy' && (ownerBefore === null || ownerBefore === 'unknown')) {
+        if (owner !== 'legacy' && ownerBefore !== owner) {
           restoreCookieStoreOwner('google', ownerBefore);
           await flushCookieStoreClaimsToCloud();
         }
@@ -3715,7 +3861,7 @@ export async function startServer() {
       // squatting the store, and answer non-success so the panel
       // keeps the user's file/paste for a retry.
       if (status.count === 0) {
-        if (owner !== 'legacy' && (ownerBefore === null || ownerBefore === 'unknown')) {
+        if (owner !== 'legacy' && ownerBefore !== owner) {
           restoreCookieStoreOwner('google', ownerBefore);
           await flushCookieStoreClaimsToCloud();
         }
@@ -3735,11 +3881,14 @@ export async function startServer() {
       res.json({ success: true, stored: status.stored, domains: status.domains, count: status.count, ...(status.secondaryMirrorFailed ? { secondaryMirrorFailed: true, warning: 'The saved sign-in was stored, but the backup worker could not be reached — it will be retried automatically. A tab opened on the backup worker may open unsigned until then.' } : {}) });
     } catch (err: unknown) {
       if (errNum(err, 'status') === 404) return res.status(502).json({ success: false, error: googleCookiesPending });
+      if (/cookies\.txt|No valid cookies|No Google sign-in cookies|too many/i.test(errMsg(err))) {
+        return res.status(400).json({ success: false, error: errMsg(err, 'Failed to import Google cookies') });
+      }
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to import Google cookies') });
     }
-  }));
+  })));
 
-  app.delete('/api/browser/live/google-cookies', toAsyncHandler(async (req, res) => {
+  app.delete('/api/browser/live/google-cookies', toAsyncHandler((req, res) => runCookieStoreExclusive('google', async () => {
     try {
       await ensureCookieStoreClaimsReady();
       await sealCookieStoreIfOccupied('google', getGoogleCookiesStatus);
@@ -3758,7 +3907,7 @@ export async function startServer() {
       if (errNum(err, 'status') === 404) return res.status(502).json({ success: false, error: googleCookiesPending });
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to clear stored Google cookies') });
     }
-  }));
+  })));
 
   // --- All-sites sign-in cookies (Phase 4): same proxy shape as the
   // Google import above, without the Google-only filter — the user
@@ -3784,7 +3933,7 @@ export async function startServer() {
     }
   }));
 
-  app.post('/api/browser/live/site-cookies', toAsyncHandler(async (req, res) => {
+  app.post('/api/browser/live/site-cookies', toAsyncHandler((req, res) => runCookieStoreExclusive('site', async () => {
     try {
       await ensureCookieStoreClaimsReady();
       await sealCookieStoreIfOccupied('site', getSiteCookiesStatus);
@@ -3814,7 +3963,7 @@ export async function startServer() {
         // R2-P1-S08-L7: restore ownerBefore, not just release — when
         // the import reclaimed an 'unknown'-sealed store, releasing
         // would spend the seal without a successful import.
-        if (owner !== 'legacy' && (ownerBefore === null || ownerBefore === 'unknown')) {
+        if (owner !== 'legacy' && ownerBefore !== owner) {
           restoreCookieStoreOwner('site', ownerBefore);
           await flushCookieStoreClaimsToCloud();
         }
@@ -3826,7 +3975,7 @@ export async function startServer() {
       // squatting the store, and answer non-success so the panel
       // keeps the user's file/paste for a retry.
       if (status.count === 0) {
-        if (owner !== 'legacy' && (ownerBefore === null || ownerBefore === 'unknown')) {
+        if (owner !== 'legacy' && ownerBefore !== owner) {
           restoreCookieStoreOwner('site', ownerBefore);
           await flushCookieStoreClaimsToCloud();
         }
@@ -3843,11 +3992,14 @@ export async function startServer() {
       res.json({ success: true, stored: status.stored, domains: status.domains, count: status.count, ...(status.secondaryMirrorFailed ? { secondaryMirrorFailed: true, warning: 'The saved sign-in was stored, but the backup worker could not be reached — it will be retried automatically. A tab opened on the backup worker may open unsigned until then.' } : {}) });
     } catch (err: unknown) {
       if (errNum(err, 'status') === 404) return res.status(502).json({ success: false, error: siteCookiesPending });
+      if (/cookies\.txt|No valid cookies|too many/i.test(errMsg(err))) {
+        return res.status(400).json({ success: false, error: errMsg(err, 'Failed to import site cookies') });
+      }
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to import site cookies') });
     }
-  }));
+  })));
 
-  app.delete('/api/browser/live/site-cookies', toAsyncHandler(async (req, res) => {
+  app.delete('/api/browser/live/site-cookies', toAsyncHandler((req, res) => runCookieStoreExclusive('site', async () => {
     try {
       await ensureCookieStoreClaimsReady();
       await sealCookieStoreIfOccupied('site', getSiteCookiesStatus);
@@ -3864,7 +4016,7 @@ export async function startServer() {
       if (errNum(err, 'status') === 404) return res.status(502).json({ success: false, error: siteCookiesPending });
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to clear stored site cookies') });
     }
-  }));
+  })));
 
   // Google sign-in (2026-12-06, Firebase Auth): the Firebase Auth
   // `uid` for this request's browser slot, or null when signed out.
@@ -7144,12 +7296,57 @@ service cloud.firestore {
     }
     next();
   }
-  app.post('/api/voice/transcribe', voiceThrottleGuard, largeBodyGuard, express.raw({ type: 'audio/*', limit: '10mb' }), toAsyncHandler(async (req, res) => {
-    try {
-      // Free tier: no voice model use (R04 §5).
-      if (await freeTierOnlyCaller(req)) {
-        return res.status(403).json({ success: false, error: FREE_TIER_VOICE_MESSAGE_BN, code: 'FREE_TIER_DISABLED', messageBn: FREE_TIER_VOICE_MESSAGE_BN });
+  // Pass1 A08-01/02: voice HTTP is registered-pairing + owner/admin/
+  // own-key only (env/legacy keys are not the caller's), checked
+  // BEFORE the raw audio body is parsed, with a global concurrency
+  // bound — 20 concurrent 10 MB transcribes could OOM the instance.
+  let voiceHttpInFlight = 0;
+  const VOICE_HTTP_MAX_CONCURRENT = 3;
+  function voiceGateGuard(req: Request, res: Response, next: NextFunction): void {
+    void (async (): Promise<void> => {
+      await ensurePairingRegistryReady();
+      if (!isOwnerRequest(req)) {
+        const pairingId = resolvePairingId(req);
+        const registered = pairingId !== null
+          && !isPairingRevoked(pairingId)
+          && listPairings().some((entry) => entry.id === pairingId);
+        if (!registered) {
+          res.status(403).json({ success: false, error: FREE_TIER_VOICE_MESSAGE_BN, code: 'FREE_TIER_DISABLED', messageBn: FREE_TIER_VOICE_MESSAGE_BN });
+          return;
+        }
+        const verdict = await ownKeyGateVerdict(req);
+        if (verdict === 'unknown') {
+          res.status(503).json({ success: false, error: 'Could not verify your keys — please try again.', code: 'VOICE_GATE_UNAVAILABLE' });
+          return;
+        }
+        if (verdict === 'deny') {
+          res.status(403).json({ success: false, error: FREE_TIER_VOICE_MESSAGE_BN, code: 'FREE_TIER_DISABLED', messageBn: FREE_TIER_VOICE_MESSAGE_BN });
+          return;
+        }
       }
+      if (voiceHttpInFlight >= VOICE_HTTP_MAX_CONCURRENT) {
+        res.setHeader('Retry-After', '5');
+        res.status(429).json({ error: 'Too many voice requests at once — retry in a few seconds.' });
+        return;
+      }
+      voiceHttpInFlight += 1;
+      let released = false;
+      const release = (): void => {
+        if (released) return;
+        released = true;
+        voiceHttpInFlight -= 1;
+      };
+      res.on('finish', release);
+      res.on('close', release);
+      next();
+    })().catch(() => {
+      if (!res.headersSent) res.status(503).json({ success: false, error: 'Could not verify your keys — please try again.', code: 'VOICE_GATE_UNAVAILABLE' });
+    });
+  }
+  app.post('/api/voice/transcribe', voiceThrottleGuard, voiceGateGuard, express.raw({ type: 'audio/*', limit: '10mb' }), toAsyncHandler(async (req, res) => {
+    try {
+      // Pass1 A08-01: registered + own-key gate ran in voiceGateGuard
+      // before the body parse.
       // R-MED-3: iterate the WHOLE Groq key list — env lists plus the
       // secrets-pool Groq keys — retrying Whisper on 429/5xx. The old code
       // used only the first env key, so one rate-limited key killed voice.
@@ -7167,6 +7364,22 @@ service cloud.firestore {
       if (!groqKeys.length) return res.status(400).json({ error: 'No Groq key configured (GROQ_API_KEYS env). Voice transcription needs a free Groq key.' });
       const audioBody: unknown = req.body;
       if (!(audioBody instanceof Buffer) || audioBody.length === 0) return res.status(400).json({ error: 'No audio received.' });
+      // Pass1 A08-07: allowlisted audio type with matching filename —
+      // a spoofed/mismatched type used to forward as voice.webm.
+      const audioMime = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+      const audioFileByMime: Record<string, string> = {
+        'audio/webm': 'voice.webm',
+        'audio/ogg': 'voice.ogg',
+        'audio/mp4': 'voice.m4a',
+        'audio/m4a': 'voice.m4a',
+        'audio/x-m4a': 'voice.m4a',
+        'audio/wav': 'voice.wav',
+        'audio/x-wav': 'voice.wav',
+        'audio/mpeg': 'voice.mp3',
+        'audio/flac': 'voice.flac',
+      };
+      const audioFileName = audioFileByMime[audioMime];
+      if (!audioFileName) return res.status(400).json({ error: 'Unsupported audio type — send webm, ogg, m4a, wav, mp3 or flac audio.' });
       let lastError: { status: number; message: string } | null = null;
       // R1 voice M3: one deadline for the whole key loop — never start
       // a new attempt past it, and cap each attempt at the time left.
@@ -7194,7 +7407,7 @@ service cloud.firestore {
           await refundDailyUse('groq', groqKey, keyOwner).catch(() => undefined);
         };
         const form = new FormData();
-        form.append('file', new Blob([new Uint8Array(audioBody)], { type: req.headers['content-type'] || 'audio/webm' }), 'voice.webm');
+        form.append('file', new Blob([audioBody as unknown as BlobPart], { type: audioMime }), audioFileName);
         form.append('model', 'whisper-large-v3-turbo');
         // R2 voice N6: NO `language` param — Whisper auto-detects the
         // spoken language. Forcing 'bn' mistranscribed English speech
@@ -7227,7 +7440,12 @@ service cloud.firestore {
           lastError = { status: 502, message: errMsg(err, 'Groq Whisper request failed.') };
           continue;
         }
-        const j: unknown = await r.json().catch(() => null);
+        // Pass1 A08-07: capped streaming read (was unbounded r.json()).
+        const capped = await readCappedBodyText(r, 1024 * 1024).catch(() => ({ text: '', truncated: true }));
+        let j: unknown = null;
+        if (!capped.truncated && capped.text) {
+          try { j = JSON.parse(capped.text) as unknown; } catch { j = null; }
+        }
         if (r.ok) {
           // SEC-M3: a transcription is a real Groq use — record it so
           // the daily-budget gate and the Keys tab see voice traffic.
@@ -7244,7 +7462,11 @@ service cloud.firestore {
         // key is not retried on every transcription call.
         const jErr = scrubKeyMaterial(isRecord(j) && isRecord(j.error) && typeof j.error.message === 'string' ? j.error.message : '');
         await refundOnce();
-        await recordKeyFailure('groq', groqKey, { status: r.status, message: jErr || undefined }, keyOwner).catch(() => { /* accounting must never fail the transcription */ });
+        // Pass1 A08-06: client-caused 4xx must not park a healthy
+        // key — repeatable bad audio was a pool DoS.
+        if (r.status === 401 || r.status === 429 || r.status >= 500) {
+          await recordKeyFailure('groq', groqKey, { status: r.status, message: jErr || undefined }, keyOwner).catch(() => { /* accounting must never fail the transcription */ });
+        }
         // R2-P3-S18-L3: 401 joins 429/5xx in failing over — the dead
         // key was just disabled by recordKeyFailure above, so the
         // next key gets its chance in THIS request instead of the
@@ -7280,19 +7502,11 @@ service cloud.firestore {
   // Keys stay server-side (modelChain pool + keyState failover, see
   // server/agent/voiceTts.ts); public since the server lock was removed
   // 2026-12-05, like /api/voice/transcribe.
-  app.post('/api/voice/speak', voiceThrottleGuard, largeBodyGuard, (req, res) => {
+  app.post('/api/voice/speak', voiceThrottleGuard, voiceGateGuard, (req, res) => {
     // Free tier: no voice model use (R04 §5). Checked before any
     // conversation binding or key loading.
-    void freeTierOnlyCaller(req).then((gated) => {
-      if (gated) {
-        res.status(403).json({ success: false, error: FREE_TIER_VOICE_MESSAGE_BN, code: 'FREE_TIER_DISABLED', messageBn: FREE_TIER_VOICE_MESSAGE_BN });
-        return;
-      }
-      voiceSpeakAfterFreeTierGate(req, res);
-    }).catch(() => {
-      // A01-L8: gate failure fails closed, never open.
-      res.status(503).json({ success: false, error: 'Could not verify eligibility — please try again in a moment.' });
-    });
+    // Pass1 A08-01: gate ran in voiceGateGuard (fail-closed).
+    voiceSpeakAfterFreeTierGate(req, res);
   });
   function voiceSpeakAfterFreeTierGate(req: Request, res: Response): void {
     // S18-M3 (R1): a voice turn records into the named conversation —
@@ -8863,7 +9077,7 @@ service cloud.firestore {
     // Free tier: no live-call model use (R04 §5) — a keyless
     // free-tier caller is refused at the WS upgrade, before any
     // Gemini Live key is touched or spoken turn can run.
-    freeTierVoiceGate: (upgradeReq) => freeTierOnlyCaller(upgradeReq),
+    freeTierVoiceGate: (upgradeReq) => voiceCallerGated(upgradeReq),
   });
 
   // Browser parity Phase 1b — live screencast WS proxy: WS

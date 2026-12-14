@@ -343,7 +343,9 @@ await check('L49 static: server errMsg uses the sanitizer, workerFetch logs deta
   const serverSrc = readSrc('server.ts');
   assert.ok(serverSrc.includes('clientSafeErrorMessage(err, fallback)'), 'errMsg must map through the sanitizer');
   const workerSrc = readSrc('server/agent/browserWorker.ts');
-  assert.ok(workerSrc.includes("console.warn(`Browser worker HTTP ${String(res.status)} on ${path}:"), 'worker failures must be logged server-side');
+  // Pass1 A07-M12: status+path logged server-side, worker BODY never
+  // logged or thrown (it can echo cookie/key material).
+  assert.ok(workerSrc.includes('console.warn(`Browser worker HTTP ${String(res.status)} on ${path}`)'), 'worker failures must be logged server-side (status+path only)');
 });
 
 // ---------------------------------------------------------------------------

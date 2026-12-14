@@ -21,6 +21,7 @@
 // CPU of one frame per tab per 5 min.
 
 import { startLiveKeepAlive } from './browserWorker.ts';
+import { ownerMatches } from './sessionOwnership.ts';
 
 export interface LiveKeepAliveOptions {
   /** Touch starter (default startLiveKeepAlive) — injectable for
@@ -152,6 +153,10 @@ export function registerLiveTabs(
     const existing = entries.get(id);
     if (existing) {
       if (now - existing.firstSeenMs > LIVE_KEEP_ALIVE_MAX_LIFETIME_MS) { dropped++; continue; }
+      // Pass1 A07-L8: re-check entry ownership — a foreign caller the
+      // route let through must not refresh/revive another pairing's
+      // keep-alive (indefinitely holding its signed-in session).
+      if (!ownerMatches(existing.ownerKey, ownerKey)) continue;
       existing.lastSeenMs = now;
       // R2-P2-S18-L4: a touch that self-stopped (transient worker
       // outage) is revived by the panel's continued reporting —
@@ -185,6 +190,15 @@ export function registerLiveTabs(
     console.warn(`[live-keep-alive] Ignored ${String(dropped)} session(s): keep-alive cap ${String(LIVE_KEEP_ALIVE_MAX_ENTRIES)} reached.`);
   }
   return accepted;
+}
+
+/** Pass1 A07-L8: stop one session's keep-alive at close, instead of
+ * frame touches against a dead id until the stale sweep. */
+export function unregisterLiveTab(sessionId: string): void {
+  const entry = entries.get(sessionId);
+  if (!entry) return;
+  entries.delete(sessionId);
+  try { entry.stop(); } catch { /* already stopped */ }
 }
 
 /** Sessions currently kept alive (for tests / status). */

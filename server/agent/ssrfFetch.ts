@@ -132,6 +132,18 @@ export function isPrivateOrReservedIp(ip: string): boolean {
     // Pass1 A17-L1: local-use NAT64 (64:ff9b:1::/48) — the embedded
     // IPv4 position varies by deployment, so refuse the whole /48.
     if (g0 === 0x0064 && g1 === 0xff9b && vals[2] === 0x0001) return true;
+    // IPv4-translated SIIT (::ffff:0:0:0/96) and deprecated
+    // IPv4-compatible (::a.b.c.d) — judge the embedded IPv4.
+    if (vals.slice(0, 4).every((v) => v === 0) && vals[4] === 0xffff && vals[5] === 0) {
+      return isPrivateOrReservedIp(ipv4FromGroups(vals[6] as number, vals[7] as number));
+    }
+    if (vals.slice(0, 6).every((v) => v === 0)) {
+      return isPrivateOrReservedIp(ipv4FromGroups(vals[6] as number, vals[7] as number));
+    }
+    // 6to4 (2002::/16) and Teredo (2001::/32) embed/tunnel an IPv4 and
+    // are never legitimate fetch targets here — refuse outright.
+    if (g0 === 0x2002) return true;
+    if (g0 === 0x2001 && vals[1] === 0x0000) return true;
     if (g0 >= 0xfe80 && g0 <= 0xfebf) return true; // fe80::/10 link-local
     // Pass1 A17-L1: fec0::/10 site-local (deprecated, still routed
     // as internal on some networks).
@@ -186,6 +198,11 @@ async function checkFetchUrl(rawUrl: string, opts: FetchUrlRefusalOptions = {}):
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     return { refusal: 'only http(s) URLs may be fetched', addrs: [], parsed };
   }
+  // Pass1 A07-M1: embedded credentials (http://user:pass@host/) are
+  // sent by fetch and leak through redirects/logs — refuse outright.
+  if (parsed.username || parsed.password) {
+    return { refusal: 'URLs with embedded credentials may not be fetched', addrs: [], parsed };
+  }
   const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
   if (!host) return { refusal: 'url must have a host', addrs: [], parsed };
   if (opts.allowedPorts && opts.allowedPorts.length > 0) {
@@ -207,7 +224,11 @@ async function checkFetchUrl(rawUrl: string, opts: FetchUrlRefusalOptions = {}):
       parsed,
     };
   }
-  if (process.env.NODE_ENV === 'test' && (host.endsWith('.test') || host.endsWith('.example'))) {
+  // Pass1 A07-L4: the test-suffix allowance must never reopen SSRF on
+  // a deployed host through an env typo — a Render deployment marker
+  // disables it even when NODE_ENV says test.
+  const deployed = process.env.RENDER === 'true' || Boolean(process.env.RENDER_EXTERNAL_URL);
+  if (!deployed && process.env.NODE_ENV === 'test' && (host.endsWith('.test') || host.endsWith('.example'))) {
     return { refusal: null, addrs: [], parsed };
   }
   if (net.isIP(host)) {
@@ -252,8 +273,9 @@ async function checkFetchUrl(rawUrl: string, opts: FetchUrlRefusalOptions = {}):
   if (addrs.length === 0) return { refusal: `could not resolve ${host}`, addrs: [], parsed };
   for (const a of addrs) {
     if (isPrivateOrReservedIp(a)) {
+      // Pass1 A07-L4: do not disclose the resolved private IP.
       return {
-        refusal: `refusing to fetch ${host}: it resolves to a private/loopback address (${a})`,
+        refusal: `refusing to fetch ${host}: it resolves to a private/loopback address`,
         addrs: [],
         parsed,
       };
@@ -481,6 +503,16 @@ export async function fetchAllowlisted(
     } catch {
       throw new SsrfRefusalError(`refusing to follow redirect to invalid URL ${location}`);
     }
+    // Pass1 A07-L5: a 307/308 keeps the body, but a stream/FormData
+    // body cannot be replayed — following would throw or send an
+    // empty body. Return the redirect response unfollowed instead.
+    if ((status === 307 || status === 308) && body !== undefined && body !== null
+      && typeof body !== 'string'
+      && !(body instanceof URLSearchParams)
+      && !(body instanceof ArrayBuffer)
+      && !ArrayBuffer.isView(body as ArrayBufferView)
+      && !(typeof Blob !== 'undefined' && body instanceof Blob)) {
+      return res;
     // Pass1 A17-M3: credentials embedded in the Location are never
     // followed.
     next.username = '';
@@ -500,6 +532,22 @@ export async function fetchAllowlisted(
     if (status === 301 || status === 302 || status === 303) {
       method = 'GET';
       body = undefined;
+      // Pass1 A07-L5: the dropped body's headers must not ride along.
+      headers.delete('content-length');
+      headers.delete('content-type');
+    }
+    // A credentialed self-fetch must never leak its token to another
+    // origin through a redirect (undici strips Authorization on
+    // cross-origin followed redirects; manual following must too).
+    // Pass1 A07-M1: strip every credential-shaped header, not just
+    // Authorization/Cookie — x-nexus-pairing / x-api-key / *token* /
+    // *auth* / *secret* / *key* all count.
+    if (next.origin !== new URL(current).origin) {
+      for (const name of [...headers.keys()]) {
+        if (/authorization|cookie|pairing|api[-_]?key|token|auth|secret|credential/i.test(name)) {
+          headers.delete(name);
+        }
+      }
     }
     current = next.toString();
   }

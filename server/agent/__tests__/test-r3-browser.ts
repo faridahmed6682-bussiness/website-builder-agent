@@ -288,9 +288,13 @@ await check('M1: the two stores are owned independently', () => {
 await check('L6: tryClaim is first-wins; the loser cannot claim or import', () => {
   resetCookieStoreOwnersForTests();
   assert.strictEqual(tryClaimCookieStoreOwner('google', 'pair-a'), true, 'the first claimer wins');
-  assert.strictEqual(tryClaimCookieStoreOwner('google', 'pair-b'), false, 'the second claimer loses');
+  assert.strictEqual(tryClaimCookieStoreOwner('google', 'pair-c'), false, 'a non-owner second claimer loses');
   assert.strictEqual(getCookieStoreOwnerForTests('google'), 'pair-a', 'the claim must stay with the first claimer');
-  assert.strictEqual(canAccessCookieStore('google', 'pair-b', { forImport: true }), false, 'the loser must not import');
+  assert.strictEqual(canAccessCookieStore('google', 'pair-c', { forImport: true }), false, 'the loser must not import');
+  // Pass1 A07-M3: another OWNER pairing (pair-b, adopted above) may
+  // transfer the claim — owner-pool consistency, not a steal.
+  assert.strictEqual(tryClaimCookieStoreOwner('google', 'pair-b'), true, 'owner-pool transfer wins');
+  assert.strictEqual(getCookieStoreOwnerForTests('google'), 'pair-b');
   resetCookieStoreOwnersForTests();
 });
 
@@ -311,7 +315,7 @@ await check('L6 static: both POST handlers seal, then try-claim, before the work
     // 'unknown' store) instead of a plain release, and only for a
     // claim this import just made (ownerBefore null/'unknown').
     assert.ok(fn.includes(`restoreCookieStoreOwner('${store}', ownerBefore)`), `${start} must roll the claim back to ownerBefore when the import fails`);
-    assert.ok(fn.includes("(ownerBefore === null || ownerBefore === 'unknown')"), `${start} must roll back only a claim this import just made`);
+    assert.ok(fn.includes('ownerBefore !== owner'), `${start} must roll back any claim this import just made/transferred (pass1 A07-M3)`);
     assert.ok(!fn.includes('releaseCookieStoreOwner'), `${start} must not plain-release on a failed import — that would spend an 'unknown' seal (S08-L7)`);
   }
 });
@@ -411,13 +415,13 @@ await check('L7: a live probe refreshes an aged owner record; an unprobed record
 await check('L8: validateLiveSessionCookies refuses malformed entries, accepts good ones', () => {
   assert.strictEqual(validateLiveSessionCookies([{ name: 'SID', value: 'abc', domain: 'example.com' }]), null, 'a well-formed cookie must pass');
   assert.strictEqual(validateLiveSessionCookies([]), null, 'an empty array has no malformed entry (the route enforces non-empty separately)');
-  assert.ok((validateLiveSessionCookies([{ value: 'abc' }]) || '').includes('no name'), 'a cookie without a name must be refused');
+  assert.ok((validateLiveSessionCookies([{ value: 'abc' }]) || '').includes('invalid name'), 'a cookie without a name must be refused');
   assert.ok((validateLiveSessionCookies([{ name: 'SID' }]) || '').includes('no value'), 'a cookie without a value must be refused');
   assert.ok((validateLiveSessionCookies([{ name: 'SID', value: 42 }]) || '').includes('no value'), 'a non-string value must be refused');
   assert.ok((validateLiveSessionCookies([{ name: 'SID', value: 'x'.repeat(8193) }]) || '').includes('too large'), 'a value over 8 KB must be refused');
   assert.strictEqual(validateLiveSessionCookies([{ name: 'SID', value: 'x'.repeat(8192) }]), null, 'a value at exactly 8 KB must pass');
-  assert.ok((validateLiveSessionCookies([{ name: 'SID', value: 'abc', domain: 7 }]) || '').includes('non-string domain'), 'a non-string domain must be refused');
-  assert.ok((validateLiveSessionCookies([{ name: 'SID', value: 'abc', expires: 'soon' }]) || '').includes('non-number expires'), 'a non-number expires must be refused');
+  assert.ok((validateLiveSessionCookies([{ name: 'SID', value: 'abc', domain: 7 }]) || '').includes('invalid domain'), 'a non-string domain must be refused');
+  assert.ok((validateLiveSessionCookies([{ name: 'SID', value: 'abc', expires: 'soon' }]) || '').includes('invalid expires'), 'a non-number expires must be refused');
   assert.ok((validateLiveSessionCookies('nope') || '').includes('non-empty array'), 'a non-array must be refused');
   assert.ok((validateLiveSessionCookies(['junk']) || '').includes('not an object'), 'a non-object entry must be refused');
 });
@@ -425,7 +429,7 @@ await check('L8: validateLiveSessionCookies refuses malformed entries, accepts g
 await check('L8: setLiveSessionCookies refuses malformed entries before touching the worker', async () => {
   await assert.rejects(
     () => setLiveSessionCookies('s1', [{ name: '', value: 'abc' }]),
-    /no name/,
+    /invalid name/,
     'a nameless cookie must throw before the worker is called',
   );
   await assert.rejects(
@@ -532,6 +536,7 @@ await check('L5: a second proxy socket on one session is refused 429 (A20 L46); 
   // pairing, and the session is recorded under it, so the second socket
   // still hits the 429 cap instead of the 403 gate.
   const TEST_PAIRING = 'dddddddddddddddddddddddddddddddd';
+  registerPairing(TEST_PAIRING, { claimOwnerIfNone: false }); // pass1 A07-C1
   setLiveSessionOwnerForTests(TEST_SESSION_ID, TEST_PAIRING);
   const headers = { 'x-nexus-pairing': TEST_PAIRING };
   const client1 = new WebSocket(url, { headers });

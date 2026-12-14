@@ -260,7 +260,7 @@ await check('L6: closeLiveSession keeps the owner record on a transport failure,
   await assert.rejects(() => closeLiveSession('s1'), /ECONNREFUSED/, 'a transport failure must still throw');
   assert.strictEqual(getLiveSessionOwner('s1'), 'legacy', 'the record must survive a transport failure so the live session stays closable');
   closeMode = 'gone';
-  await assert.rejects(() => closeLiveSession('s1'), /live session not found/i, 'a session-gone close must throw');
+  await assert.rejects(() => closeLiveSession('s1'), /Browser worker HTTP 404/, 'a session-gone close must throw (worker body stripped from message, pass1 A07-M12)');
   assert.strictEqual(getLiveSessionOwner('s1'), undefined, 'the record must go when the session is proven gone');
   setLiveSessionOwnerForTests('s1', 'legacy');
   closeMode = 'ok';

@@ -37,6 +37,8 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import WebSocket from 'ws';
 import { initServerAuth } from '../../auth.ts';
+import { registerPairing } from '../pairingRegistry.ts';
+import { ensureSessionAccess } from '../sessionOwnership.ts';
 import {
   attachVoiceLive,
   activeVoiceLiveCount,
@@ -285,6 +287,11 @@ const TEST_TOKEN = 'test-server-token-0123456789abcdef0123456789';
 async function main(): Promise<void> {
   process.env.SERVER_AUTH_TOKEN = TEST_TOKEN;
   await initServerAuth();
+  // Pass1 A08-03: upgrades require a REGISTERED pairing.
+  for (const p of [TEST_PAIRING, 'a'.repeat(32), 'b'.repeat(32)]) {
+    registerPairing(p, { claimOwnerIfNone: false });
+  }
+  ensureSessionAccess('chat-1', TEST_PAIRING);
 
   const keys = ['key-A-111111', 'key-B-222222'];
 
@@ -600,6 +607,8 @@ async function main(): Promise<void> {
   //     recorder.recorded[0].ownerKey would be undefined.
   {
     const PAIRED_OWNER = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    registerPairing(PAIRED_OWNER, { claimOwnerIfNone: false });
+    ensureSessionAccess('chat-paired-2', PAIRED_OWNER);
     const store = new FakeKeyStore(keys);
     const recorder = new FakeRecorder();
     const factory = new FakeLiveFactory((call) => {
@@ -678,13 +687,15 @@ async function main(): Promise<void> {
         assert.strictEqual(wrongTokenClient.ws.readyState, WebSocket.OPEN);
         assert.strictEqual(wrongTokenClient.closeCode, null);
       });
-      // SEC-H1: a caller WITHOUT a pairing id is refused at the
-      // upgrade (HTTP 403) — the token never stood in for the pairing.
-      await assert.rejects(
-        connectClient(t.url, '?token=' + TEST_TOKEN, { 'x-nexus-pairing': '' }),
-        (err: unknown) => err instanceof Error && err.message === 'HTTP 403',
-      );
-      check('no pairing is refused (HTTP 403) and creates no live session', () => {
+      // SEC-H1 + pass1 A08-05: a caller WITHOUT a pairing id gets an
+      // accepted upgrade with a pre-close coded error (fail-fast, no
+      // wake-retry burn) — the token never stood in for the pairing.
+      const unpaired = await connectClient(t.url, '?token=' + TEST_TOKEN, { 'x-nexus-pairing': '' });
+      await waitFor(() => unpaired.closeCode !== null, 5000, 'unpaired socket closed');
+      check('no pairing gets coded pairing-required rejection', () => {
+        assert.ok(unpaired.messages.some((m) => (m as { code?: string }).code === 'pairing-required'));
+      });
+      check('no pairing is refused and creates no live session', () => {
         assert.strictEqual(activeVoiceLiveCount(), 2, 'only the two accepted sockets hold sessions');
       });
       // The two open sockets already hold this pairing's whole 2-call

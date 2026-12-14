@@ -141,10 +141,18 @@ async function doLoadBrowseJobs(): Promise<void> {
     }
     const next = new Map<string, BrowseJobRecord>();
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      // Pass1 A07-M11/M7: bounded load — id/pairing charsets, workerUrl
+      // length (pinning to configured workers happens at resume),
+      // finite clamped timestamps, entry cap.
+      const nowMs = Date.now();
       for (const [id, rec] of Object.entries(parsed as Record<string, unknown>)) {
-        const clean = sanitizeBrowseJobRecord(id, rec);
-        if (clean && validWorkerUrl(clean.workerUrl)) next.set(id, clean);
         if (next.size >= BROWSE_JOBS_MAX_RECORDS) break;
+        if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) continue;
+        const clean = sanitizeBrowseJobRecord(id, rec);
+        if (clean && validWorkerUrl(clean.workerUrl)
+          && (clean.pairingId === null || /^[A-Za-z0-9_-]{1,128}$/.test(clean.pairingId))) {
+          next.set(id, { ...clean, createdAtMs: Math.min(clean.createdAtMs, nowMs) });
+        }
       }
     }
     browseJobs = next;

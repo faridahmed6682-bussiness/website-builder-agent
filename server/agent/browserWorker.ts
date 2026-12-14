@@ -18,13 +18,50 @@ export interface WorkerConfig {
   apiKey: string;
 }
 
+/** Pass1 A07-M7: validate a worker base URL before the worker key (and
+ * imported cookies) are ever sent to it. https only, except a loopback
+ * dev worker; no embedded credentials, query or fragment (they corrupt
+ * every endpoint join). Returns the normalised base or null. */
+export function validateWorkerBaseUrl(raw: string): string | null {
+  const trimmed = (raw || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+  const host = parsed.hostname.toLowerCase();
+  const loopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+  // Reserved test hosts (RFC 2606 .test/.example can never be a real
+  // worker) may use http in tests/local stubs — never on a deployed
+  // host, where a typo'd env must not send the worker key over http.
+  const deployed = process.env.RENDER === 'true' || Boolean(process.env.RENDER_EXTERNAL_URL);
+  const testHost = !deployed && (host.endsWith('.test') || host.endsWith('.example'));
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && (loopback || testHost))) return null;
+  return trimmed;
+}
+
+/** Pass1 A07-M7: a recorded workerUrl (live-owner / browse-job
+ * snapshot) is trusted only when it equals the configured primary or
+ * secondary — registry poisoning must not redirect key/cookie-bearing
+ * traffic to an arbitrary host. Anything else falls back to primary. */
+export function pinnedWorkerBase(cfg: WorkerConfig, recorded: string | undefined | null): string {
+  const candidate = recorded ? validateWorkerBaseUrl(recorded) : null;
+  if (candidate && (candidate === cfg.primaryUrl || (cfg.secondaryUrl && candidate === cfg.secondaryUrl))) {
+    return candidate;
+  }
+  return cfg.primaryUrl;
+}
+
 export function getWorkerConfig(): WorkerConfig | null {
-  const primaryUrl = (process.env.BROWSER_WORKER_URL || '').replace(/\/$/, '');
+  const primaryUrl = validateWorkerBaseUrl(process.env.BROWSER_WORKER_URL || '');
   const apiKey = process.env.BROWSER_WORKER_KEY || '';
   if (!primaryUrl || !apiKey) return null;
   return {
     primaryUrl,
-    secondaryUrl: (process.env.BROWSER_WORKER_URL2 || '').replace(/\/$/, ''),
+    secondaryUrl: validateWorkerBaseUrl(process.env.BROWSER_WORKER_URL2 || '') || '',
     apiKey,
   };
 }
@@ -76,15 +113,30 @@ function errorStatus(error: unknown): unknown {
   return isRecord(error) ? error.status : undefined;
 }
 
-/** A worker HTTP error: an Error carrying the HTTP status code. */
+/** A worker HTTP error: an Error carrying the HTTP status code.
+ * Pass1 A07-M12: the worker's error BODY (which may echo request data
+ * such as cookie values) rides in a non-enumerable `workerBody` field
+ * for the classifiers only — never in `message`, which reaches logs,
+ * HTTP responses and model tool results. */
 interface WorkerHttpError extends Error {
   status: number;
+  workerBody?: string;
 }
 
-function httpError(message: string, status: number): WorkerHttpError {
+function httpError(message: string, status: number, workerBody?: string): WorkerHttpError {
   const err = new Error(message) as WorkerHttpError;
   err.status = status;
+  if (workerBody !== undefined) {
+    Object.defineProperty(err, 'workerBody', { value: workerBody, enumerable: false });
+  }
   return err;
+}
+
+/** Classification text for a worker error: the captured body when
+ * present, else the message (tests construct body-in-message errors). */
+function workerErrorText(err: unknown): string {
+  if (isRecord(err) && typeof err.workerBody === 'string') return err.workerBody;
+  return errorMessage(err);
 }
 
 /** A `HeadersInit` value normalised to a plain string record (a `Headers`
@@ -236,9 +288,10 @@ async function workerFetch(
   // fetch too — the old code ignored it, so a lost race still ran the
   // worker call to its own 30 s timeout.
   const externalSignal = opts.signal;
+  const onExternalAbort = (): void => { controller.abort(); };
   if (externalSignal) {
     if (externalSignal.aborted) controller.abort();
-    else externalSignal.addEventListener('abort', () => { controller.abort(); }, { once: true });
+    else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
   }
   try {
     const res = await fetch(`${baseUrl}${path}`, {
@@ -251,8 +304,9 @@ async function workerFetch(
       // old code read the whole body via res.text() first.
       // A20 L49: worker error detail is logged server-side only.
       const text = await readCappedErrorText(res);
-      console.warn(`Browser worker HTTP ${String(res.status)} on ${path}: ${text.slice(0, 200)}`);
-      throw httpError(`Browser worker HTTP ${String(res.status)}: ${text.slice(0, 200)}`, res.status);
+      // Pass1 A07-M12: log status + path only, never the body.
+      console.warn(`Browser worker HTTP ${String(res.status)} on ${path}`);
+      throw httpError(`Browser worker HTTP ${String(res.status)}`, res.status, text.slice(0, 512));
     }
     const text = await readCappedBodyText(res, maxBodyChars ?? MAX_WORKER_JSON_BODY_CHARS);
     let body: unknown = text;
@@ -264,6 +318,8 @@ async function workerFetch(
     return body;
   } finally {
     clearTimeout(timer);
+    // Pass1 A07-L6: do not accumulate listeners on a long-lived signal.
+    externalSignal?.removeEventListener('abort', onExternalAbort);
   }
 }
 
@@ -464,9 +520,10 @@ async function workerFetchBinary(
   const timer = setTimeout(() => { controller.abort(); }, timeoutMs);
   // R2-P3-S08-L4: an external signal (client disconnect) aborts the
   // binary fetch too, freeing the large-transfer slot promptly.
+  const onExternalAbort = (): void => { controller.abort(); };
   if (signal) {
     if (signal.aborted) controller.abort();
-    else signal.addEventListener('abort', () => { controller.abort(); }, { once: true });
+    else signal.addEventListener('abort', onExternalAbort, { once: true });
   }
   try {
     const res = await fetch(`${baseUrl}${path}`, {
@@ -481,8 +538,8 @@ async function workerFetchBinary(
       // the client-facing message is a fixed string (see
       // clientSafeErrorMessage); the body is kept on the thrown error
       // only so the session-gone / paused classifiers can read it.
-      console.warn(`Browser worker HTTP ${String(res.status)} on ${path}: ${text.slice(0, 200)}`);
-      throw httpError(`Browser worker HTTP ${String(res.status)}: ${text.slice(0, 200)}`, res.status);
+      console.warn(`Browser worker HTTP ${String(res.status)} on ${path}`);
+      throw httpError(`Browser worker HTTP ${String(res.status)}`, res.status, text.slice(0, 512));
     }
     // No readable body (stubbed fetch): the arrayBuffer fallback is
     // kept, but the default maxBytes above still bounds it — an
@@ -513,6 +570,7 @@ async function workerFetchBinary(
     return Buffer.concat(chunks, total);
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener('abort', onExternalAbort);
   }
 }
 
@@ -525,7 +583,7 @@ async function workerFetchBinary(
 export function isWorkerHttpError(err: unknown): boolean {
   return err instanceof Error
     && typeof errorStatus(err) === 'number'
-    && /^Browser worker HTTP \d+:/.test(err.message);
+    && /^Browser worker HTTP \d+:?/.test(err.message);
 }
 
 /** Client-safe message for an error: the fixed fallback for worker
@@ -541,7 +599,7 @@ export function clientSafeErrorMessage(err: unknown, fallback: string): string {
  * worker refuses with 429 + a BN+EN message ("4 browsers already running").
  * That message reaches the site through workerFetch (err.status = 429). */
 export function isPoolFullError(err: unknown): boolean {
-  const msg = errorMessage(err);
+  const msg = workerErrorText(err);
   // R2-P1-S08-L2: match only the pool message — the old bare
   // `|already running` alternative classified any 429 naming a
   // running job (e.g. "job already running") as pool-full.
@@ -559,14 +617,14 @@ export function isLiveTabCapError(err: unknown): boolean {
  * full because live browser tabs are open — close one first, then retry. */
 export function withPoolFullHint(err: unknown): Error {
   if (!isPoolFullError(err)) return err instanceof Error ? err : new Error(String(err));
-  const message = errorMessage(err);
-  return httpError(`${message} — the 4-context pool is full because live browser tabs are open; close a live tab in the Browser tab first, then retry.`, 429);
+  // Pass1 A07-M12: fixed text — the worker body never rides along.
+  return httpError('The live browser pool is full (4 browsers already running) — close a live tab in the Browser tab first, then retry.', 429);
 }
 
 /** The worker's JSON error body, parsed out of a workerFetch message
  * ('Browser worker HTTP 404: {"error":"..."}'), when it carries one. */
 function workerErrorBody(err: unknown): unknown {
-  const msg = errorMessage(err);
+  const msg = workerErrorText(err);
   const start = msg.indexOf('{');
   const end = msg.lastIndexOf('}');
   if (start < 0 || end <= start) return undefined;
@@ -625,7 +683,7 @@ export function isWorkerSessionGoneError(err: unknown): boolean {
     if (field) return false;
   }
   if (status !== 404) return false;
-  return /live session not found|session not found/i.test(errorMessage(err));
+  return /live session not found|session not found/i.test(workerErrorText(err));
 }
 
 /** R3 S03-L2 — the worker's pause rejection, typed. While the user
@@ -653,7 +711,7 @@ export function isWorkerPausedError(err: unknown): boolean {
     // do not let the prose fallback below reclassify it.
     if (field) return false;
   }
-  return /paused/i.test(errorMessage(err));
+  return /paused/i.test(workerErrorText(err));
 }
 
 /** S03-M1: the download-lookup 404 ('Download not found') is a missing
@@ -661,7 +719,7 @@ export function isWorkerPausedError(err: unknown): boolean {
  * instead of sessionGone:true. */
 export function isDownloadNotFoundError(err: unknown): boolean {
   if (errorStatus(err) !== 404) return false;
-  return /download not found/i.test(errorMessage(err));
+  return /download not found/i.test(workerErrorText(err));
 }
 
 /** R2-P3-S08-M1: URL-looking navigation targets named in browse_task
@@ -701,7 +759,37 @@ export function extractTaskNavigationTargets(task: string): string[] {
     const before = task.slice(Math.max(0, (m.index ?? 0) - 40), m.index ?? 0);
     if (navVerb.test(before)) push(`http://${m[0]}`);
   }
-  return out;
+  // Pass1 A07-H3: bare DOMAINS are navigation targets too — a domain
+  // whose A record is private (127.0.0.1.nip.io, lvh.me, any attacker
+  // domain) used to sail through unchecked while its scheme-URL
+  // spelling was gated. Normalise unicode dots and spaced dots first
+  // so spelling cannot dodge the extraction, then check: (a) known
+  // private-resolving suffixes anywhere, (b) domain with port/path
+  // anywhere, (c) bare domain right after a navigation verb.
+  const normalised = task
+    .replace(/[\u3002\uFF0E\uFF61]/g, '.')
+    .replace(/([a-z0-9-])\s+\.\s+([a-z0-9-])/gi, '$1.$2');
+  const domainCore = String.raw`(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}`;
+  const fileExt = /\.(?:pdf|png|jpe?g|gif|svg|webp|json|txt|md|csv|zip|mp3|mp4|docx?|xlsx?)$/i;
+  const privateSuffix = new RegExp(String.raw`\b${domainCore}(?::\d+)?(?:\/${tail})?`, 'gi');
+  for (const m of normalised.matchAll(privateSuffix)) {
+    const host = m[0].split(/[:/]/)[0].toLowerCase();
+    if (/(?:^|\.)(?:nip\.io|sslip\.io|lvh\.me|localtest\.me|local|internal|home\.arpa|lan|intranet)$/.test(host)) {
+      push(`http://${m[0]}`);
+    }
+  }
+  const domainWithPortOrPath = new RegExp(String.raw`\b${domainCore}(?::\d+(?:\/${tail})?|\/${tail})`, 'gi');
+  for (const m of normalised.matchAll(domainWithPortOrPath)) {
+    if (!fileExt.test(m[0].split(/[:/]/)[0])) push(`http://${m[0]}`);
+  }
+  const bareDomain = new RegExp(String.raw`\b${domainCore}\b`, 'gi');
+  for (const m of normalised.matchAll(bareDomain)) {
+    if (fileExt.test(m[0])) continue;
+    const before = normalised.slice(Math.max(0, (m.index ?? 0) - 40), m.index ?? 0);
+    if (navVerb.test(before)) push(`http://${m[0]}`);
+  }
+  // Bound the DNS work one task text can cause.
+  return out.slice(0, 20);
 }
 
 /** POST /api/browse {task, url?} — returns the worker's summary/result text.
@@ -711,6 +799,13 @@ export function extractTaskNavigationTargets(task: string): string[] {
  * (a transport/5xx failure before execution may have executed on
  * the primary, but the worker call is idempotent enough for a task
  * retry — and a dead primary is worse than a duplicate task). */
+/** Pass1 A07-M5: one idempotency key per create, reused verbatim on
+ * the failover retry so a worker that dedupes creates never runs the
+ * same create twice when the first response was lost. */
+function newIdempotencyKey(): string {
+  return `idem-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
 export async function runBrowseTask(task: string, url?: string): Promise<string> {
   // R2-P2-S08-H1/M1: scheme + SSRF gate at the client boundary —
   // a file:// or private-IP url never reaches the worker.
@@ -729,7 +824,7 @@ export async function runBrowseTask(task: string, url?: string): Promise<string>
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   const { body } = await workerFetchWithFallback(cfg, '/api/browse', {
     method: 'POST',
-    body: JSON.stringify({ task, ...(url ? { url } : {}) }),
+    body: JSON.stringify({ task, ...(url ? { url } : {}), idempotencyKey: newIdempotencyKey() }),
   }, 180000);
   const text = strField(body, 'result') || strField(body, 'summary') || strField(body, 'text') || (typeof body === 'string' ? body : '');
   return text.slice(0, 6000);
@@ -785,11 +880,19 @@ export async function runBrowseJob(input: BrowseJobInput, opts?: { preferSeconda
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   // Flat top-level JSON body — never wrapped in `params`.
-  const createBody = JSON.stringify({ type: input.type || 'read', ...input });
+  const createBody = JSON.stringify({ type: input.type || 'read', ...input, idempotencyKey: newIdempotencyKey() });
   let created: unknown;
   let base = cfg.primaryUrl;
   try {
-    if (opts?.preferSecondary && cfg.secondaryUrl) {
+    if (input.submit) {
+      // Pass1 A07-M5: a form-submitting job must never execute twice —
+      // a primary that executed but answered 5xx (or whose response
+      // was lost) must not fail over to a second create. One attempt
+      // on the preferred worker; the idempotency key above covers a
+      // deduping worker, this covers the rest.
+      base = opts?.preferSecondary && cfg.secondaryUrl ? cfg.secondaryUrl : cfg.primaryUrl;
+      created = await workerFetch(cfg, base, '/api/job', { method: 'POST', body: createBody }, 30000);
+    } else if (opts?.preferSecondary && cfg.secondaryUrl) {
       // Heavy/long jobs prefer the secondary: try it first, fall back
       // to the primary on a retryable failure (same rule as
       // workerFetchWithFallback, other way round).
@@ -928,23 +1031,27 @@ export async function getScreenshot(url: string, selector?: string, viewport?: {
  * (SEC-H1 close: the pairing cookie must ride along). */
 export function screenshotAuthCookies(url: string, pairingId?: string | null): Array<{ name: string; value: string; domain: string; path: string }> | undefined {
   const token = getServerAuthToken();
-  let host = '';
+  let parsedUrl: URL;
   try {
-    host = new URL(url).hostname.toLowerCase();
+    parsedUrl = new URL(url);
   } catch {
     return undefined;
   }
-  const selfHosts = [process.env.RENDER_EXTERNAL_URL, process.env.SITE_URL, process.env.PUBLIC_URL]
+  const host = parsedUrl.hostname.toLowerCase();
+  // Pass1 A07-L2: pin scheme + port as well as hostname — another
+  // service on the same host (http, other port) must not receive the
+  // pairing/auth cookies.
+  const selfOrigins = [process.env.RENDER_EXTERNAL_URL, process.env.SITE_URL, process.env.PUBLIC_URL]
     .map((o) => {
       if (!o) return '';
       try {
-        return new URL(o).hostname.toLowerCase();
+        return new URL(o).origin.toLowerCase();
       } catch {
         return '';
       }
     })
     .filter((h) => h.length > 0);
-  if (!selfHosts.includes(host)) return undefined;
+  if (!selfOrigins.includes(parsedUrl.origin.toLowerCase())) return undefined;
   // SERVER LOCK REMOVED (2026-12-05): the token is null, so the auth
   // cookie is attached only when a token exists — the pairing cookie
   // rides on its own. Without it a screenshot of the site's own
@@ -971,12 +1078,7 @@ export async function resumeBrowseJob(jobId: string, cookies: Array<{ name: stri
   // refuses it with a plain message before any harvest) so a malformed
   // path is never sent to the worker from any caller.
   if (!jobId) throw new Error('resumeBrowseJob needs a jobId from a paused browse_job.');
-  // A09-L1: never post harvested cookies (+ worker key header) to a
-  // stored URL that is not a configured worker.
-  const requested = (workerUrl || '').replace(/\/$/, '');
-  const base = requested && (requested === cfg.primaryUrl || requested === cfg.secondaryUrl)
-    ? requested
-    : cfg.primaryUrl;
+  const base = pinnedWorkerBase(cfg, workerUrl);
   await workerFetch(cfg, base, `/api/job/${encodeURIComponent(jobId)}/resume`, {
     method: 'POST',
     body: JSON.stringify({ cookies }),
@@ -988,11 +1090,20 @@ export async function resumeBrowseJob(jobId: string, cookies: Array<{ name: stri
  * answering counts — a dead primary must not read as "no worker"
  * while the secondary is up (startLiveSession then creates the
  * session there). */
+let workerLastReadyAtMs = 0;
+let workerWakeInFlight: { promise: Promise<boolean>; deadlineMs: number } | null = null;
+/** Test seam: forget the recent-ready wake cache. */
+export function resetWorkerWakeCacheForTests(): void {
+  workerLastReadyAtMs = 0;
+  workerWakeInFlight = null;
+}
+
 export async function pingWorker(): Promise<boolean> {
   const cfg = getWorkerConfig();
   if (!cfg) return false;
   try {
     await workerFetchWithFallback(cfg, '/health', {}, 10000);
+    workerLastReadyAtMs = Date.now();
     return true;
   } catch {
     return false;
@@ -1008,11 +1119,31 @@ export async function pingWorker(): Promise<boolean> {
  * Never throws. */
 export async function waitForWorkerReady(timeoutMs = 90000, intervalMs = 5000): Promise<boolean> {
   if (!getWorkerConfig()) return false;
+  // Pass1 A07-L14: a worker that answered moments ago needs no wake
+  // poll at all (tab-open latency on the hot path).
+  if (Date.now() - workerLastReadyAtMs < 30_000) return true;
   const deadline = Date.now() + timeoutMs;
+  // Pass1 A07-H2: one shared wake loop — N concurrent starts used to
+  // run N ping loops against a sleeping worker. A caller whose
+  // deadline outlasts the shared loop re-enters for the remainder.
   for (;;) {
-    if (await pingWorker()) return true;
+    if (!workerWakeInFlight) {
+      const loop = (async (): Promise<boolean> => {
+        for (;;) {
+          if (await pingWorker()) return true;
+          if (Date.now() >= deadline) return false;
+          await new Promise((resolve) => { setTimeout(resolve, intervalMs); });
+        }
+      })();
+      workerWakeInFlight = { promise: loop, deadlineMs: deadline };
+      void loop.finally(() => {
+        if (workerWakeInFlight?.promise === loop) workerWakeInFlight = null;
+      });
+    }
+    const shared = workerWakeInFlight;
+    if (await shared.promise) return true;
     if (Date.now() >= deadline) return false;
-    await new Promise((resolve) => { setTimeout(resolve, intervalMs); });
+    // Shared loop gave up before our deadline — loop again for the rest.
   }
 }
 
@@ -1200,6 +1331,33 @@ function liveOwnersSnapshot(): LiveSessionOwnersSnapshot {
   return out;
 }
 
+/** Pass1 A07-M11/M10: sanitise a live-owner snapshot from file/cloud —
+ * entry-count cap (pool is 4; 64 is generous), bounded id/owner
+ * charsets, finite timestamps clamped to <= now (a future-dated record
+ * never pruned), workerUrl shape-validated (pinning at use is M7). */
+export function sanitizeLiveOwnersSnapshot(raw: unknown): LiveSessionOwnersSnapshot {
+  const out: LiveSessionOwnersSnapshot = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  const now = Date.now();
+  const entries: Array<[string, LiveSessionOwnerRecord]> = [];
+  for (const [id, rec] of Object.entries(raw as Record<string, unknown>)) {
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) continue;
+    if (!rec || typeof rec !== 'object') continue;
+    const r = rec as Record<string, unknown>;
+    if (typeof r.owner !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(r.owner)) continue;
+    const createdRaw = typeof r.createdAtMs === 'number' && Number.isFinite(r.createdAtMs) ? r.createdAtMs : 0;
+    const workerUrl = typeof r.workerUrl === 'string' ? validateWorkerBaseUrl(r.workerUrl) : null;
+    entries.push([id, {
+      owner: r.owner,
+      createdAtMs: Math.min(Math.max(0, createdRaw), now),
+      ...(workerUrl ? { workerUrl } : {}),
+    }]);
+  }
+  entries.sort((a, b) => b[1].createdAtMs - a[1].createdAtMs);
+  for (const [id, rec] of entries.slice(0, 64)) out[id] = rec;
+  return out;
+}
+
 /** Parse the owners file (no cache): the snapshot plus its mtime, or
  * null when there is no file / it is unreadable. */
 function readLiveOwnersFileSnapshot(): { owners: LiveSessionOwnersSnapshot; mtimeMs: number } | null {
@@ -1212,23 +1370,7 @@ function readLiveOwnersFileSnapshot(): { owners: LiveSessionOwnersSnapshot; mtim
     } catch {
       /* keep 0 */
     }
-    const owners: LiveSessionOwnersSnapshot = {};
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      for (const [id, rec] of Object.entries(parsed as Record<string, unknown>)) {
-        if (rec && typeof rec === 'object' && typeof (rec as Record<string, unknown>).owner === 'string') {
-          owners[id] = {
-            owner: (rec as Record<string, unknown>).owner as string,
-            createdAtMs: typeof (rec as Record<string, unknown>).createdAtMs === 'number'
-              ? (rec as Record<string, unknown>).createdAtMs as number
-              : 0,
-            ...(typeof (rec as Record<string, unknown>).workerUrl === 'string'
-              ? { workerUrl: (rec as Record<string, unknown>).workerUrl as string }
-              : {}),
-          };
-        }
-      }
-    }
-    return { owners, mtimeMs };
+    return { owners: sanitizeLiveOwnersSnapshot(parsed), mtimeMs };
   } catch {
     return null;
   }
@@ -1365,7 +1507,7 @@ async function runLiveSessionOwnersHydrate(): Promise<{ settled: boolean; fromCl
   const now = Date.now();
   const fresh = (owners: LiveSessionOwnersSnapshot): LiveSessionOwnersSnapshot => {
     const out: LiveSessionOwnersSnapshot = {};
-    for (const [id, rec] of Object.entries(owners)) {
+    for (const [id, rec] of Object.entries(sanitizeLiveOwnersSnapshot(owners))) {
       if (now - rec.createdAtMs <= LIVE_OWNER_TTL_MS) out[id] = rec;
     }
     return out;
@@ -1501,7 +1643,16 @@ export function canAccessLiveSession(sessionId: string, ownerKey: string): boole
   // an owner pairing claims the legacy slot's data. A non-owner
   // pairing still fails both branches.
   if (!rec) return ownerMatches(LEGACY_OWNER, ownerKey);
-  return ownerMatches(rec.owner, ownerKey);
+  const allowed = ownerMatches(rec.owner, ownerKey);
+  // Pass1 A07-M10: successful access refreshes the record (throttled
+  // to one save per 5 min per session) so a tab kept alive by
+  // stream/keepalive past the hour does not lose its record mid-use
+  // and fall into the no-record branch.
+  if (allowed && Date.now() - rec.createdAtMs > 5 * 60 * 1000) {
+    rec.createdAtMs = Date.now();
+    saveLiveSessionOwners();
+  }
+  return allowed;
 }
 
 /** R1 H2 — the worker a live session runs on, or undefined when the
@@ -1515,7 +1666,7 @@ export function getLiveSessionWorkerUrl(sessionId: string): string | undefined {
 /** The base URL to call for one live session: its recorded worker
  * when it was created on the secondary, else the primary. */
 export function workerBaseForLiveSession(cfg: WorkerConfig, sessionId: string): string {
-  return getLiveSessionWorkerUrl(sessionId) || cfg.primaryUrl;
+  return pinnedWorkerBase(cfg, getLiveSessionWorkerUrl(sessionId));
 }
 
 /** R1 H2 — JSON fetch for one live session. A session with a recorded
@@ -1534,7 +1685,7 @@ async function liveSessionJsonFetch(
   allowFallback = false,
 ): Promise<unknown> {
   const recorded = getLiveSessionWorkerUrl(sessionId);
-  if (recorded) return workerFetch(cfg, recorded, path, opts, timeoutMs);
+  if (recorded) return workerFetch(cfg, pinnedWorkerBase(cfg, recorded), path, opts, timeoutMs);
   if (!allowFallback) return workerFetch(cfg, cfg.primaryUrl, path, opts, timeoutMs);
   return (await workerFetchWithFallback(cfg, path, opts, timeoutMs)).body;
 }
@@ -1552,7 +1703,7 @@ async function liveSessionBinaryFetch(
   signal?: AbortSignal,
 ): Promise<Buffer> {
   const recorded = getLiveSessionWorkerUrl(sessionId);
-  if (recorded) return workerFetchBinary(cfg, recorded, path, timeoutMs, maxBytes, signal);
+  if (recorded) return workerFetchBinary(cfg, pinnedWorkerBase(cfg, recorded), path, timeoutMs, maxBytes, signal);
   return (await workerFetchBinaryWithFallback(cfg, path, timeoutMs, maxBytes, signal)).bytes;
 }
 
@@ -1778,7 +1929,12 @@ async function startLiveSessionInner(
     const ready = await waitForWorkerReady();
     if (!ready) throw new Error('Browser worker did not wake up in time — please try again in a moment.');
   }
-  const liveCount = await liveSessionCountFor(owner);
+  // Pass1 A07-L14 (partial): the wake is shared/recent-cached above;
+  // the cap probe still runs whenever records exist — it is also the
+  // dead-record cleanup (M1/S03-M4), so skipping it below cap would
+  // leave gone sessions holding records until TTL.
+  const recordedCount = ownedLiveSessionCount(owner);
+  const liveCount = recordedCount > 0 ? await liveSessionCountFor(owner) : 0;
   if (liveCount >= cap) {
     throw new Error(`Live browser tab limit reached (${String(cap)} open tabs for this browser) — close a tab first.`);
   }
@@ -1803,6 +1959,7 @@ async function startLiveSessionInner(
     ...(url ? { url } : {}),
     ...(opts?.width ? { width: opts.width } : {}),
     ...(opts?.height ? { height: opts.height } : {}),
+    idempotencyKey: newIdempotencyKey(),
   });
   let body: unknown;
   let createdOn = cfg.primaryUrl;
@@ -1975,9 +2132,14 @@ export function validateLiveAction(
   if (!allowed) return { error: `Unknown live browser action: ${action}` };
   const isNonEmptyString = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0;
   const isFiniteNumber = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+  void isFiniteNumber;
+  // Pass1 A07-M9/L7: per-field caps + enums — the 2 MB body cap was
+  // the only bound on text/selector/url/button reaching the worker.
+  const MAX_SELECTOR_CHARS = 2000;
   switch (action) {
     case 'goto':
       if (!isNonEmptyString(body.url)) return { error: 'goto requires url (a non-empty string)' };
+      if ((body.url as string).length > 2048) return { error: 'goto url is too long (max 2048 chars)' };
       {
         // R2-P1-S08-H1: scheme allowlist (see validateLiveUrl).
         const urlError = validateLiveUrl(body.url as string);
@@ -1986,6 +2148,10 @@ export function validateLiveAction(
       break;
     case 'hover':
       if (body.selector !== undefined && !isNonEmptyString(body.selector)) return { error: 'hover selector must be a non-empty string' };
+      if (typeof body.selector === 'string' && body.selector.length > MAX_SELECTOR_CHARS) return { error: 'hover selector is too long (max 2000 chars)' };
+      if (body.selector !== undefined && (body.x !== undefined || body.y !== undefined)) {
+        return { error: 'hover takes selector OR x/y, not both' };
+      }
       if (body.selector === undefined && (!isViewportCoord(body.x) || !isViewportCoord(body.y))) {
         return { error: 'hover requires x and y (numbers within 0–10000) or selector (a non-empty string)' };
       }
@@ -1996,13 +2162,16 @@ export function validateLiveAction(
       // either locates it; a ref must be eN-shaped.
       if (body.ref !== undefined && !isLiveRef(body.ref)) return { error: 'click ref must be an element id like e12 (from the live snapshot)' };
       if (!isNonEmptyString(body.selector) && body.ref === undefined) return { error: 'click requires selector (a non-empty string) or ref (an element id like e12)' };
-      if (body.button !== undefined && typeof body.button !== 'string') return { error: 'click button must be a string' };
+      if (typeof body.selector === 'string' && body.selector.length > MAX_SELECTOR_CHARS) return { error: 'click selector is too long (max 2000 chars)' };
+      if (body.button !== undefined && body.button !== 'left' && body.button !== 'right' && body.button !== 'middle') return { error: 'click button must be "left", "right" or "middle"' };
       break;
     }
     case 'type': {
       if (body.ref !== undefined && !isLiveRef(body.ref)) return { error: 'type ref must be an element id like e12 (from the live snapshot)' };
       if (!isNonEmptyString(body.selector) && body.ref === undefined) return { error: 'type requires selector (a non-empty string) or ref (an element id like e12)' };
+      if (typeof body.selector === 'string' && body.selector.length > MAX_SELECTOR_CHARS) return { error: 'type selector is too long (max 2000 chars)' };
       if (typeof body.text !== 'string') return { error: 'type requires text (a string)' };
+      if (body.text.length > 10_000) return { error: 'type text is too long (max 10000 chars)' };
       break;
     }
     case 'viewport':
@@ -2092,8 +2261,8 @@ export function validateLiveInput(
   switch (type) {
     case 'click':
       if (!isViewportCoord(event.x) || !isViewportCoord(event.y)) return { error: 'click requires x and y (numbers within 0–10000)' };
-      if (event.button !== undefined && typeof event.button !== 'string') return { error: 'click button must be a string' };
-      if (event.clickCount !== undefined && (!Number.isInteger(event.clickCount) || (event.clickCount as number) < 1)) return { error: 'click clickCount must be a positive integer' };
+      if (event.button !== undefined && event.button !== 'left' && event.button !== 'right' && event.button !== 'middle') return { error: 'click button must be "left", "right" or "middle"' };
+      if (event.clickCount !== undefined && (!Number.isInteger(event.clickCount) || (event.clickCount as number) < 1 || (event.clickCount as number) > 5)) return { error: 'click clickCount must be an integer within 1–5' };
       break;
     case 'scroll':
       // BRW-M4: a scroll needs a point — the old desktop-centre default
@@ -2101,15 +2270,17 @@ export function validateLiveInput(
       // any non-1366x768 viewport. The panel always sends a point; a
       // point-less scroll is an error, not a silent desktop scroll.
       if (!isViewportCoord(event.x) || !isViewportCoord(event.y)) return { error: 'scroll requires x and y (numbers within 0–10000)' };
-      if (event.deltaX !== undefined && !isFiniteNumber(event.deltaX)) return { error: 'scroll deltaX must be a number' };
-      if (event.deltaY !== undefined && !isFiniteNumber(event.deltaY)) return { error: 'scroll deltaY must be a number' };
+      if (event.deltaX !== undefined && (!isFiniteNumber(event.deltaX) || Math.abs(event.deltaX) > 10_000)) return { error: 'scroll deltaX must be a number within ±10000' };
+      if (event.deltaY !== undefined && (!isFiniteNumber(event.deltaY) || Math.abs(event.deltaY) > 10_000)) return { error: 'scroll deltaY must be a number within ±10000' };
       break;
     case 'key':
       if (!isNonEmptyString(event.key)) return { error: 'key requires key (a non-empty string)' };
-      if (event.kind !== undefined && typeof event.kind !== 'string') return { error: 'key kind must be a string' };
+      if ((event.key as string).length > 64) return { error: 'key is too long (max 64 chars)' };
+      if (event.kind !== undefined && event.kind !== 'press' && event.kind !== 'down' && event.kind !== 'up') return { error: 'key kind must be "press", "down" or "up"' };
       break;
     case 'type':
       if (typeof event.text !== 'string') return { error: 'type requires text (a string)' };
+      if (event.text.length > 10_000) return { error: 'type text is too long (max 10000 chars)' };
       break;
     case 'move':
       if (!isViewportCoord(event.x) || !isViewportCoord(event.y)) return { error: 'move requires x and y (numbers within 0–10000)' };
@@ -2122,10 +2293,10 @@ export function validateLiveInput(
       // mouse event was forwarded to the worker.
       if (!isViewportCoord(event.x) || !isViewportCoord(event.y)) return { error: `mouse ${kind} requires x and y (numbers within 0–10000)` };
       for (const key of ['deltaX', 'deltaY'] as const) {
-        if (event[key] !== undefined && !isFiniteNumber(event[key])) return { error: `mouse ${key} must be a number` };
+        if (event[key] !== undefined && (!isFiniteNumber(event[key]) || Math.abs(event[key] as number) > 10_000)) return { error: `mouse ${key} must be a number within ±10000` };
       }
-      if (event.button !== undefined && typeof event.button !== 'string') return { error: 'mouse button must be a string' };
-      if (event.clickCount !== undefined && (!Number.isInteger(event.clickCount) || (event.clickCount as number) < 1)) return { error: 'mouse clickCount must be a positive integer' };
+      if (event.button !== undefined && event.button !== 'left' && event.button !== 'right' && event.button !== 'middle') return { error: 'mouse button must be "left", "right" or "middle"' };
+      if (event.clickCount !== undefined && (!Number.isInteger(event.clickCount) || (event.clickCount as number) < 1 || (event.clickCount as number) > 5)) return { error: 'mouse clickCount must be an integer within 1–5' };
       break;
     }
     default:
@@ -2561,14 +2732,16 @@ export async function listLiveDownloads(sessionId: string, signal?: AbortSignal)
   if (!sessionId) throw new Error('listLiveDownloads needs a session id.');
   const body = await liveSessionJsonFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/downloads`, signal ? { signal } : {}, 15000, true);
   const list: unknown[] = isRecord(body) && Array.isArray(body.downloads) ? body.downloads : [];
+  // Pass1 A07-L12: cap the list at the HTTP layer too.
   return list
     .filter((d: unknown): d is Record<string, unknown> => isRecord(d))
+    .slice(0, 100)
     .map((d) => ({
-      id: strField(d, 'id') || '',
-      fileName: strField(d, 'fileName') || 'download',
-      size: numField(d, 'size') ?? 0,
-      mimeType: strField(d, 'mimeType') || 'application/octet-stream',
-      savedAt: strField(d, 'savedAt') || '',
+      id: (strField(d, 'id') || '').slice(0, 256),
+      fileName: (strField(d, 'fileName') || 'download').slice(0, 512),
+      size: Math.max(0, Math.floor(numField(d, 'size') ?? 0)) || 0,
+      mimeType: (strField(d, 'mimeType') || 'application/octet-stream').slice(0, 256),
+      savedAt: (strField(d, 'savedAt') || '').slice(0, 64),
     }))
     .filter((d) => d.id !== '');
 }
@@ -2662,6 +2835,9 @@ function normalizeLiveCookie(c: unknown): LiveSessionCookie | null {
  * message, or null when every entry is injectable. */
 export const MAX_LIVE_COOKIE_VALUE_CHARS = 8192;
 
+const COOKIE_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,256}$/;
+const COOKIE_DOMAIN_RE = /^\.?[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$/;
+
 export function validateLiveSessionCookies(cookies: unknown): string | null {
   if (!Array.isArray(cookies)) return 'cookies (a non-empty array) is required';
   for (let i = 0; i < cookies.length; i++) {
@@ -2669,14 +2845,41 @@ export function validateLiveSessionCookies(cookies: unknown): string | null {
     if (!isRecord(entry)) return `Cookie ${String(i + 1)} is not an object — each cookie needs a name and a value.`;
     const name = entry.name;
     const value = entry.value;
-    if (typeof name !== 'string' || !name) return `Cookie ${String(i + 1)} has no name — each cookie needs a string name and value.`;
+    // Pass1 A07-M8: token-shaped name, no ;/CRLF/control in value,
+    // bounded domain/path, finite expires — entries used to forward
+    // verbatim (extra fields included) to the worker cookie API.
+    if (typeof name !== 'string' || !COOKIE_NAME_RE.test(name)) return `Cookie ${String(i + 1)} has an invalid name — each cookie needs a token-shaped string name and value.`;
     if (typeof value !== 'string' || !value) return `Cookie ${String(i + 1)} ("${name}") has no value — each cookie needs a string name and value.`;
+    if (/[;\u0000-\u001f\u007f]/.test(value)) return `Cookie ${String(i + 1)} ("${name}") has an invalid value.`;
     if (value.length > MAX_LIVE_COOKIE_VALUE_CHARS) return `Cookie ${String(i + 1)} ("${name}") is too large — at most ${String(MAX_LIVE_COOKIE_VALUE_CHARS)} characters per value.`;
-    if (entry.domain !== undefined && typeof entry.domain !== 'string') return `Cookie ${String(i + 1)} ("${name}") has a non-string domain.`;
-    if (entry.path !== undefined && typeof entry.path !== 'string') return `Cookie ${String(i + 1)} ("${name}") has a non-string path.`;
-    if (entry.expires !== undefined && typeof entry.expires !== 'number') return `Cookie ${String(i + 1)} ("${name}") has a non-number expires.`;
+    if (entry.domain !== undefined && (typeof entry.domain !== 'string' || entry.domain.length > 253 || !COOKIE_DOMAIN_RE.test(entry.domain))) {
+      return `Cookie ${String(i + 1)} ("${name}") has an invalid domain.`;
+    }
+    if (entry.path !== undefined && (typeof entry.path !== 'string' || entry.path.length > 1024 || !entry.path.startsWith('/') || /[\s\u0000-\u001f\u007f]/.test(entry.path))) {
+      return `Cookie ${String(i + 1)} ("${name}") has an invalid path.`;
+    }
+    if (entry.expires !== undefined && (typeof entry.expires !== 'number' || !Number.isFinite(entry.expires) || entry.expires < -1 || entry.expires > 4102444800)) {
+      return `Cookie ${String(i + 1)} ("${name}") has an invalid expires.`;
+    }
   }
   return null;
+}
+
+/** Pass1 A07-M8: rebuild cleaned entries from allowlisted fields only —
+ * unvalidated extras (url/httpOnly/secure/sameSite/…) never reach the
+ * worker. Call after validateLiveSessionCookies passes. */
+export function cleanLiveSessionCookies(cookies: unknown): LiveSessionCookie[] {
+  if (!Array.isArray(cookies)) return [];
+  const out: LiveSessionCookie[] = [];
+  for (const entry of cookies) {
+    if (!isRecord(entry)) continue;
+    const cookie: LiveSessionCookie = { name: entry.name as string, value: entry.value as string };
+    if (typeof entry.domain === 'string') cookie.domain = entry.domain;
+    if (typeof entry.path === 'string') cookie.path = entry.path;
+    if (typeof entry.expires === 'number') cookie.expires = entry.expires;
+    out.push(cookie);
+  }
+  return out;
 }
 
 /** GET /api/live/:id/cookies — harvest a live session's current cookies
@@ -2707,7 +2910,7 @@ export async function setLiveSessionCookies(
   if (shapeError) throw new Error(shapeError);
   const body = await liveSessionJsonFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/cookies`, {
     method: 'POST',
-    body: JSON.stringify({ cookies }),
+    body: JSON.stringify({ cookies: cleanLiveSessionCookies(cookies) }),
   }, 30000);
   return {
     applied: isRecord(body) ? numField(body, 'applied') ?? 0 : 0,
@@ -2842,6 +3045,23 @@ export async function adoptLiveSessionInner(
   if (!openerSessionId) throw new Error('adoptLiveSession needs the opener session id.');
   // S18-H8: only the opener's owner may adopt its popup.
   if (!canAccessLiveSession(openerSessionId, owner)) {
+    throw new Error('This live browser session belongs to another browser.');
+  }
+  // Pass1 A07-M6: an existing owner record is never silently
+  // overwritten. Same owner = idempotent success (no double cap
+  // count); a different owner = refusal, whatever the opener lists.
+  pruneLiveSessionOwners();
+  const existingRecord = liveSessionOwners.get(sessionId);
+  if (existingRecord) {
+    if (ownerMatches(existingRecord.owner, owner)) {
+      const cfg0 = getWorkerConfig();
+      return {
+        id: sessionId,
+        ...(existingRecord.workerUrl && cfg0 && existingRecord.workerUrl !== cfg0.primaryUrl
+          ? { createdOnSecondary: true as const }
+          : {}),
+      };
+    }
     throw new Error('This live browser session belongs to another browser.');
   }
   // R3 S01 C-1: an owner pairing gets the owner cap (4), like the
@@ -3146,6 +3366,23 @@ export function setCookieStoreOwnersMirrorForTests(mirror: CloudMirror<CookieSto
   setCookieStoreOwnersMirror(mirror);
 }
 
+/** Pass1 A07-M11: sanitise cookie-store claims from file/cloud —
+ * bounded owner charset, finite claimedAt clamped to <= now. */
+export function sanitizeCookieStoreClaims(raw: unknown): CookieStoreClaims {
+  const claims: CookieStoreClaims = { google: null, site: null };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return claims;
+  const now = Date.now();
+  for (const store of ['google', 'site'] as const) {
+    const rec = (raw as Record<string, unknown>)[store];
+    if (!rec || typeof rec !== 'object') continue;
+    const r = rec as Record<string, unknown>;
+    if (typeof r.owner !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(r.owner)) continue;
+    const claimedRaw = typeof r.claimedAt === 'number' && Number.isFinite(r.claimedAt) ? r.claimedAt : 0;
+    claims[store] = { owner: r.owner, claimedAt: Math.min(Math.max(0, claimedRaw), now) };
+  }
+  return claims;
+}
+
 /** Parse the claims file (no cache): the snapshot plus its mtime, or
  * null when there is no file / it is unreadable. The mtime is the
  * file's write time for the hydrate merge rule. */
@@ -3159,21 +3396,7 @@ function readCookieClaimsFileSnapshot(): { claims: CookieStoreClaims; mtimeMs: n
     } catch {
       /* keep 0 */
     }
-    const claims: CookieStoreClaims = { google: null, site: null };
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      for (const store of ['google', 'site'] as const) {
-        const rec = (parsed as Record<string, unknown>)[store];
-        if (rec && typeof rec === 'object' && typeof (rec as Record<string, unknown>).owner === 'string') {
-          claims[store] = {
-            owner: (rec as Record<string, unknown>).owner as string,
-            claimedAt: typeof (rec as Record<string, unknown>).claimedAt === 'number'
-              ? (rec as Record<string, unknown>).claimedAt as number
-              : 0,
-          };
-        }
-      }
-    }
-    return { claims, mtimeMs };
+    return { claims: sanitizeCookieStoreClaims(parsed), mtimeMs };
   } catch {
     return null;
   }
@@ -3237,12 +3460,13 @@ async function runCookieStoreClaimsHydrate(): Promise<{ settled: boolean; fromCl
     // unknown-sealed store stands over the cloud's unknown seal; a
     // local-only claim stands.
     const live = loadCookieStoreClaims();
+    const cloudClaims = cloud ? sanitizeCookieStoreClaims(cloud.data) : null;
     for (const store of ['google', 'site'] as const) {
       if (cookieClaimsReleasedBeforeHydrate.has(store)) {
         live[store] = null;
         continue;
       }
-      const cloudClaim = cloud?.data[store] ?? null;
+      const cloudClaim = cloudClaims?.[store] ?? null;
       if (!cloudClaim) continue;
       const localClaim = live[store];
       const ownerReclaimOfUnknown = cloudClaim.owner === UNKNOWN_COOKIE_STORE_OWNER
@@ -3255,8 +3479,8 @@ async function runCookieStoreClaimsHydrate(): Promise<{ settled: boolean; fromCl
     return { settled: true, fromCloud: cloud !== null };
   }
   if (cloud && (!file || cloud.updatedAtMs >= file.mtimeMs)) {
-    cookieStoreClaimsCache = cloud.data;
-    writeCookieStoreClaimsFile(cloud.data);
+    cookieStoreClaimsCache = sanitizeCookieStoreClaims(cloud.data);
+    writeCookieStoreClaimsFile(cookieStoreClaimsCache);
     return { settled: true, fromCloud: true };
   }
   if (file) {
@@ -3427,6 +3651,13 @@ export function claimCookieStoreOwner(store: CookieStoreKind, ownerKey: string):
     claims[store] = { owner: ownerKey, claimedAt: Date.now() };
     cookieClaimsReleasedBeforeHydrate.delete(store);
     saveCookieStoreClaims(store);
+    return;
+  }
+  // Pass1 A07-M3: owner-pool transfer (see tryClaimCookieStoreOwner).
+  if (isOwnerPairing(ownerKey) && isOwnerPairing(current)) {
+    claims[store] = { owner: ownerKey, claimedAt: Date.now() };
+    cookieClaimsReleasedBeforeHydrate.delete(store);
+    saveCookieStoreClaims(store);
   }
 }
 
@@ -3452,6 +3683,16 @@ export function tryClaimCookieStoreOwner(store: CookieStoreKind, ownerKey: strin
   }
   if (current === ownerKey) return true;
   if (current === UNKNOWN_COOKIE_STORE_OWNER && isOwnerPairing(ownerKey)) {
+    claims[store] = { owner: ownerKey, claimedAt: Date.now() };
+    cookieClaimsReleasedBeforeHydrate.delete(store);
+    saveCookieStoreClaims(store);
+    return true;
+  }
+  // Pass1 A07-M3: owner-pool consistency — any owner pairing may
+  // already read/delete a store claimed by another owner pairing
+  // (route gate), so its import transfers the claim instead of 403ing
+  // with delete-first as the only undiscoverable path.
+  if (isOwnerPairing(ownerKey) && isOwnerPairing(current)) {
     claims[store] = { owner: ownerKey, claimedAt: Date.now() };
     cookieClaimsReleasedBeforeHydrate.delete(store);
     saveCookieStoreClaims(store);
@@ -3577,12 +3818,28 @@ export function dropCookieStoreOwnersCacheForTests(): void {
 export type SiteCookiesStatus = GoogleCookiesStatus;
 
 function normalizeStoredCookiesStatus(body: unknown): GoogleCookiesStatus {
+  // Pass1 A07-L3: clamp count to a non-negative integer (negative/NaN
+  // bypassed the zero-import rollback), cap domains, and read stored
+  // strictly (the string "false" used to read true).
   const domains: string[] = isRecord(body) && Array.isArray(body.domains)
-    ? body.domains.map((domain: unknown) => String(domain))
+    ? body.domains
+      .filter((domain: unknown): domain is string => typeof domain === 'string')
+      .map((domain) => domain.slice(0, 253))
+      .slice(0, 200)
     : [];
-  const count = isRecord(body) && typeof body.count === 'number' ? body.count : domains.length;
   const stored: unknown = isRecord(body) ? body.stored : undefined;
-  return { stored: Boolean(stored ?? count > 0), domains, count };
+  // Some worker builds report the count IN `stored` (number) with no
+  // count field — read it as the count, clamped like any other.
+  const rawCount = isRecord(body) && typeof body.count === 'number' && Number.isFinite(body.count)
+    ? Math.max(0, Math.floor(body.count))
+    : typeof stored === 'number' && Number.isFinite(stored)
+      ? Math.max(0, Math.floor(stored))
+      : domains.length;
+  return {
+    stored: stored === true || ((stored === undefined || typeof stored === 'number') && rawCount > 0),
+    domains,
+    count: rawCount,
+  };
 }
 
 function normalizeGoogleCookiesStatus(body: unknown): GoogleCookiesStatus {
@@ -3666,6 +3923,26 @@ interface PendingCookieStoreMirror {
   method: 'POST' | 'DELETE';
   cookiesText?: string;
   seq: number;
+  /** Pass1 A07-M4: payload retention bound — the full cookies.txt
+   * must not live in heap for the process lifetime. Landed writes
+   * expire after the repair window; pending writes after a day. */
+  expiresAtMs?: number;
+}
+
+const LANDED_MIRROR_RETENTION_MS = 10 * 60 * 1000;
+const PENDING_MIRROR_RETENTION_MS = 24 * 60 * 60 * 1000;
+
+function pruneExpiredCookieStoreMirrors(now = Date.now()): void {
+  for (const [key, mirror] of [...pendingCookieStoreMirrors.entries()]) {
+    if (mirror.expiresAtMs !== undefined && mirror.expiresAtMs <= now) {
+      pendingCookieStoreMirrors.delete(key);
+    }
+  }
+  for (const [store, mirror] of [...lastLandedCookieStoreMirror.entries()]) {
+    if (mirror.expiresAtMs !== undefined && mirror.expiresAtMs <= now) {
+      lastLandedCookieStoreMirror.delete(store);
+    }
+  }
 }
 
 const pendingCookieStoreMirrors = new Map<string, PendingCookieStoreMirror>();
@@ -3697,6 +3974,8 @@ const lastLandedCookieStoreMirror = new Map<'google' | 'site', PendingCookieStor
  * concurrent writes can fail out of order, and the newer payload is
  * the one the secondary must eventually receive. */
 function recordPendingCookieStoreMirror(mirror: PendingCookieStoreMirror): void {
+  pruneExpiredCookieStoreMirrors();
+  if (mirror.expiresAtMs === undefined) mirror.expiresAtMs = Date.now() + PENDING_MIRROR_RETENTION_MS;
   const key = pendingCookieStoreMirrorKey(mirror.store, mirror.method);
   const existing = pendingCookieStoreMirrors.get(key);
   if (!existing || existing.seq < mirror.seq) {
@@ -3718,6 +3997,7 @@ export function getPendingCookieStoreMirrorsForTests(): Array<{ store: string; m
  * divergence warning survives a reload instead of dying with the
  * write-time response. */
 export function hasPendingCookieStoreMirror(store: 'google' | 'site'): boolean {
+  pruneExpiredCookieStoreMirrors();
   return [...pendingCookieStoreMirrors.values()].some((m) => m.store === store);
 }
 
@@ -3749,6 +4029,7 @@ export function resetPendingCookieStoreMirrorsForTests(): void {
  * pending for the next retry. Returns the counts so callers (and
  * tests) can tell a flushed mirror from a still-diverged store. */
 export async function retryPendingCookieStoreMirrors(): Promise<{ retried: number; succeeded: number; failed: number }> {
+  pruneExpiredCookieStoreMirrors();
   const cfg = getWorkerConfig();
   if (!cfg || !cfg.secondaryUrl || pendingCookieStoreMirrors.size === 0) {
     return { retried: 0, succeeded: 0, failed: 0 };
@@ -3862,7 +4143,7 @@ async function writeCookieStoreOnSecondary(storePath: string, method: 'POST' | '
     // the write did not supersede.
     const prevLanded = lastLandedCookieStoreMirror.get(store);
     if (!prevLanded || prevLanded.seq < writeSeq) {
-      lastLandedCookieStoreMirror.set(store, { store, storePath, method, ...(method === 'POST' ? { cookiesText: cookiesText || '' } : {}), seq: writeSeq });
+      lastLandedCookieStoreMirror.set(store, { store, storePath, method, ...(method === 'POST' ? { cookiesText: cookiesText || '' } : {}), seq: writeSeq, expiresAtMs: Date.now() + LANDED_MIRROR_RETENTION_MS });
     }
     dropPendingCookieStoreMirrorsForStore(store, writeSeq);
     // R3 L-4: the secondary is reachable again — flush any mirror an
@@ -3902,10 +4183,59 @@ export async function getGoogleCookiesStatus(): Promise<GoogleCookiesStatus> {
  * failover-created session gets the stored sign-in too. R3 L-4: a
  * failed mirror is recorded for retry and reported on the status
  * (`secondaryMirrorFailed`) instead of only being warned about. */
+/** Pass1 A07-L10: site-side cookies.txt pre-validation — parsing and
+ * the Google-domain filter used to be worker promises this repo
+ * could not verify. Count well-formed Netscape lines (7 tab fields,
+ * token name, bounded value); for the Google store require at least
+ * one Google-domain line and strip non-Google lines before sending,
+ * so a worker regression cannot store all-sites cookies in the
+ * Google bucket. Returns the text to send, or throws a caller error. */
+export function validateCookieImportText(cookiesText: string, store: 'google' | 'site'): string {
+  const lines = cookiesText.split(/\r?\n/);
+  if (lines.length > 5000) throw new Error('That cookies.txt has too many lines — export again and retry.');
+  const kept: string[] = [];
+  let cookieLines = 0;
+  let keptCookieLines = 0;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('#') && !trimmed.startsWith('#HttpOnly_')) { kept.push(line); continue; }
+    const fields = line.replace(/^#HttpOnly_/, '').split('\t');
+    if (fields.length < 7) continue;
+    const [domain, , pathField, , expires, name, ...valueParts] = fields as [string, string, string, string, string, string, ...string[]];
+    const value = valueParts.join('\t');
+    if (!COOKIE_DOMAIN_RE.test(domain.trim())) continue;
+    if (!pathField.startsWith('/') || pathField.length > 1024) continue;
+    if (!/^\d+$/.test(expires.trim())) continue;
+    if (!COOKIE_NAME_RE.test(name.trim())) continue;
+    if (!value || value.length > MAX_LIVE_COOKIE_VALUE_CHARS || /[;\u0000-\u001f\u007f]/.test(value)) continue;
+    cookieLines += 1;
+    if (cookieLines > 1000) throw new Error('That cookies.txt has too many cookies — export only the needed site and retry.');
+    if (store === 'google') {
+      const host = domain.trim().toLowerCase().replace(/^\./, '');
+      const googleHost = host === 'google.com' || host.endsWith('.google.com')
+        || host === 'youtube.com' || host.endsWith('.youtube.com')
+        || host === 'googleusercontent.com' || host.endsWith('.googleusercontent.com')
+        || /(?:^|\.)google\.[a-z]{2,}(?:\.[a-z]{2})?$/.test(host);
+      if (!googleHost) continue;
+    }
+    keptCookieLines += 1;
+    kept.push(line);
+  }
+  if (cookieLines === 0) {
+    throw new Error('No valid cookies found in that file — export a Netscape cookies.txt and try again.');
+  }
+  if (store === 'google' && keptCookieLines === 0) {
+    throw new Error('No Google sign-in cookies found in that file — export cookies.txt while signed in to Google and try again.');
+  }
+  return kept.join('\n');
+}
+
 export async function importGoogleCookies(cookiesText: string): Promise<GoogleCookiesStatus> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!cookiesText || !cookiesText.trim()) throw new Error('Paste or choose a cookies.txt file first.');
+  cookiesText = validateCookieImportText(cookiesText, 'google');
   const body = await workerFetch(cfg, cfg.primaryUrl, '/api/live/google-cookies', {
     method: 'POST',
     body: JSON.stringify({ cookiesText }),
@@ -3960,6 +4290,7 @@ export async function importSiteCookies(cookiesText: string): Promise<SiteCookie
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!cookiesText || !cookiesText.trim()) throw new Error('Paste or choose a cookies.txt file first.');
+  cookiesText = validateCookieImportText(cookiesText, 'site');
   const body = await workerFetch(cfg, cfg.primaryUrl, '/api/live/site-cookies', {
     method: 'POST',
     body: JSON.stringify({ cookiesText }),

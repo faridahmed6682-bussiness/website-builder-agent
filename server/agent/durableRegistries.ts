@@ -36,6 +36,8 @@ import type { CloudMirror } from './cloudMirror.ts';
 import {
   hydrateCookieStoreClaimsFromCloud,
   hydrateLiveSessionOwnersFromCloud,
+  sanitizeCookieStoreClaims,
+  sanitizeLiveOwnersSnapshot,
   setCookieStoreOwnersMirror,
   setLiveSessionOwnersMirror,
   type CookieStoreClaims,
@@ -118,7 +120,7 @@ export function validateCookieStoreClaims(value: unknown): CookieStoreClaims | n
   // dropping it would un-claim a store the file still thinks is owned.
   if ('google' in value && value.google !== null && google === null) return null;
   if ('site' in value && value.site !== null && site === null) return null;
-  return { google, site };
+  return sanitizeCookieStoreClaims({ google, site });
 }
 
 /** Validate a stored session-owners payload ({ [sessionId]: { owner,
@@ -166,19 +168,16 @@ export function validatePairingRegistry(value: unknown): PairingRegistrySnapshot
 /** Validate a stored live-session-owners payload ({ [sessionId]:
  * { owner, createdAtMs } }), or null on a wrong shape. */
 export function validateLiveSessionOwners(value: unknown): LiveSessionOwnersSnapshot | null {
-  if (!isRecord(value) || Object.keys(value).length > 2000) return null;
-  const out: LiveSessionOwnersSnapshot = {};
-  for (const [id, rec] of Object.entries(value)) {
-    if (!validId(id) || !isRecord(rec) || typeof rec.owner !== 'string' || !rec.owner || rec.owner.length > 256) return null;
-    out[id] = {
-      owner: rec.owner,
-      createdAtMs: saneTs(rec.createdAtMs),
-      // R2-P3-S07-M4: keep workerUrl — dropping it routed a
-      // secondary-worker live session at the primary after redeploy.
-      ...(typeof rec.workerUrl === 'string' && rec.workerUrl.length <= 512 && /^https:\/\/[A-Za-z0-9.-]+(?::\d+)?$/.test(rec.workerUrl) ? { workerUrl: rec.workerUrl } : {}),
-    };
-  }
-  return out;
+  if (!isRecord(value)) return null;
+  // Pass1 A07-M11/M7: bounded/sanitised (entry cap, charsets, clamped
+  // timestamps, workerUrl shape) — malformed entries drop instead of
+  // loading a poisoned map wholesale. workerUrl pinning at use time
+  // (pinnedWorkerBase) is the second half. A non-empty doc that
+  // sanitises to nothing is malformed — read as no record so the
+  // file fallback stands (never silently un-own every live tab).
+  const sanitized = sanitizeLiveOwnersSnapshot(value);
+  if (Object.keys(value).length > 0 && Object.keys(sanitized).length === 0) return null;
+  return sanitized;
 }
 
 /**

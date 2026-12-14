@@ -860,6 +860,23 @@ export function ensureSessionAccess(
   }
 }
 
+/** Pass1 A08-08: access check WITHOUT first-use claim — voice/speak
+ * binding must not let a caller squat arbitrary conversation ids.
+ * True only when a record exists and the caller matches it. */
+export function hasSessionAccessNoClaim(
+  sessionId: string,
+  pairingId: string | null | undefined,
+): boolean {
+  const caller = ownerKeyForPairing(pairingId);
+  try {
+    const owner = getSessionOwner(sessionId);
+    if (owner === null) return false;
+    return ownerMatches(owner, caller);
+  } catch {
+    return false;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Uid recovery (2026-12-14 live bug): ownership was pairing-cookie-only,
 // so a changed/absent pairing orphaned the signed-in owner's own chats

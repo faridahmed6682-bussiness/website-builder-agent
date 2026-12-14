@@ -139,8 +139,8 @@ import {
 import { saveChatTurn } from './memory.ts';
 import { newTurnUsage, addLlmStep, usageTotals, recordTurnUsage, costTierOfModel, estimateTokens } from './usage.ts';
 import { recordChatTurn } from './perChatMemory.ts';
-import { ensureSessionAccess, ownerKeyForPairing } from './sessionOwnership.ts';
-import { ensurePairingRegistryReady, isPairingRevoked, isOwnerPairing } from './pairingRegistry.ts';
+import { hasSessionAccessNoClaim, ownerKeyForPairing } from './sessionOwnership.ts';
+import { ensurePairingRegistryReady, isPairingRevoked, isOwnerPairing, listPairings } from './pairingRegistry.ts';
 import { resolvePairingId } from '../auth.ts';
 import { getGoogleIdentity, isGoogleIdentityReadError } from './googleSignIn.ts';
 import { isKeyPoolReadFailed } from './userKeyPools.ts';
@@ -372,7 +372,10 @@ export function bindVoiceConversationId(
   if (!requested || !requested.trim()) return voiceDefaultConversationId(owner);
   const id = requested.trim().slice(0, 128);
   if (id === 'default' && owner !== 'legacy') return null;
-  if (!ensureSessionAccess(id, owner)) return null;
+  if (id === voiceDefaultConversationId(owner)) return id;
+  // Pass1 A08-08: no first-use claim from voice — an unclaimed id is
+  // not the caller's to squat; existing ownership or own default only.
+  if (!hasSessionAccessNoClaim(id, owner)) return null;
   return id;
 }
 export const VOICE_LIVE_INPUT_SAMPLE_RATE = 16000;
@@ -435,6 +438,10 @@ const VOICE_LIVE_SYSTEM_INSTRUCTION =
 // ---------------------------------------------------------------------------
 export interface LiveInboundMessage {
   setupComplete?: boolean;
+  /** Pass1 A08-09: server will close soon (timeLeft like "30s"). */
+  goAway?: { timeLeft?: string };
+  /** Pass1 A08-09: resumable session handle for transparent reconnect. */
+  sessionResumptionUpdate?: { newHandle?: string; resumable?: boolean };
   /** MEM-L5: provider-reported token usage for the live session
    * (cumulative session totals, sent with responses). Mapped from
    * LiveServerMessage.usageMetadata — previously dropped entirely,
@@ -464,6 +471,13 @@ export function mapLiveServerMessage(msg: LiveServerMessage): LiveInboundMessage
   const sc = msg.serverContent;
   const out: LiveInboundMessage = {};
   if (msg.setupComplete) out.setupComplete = true;
+  if (msg.goAway) out.goAway = { ...(msg.goAway.timeLeft ? { timeLeft: msg.goAway.timeLeft } : {}) };
+  if (msg.sessionResumptionUpdate) {
+    out.sessionResumptionUpdate = {
+      ...(msg.sessionResumptionUpdate.newHandle ? { newHandle: msg.sessionResumptionUpdate.newHandle } : {}),
+      ...(typeof msg.sessionResumptionUpdate.resumable === 'boolean' ? { resumable: msg.sessionResumptionUpdate.resumable } : {}),
+    };
+  }
   // MEM-L5: the Live API reports cumulative session token usage here.
   if (msg.usageMetadata) {
     const u = msg.usageMetadata;
@@ -719,12 +733,16 @@ export interface VoiceLiveOptions {
    * refused at upgrade — free-tier callers get no voice/live-call
    * model use and spoken turns cannot bypass admission caps.
    * Unset (tests, token-unset deployments) = old behaviour. A
-   * gate failure resolves open: the normal key path then fails
-   * honestly for a keyless caller, owner path unaffected. */
+   * gate failure fails closed with a coded error (pass1 A08-01). */
   freeTierVoiceGate?: (req: http.IncomingMessage) => Promise<boolean>;
   /** Test seam: stale-delivery window (defaults to
    * VOICE_LIVE_DELIVERY_STALE_MS). */
   deliveryStaleMs?: number;
+  /** Pass1 A08-04 session bounds (test seams). */
+  maxCallMs?: number;
+  idleMs?: number;
+  pingMs?: number;
+  audioBytesPerSecond?: number;
 }
 
 interface ResolvedDeps {
@@ -740,6 +758,10 @@ interface ResolvedDeps {
   executeTurn?: VoiceTurnExecutor;
   freeTierVoiceGate?: (req: http.IncomingMessage) => Promise<boolean>;
   deliveryStaleMs: number;
+  maxCallMs: number;
+  idleMs: number;
+  pingMs: number;
+  audioBytesPerSecond: number;
 }
 
 function resolveDeps(options: VoiceLiveOptions): ResolvedDeps {
@@ -756,6 +778,11 @@ function resolveDeps(options: VoiceLiveOptions): ResolvedDeps {
     ...(options.executeTurn ? { executeTurn: options.executeTurn } : {}),
     ...(options.freeTierVoiceGate ? { freeTierVoiceGate: options.freeTierVoiceGate } : {}),
     deliveryStaleMs: options.deliveryStaleMs ?? VOICE_LIVE_DELIVERY_STALE_MS,
+    maxCallMs: options.maxCallMs ?? 30 * 60 * 1000,
+    idleMs: options.idleMs ?? 5 * 60 * 1000,
+    pingMs: options.pingMs ?? 30 * 1000,
+    // 16 kHz PCM16 mono is 32 KB/s; 96 KB/s leaves burst headroom.
+    audioBytesPerSecond: options.audioBytesPerSecond ?? 96 * 1024,
   };
 }
 
@@ -884,6 +911,18 @@ export class VoiceLiveSession {
   /** Last `action` status forwarded to the browser — consecutive
    * duplicates are dropped so the call bar does not flicker. */
   private lastActionStatus = '';
+  /** Pass1 A08-04/09/11 session bounds + resumption state. */
+  private sessionTimers: NodeJS.Timeout[] = [];
+  private lastActivityAtMs = Date.now();
+  private pongAlive = true;
+  private resumptionHandle: string | null = null;
+  private resumeAttempts = 0;
+  private reconnecting = false;
+  private everReady = false;
+  private audioBucketBytes = 128 * 1024;
+  private audioBucketAtMs = Date.now();
+  private badMessageWindow: number[] = [];
+  private controlWindow: number[] = [];
 
   constructor(
     socket: WebSocket,
@@ -937,6 +976,7 @@ export class VoiceLiveSession {
   // -- setup ---------------------------------------------------------------
   async start(): Promise<void> {
     this.armWatchdog();
+    this.armSessionBounds();
     if (this.resolvedGoogleSub === undefined) {
       if (this.pairingId) {
         try {
@@ -979,12 +1019,95 @@ export class VoiceLiveSession {
     }
   }
 
+  /** Pass1 A08-04: max duration, idle timeout, WS ping/pong. A call
+   * previously held its key lease + session slot forever. */
+  private armSessionBounds(): void {
+    const maxTimer = setTimeout(() => {
+      if (this.isClosed()) return;
+      this.sendToBrowser({ type: 'error', code: 'max-duration', message: 'Live call reached its time limit — start a new call to continue.', fallback: 'push-to-talk' });
+      void this.close('max-duration');
+    }, this.deps.maxCallMs);
+    const idleTimer = setInterval(() => {
+      if (this.isClosed()) return;
+      if (Date.now() - this.lastActivityAtMs > this.deps.idleMs) {
+        this.sendToBrowser({ type: 'error', code: 'idle-timeout', message: 'Live call ended after inactivity.', fallback: 'push-to-talk' });
+        void this.close('idle-timeout');
+      }
+    }, Math.min(15_000, Math.max(250, Math.floor(this.deps.idleMs / 4))));
+    const pingTimer = setInterval(() => {
+      if (this.isClosed()) return;
+      const sock = this.socket as unknown as { ping?: () => void; terminate?: () => void };
+      if (typeof sock.ping !== 'function') return;
+      if (!this.pongAlive) {
+        try { sock.terminate?.(); } catch { /* gone */ }
+        void this.close('ping-timeout');
+        return;
+      }
+      this.pongAlive = false;
+      try { sock.ping(); } catch { /* close path handles */ }
+    }, this.deps.pingMs);
+    for (const t of [maxTimer, idleTimer, pingTimer]) {
+      if (typeof t.unref === 'function') t.unref();
+      this.sessionTimers.push(t);
+    }
+  }
+
+  private clearSessionBounds(): void {
+    for (const t of this.sessionTimers) {
+      clearTimeout(t);
+      clearInterval(t);
+    }
+    this.sessionTimers = [];
+  }
+
+  /** WS pong from the browser socket (wired in attachVoiceLive). */
+  notePong(): void {
+    this.pongAlive = true;
+    this.lastActivityAtMs = Date.now();
+  }
+
+  /** Pass1 A08-09: transparent reconnect with the resumption handle
+   * after goAway / upstream close. Bounded attempts; failure closes
+   * honestly instead of the old silent generic end. */
+  private async reconnectLive(reason: string): Promise<void> {
+    if (this.isClosed() || this.reconnecting) return;
+    if (!this.resumptionHandle || !this.leasedKey || !this.connectedModel) {
+      void this.close(reason);
+      return;
+    }
+    if (this.resumeAttempts >= 2) {
+      this.sendToBrowser({ type: 'error', code: 'live-ended', message: 'Live session ended — start a new call to continue.', fallback: 'push-to-talk' });
+      void this.close(reason);
+      return;
+    }
+    this.reconnecting = true;
+    this.resumeAttempts += 1;
+    this.sendToBrowser({ type: 'status', message: 'Live session is reconnecting…' });
+    const stale = this.liveHandle;
+    this.liveHandle = null;
+    this.ready = false;
+    try { stale?.close(); } catch { /* already closed */ }
+    const attempt = await this.attemptConnect(this.leasedKey, this.connectedModel, Date.now() + 10_000);
+    this.reconnecting = false;
+    if (this.isClosed()) return;
+    if (!attempt.ok) {
+      this.sendToBrowser({ type: 'error', code: 'live-ended', message: 'Live session ended — start a new call to continue.', fallback: 'push-to-talk' });
+      void this.close(reason);
+    }
+  }
+
   private liveConfig(): LiveConnectConfig {
     return {
       responseModalities: [Modality.AUDIO],
       inputAudioTranscription: {},
       outputAudioTranscription: {},
       systemInstruction: { parts: [{ text: VOICE_LIVE_SYSTEM_INSTRUCTION }] },
+      // Pass1 A08-09: ask for a resumable session; on reconnect pass
+      // the latest handle so a goAway/rotation is transparent.
+      sessionResumption: {
+        transparent: true,
+        ...(this.resumptionHandle ? { handle: this.resumptionHandle } : {}),
+      },
     };
   }
 
@@ -1127,11 +1250,14 @@ export class VoiceLiveSession {
             break;
           }
           allAttemptsModelErrors = false;
-          // 401/429 (or any key/transient failure): park the key per
-          // keyState rules and move on — the call must never die on one key/model.
-          await this.deps.keyStore
-            .recordFailure(key, attempt.status, attempt.message)
-            .catch(() => undefined);
+          // Pass1 A08-12: park only on a real HTTP status — a
+          // status-less setup timeout/close is transient network, and
+          // parking healthy keys for it emptied small pools.
+          if (attempt.status !== undefined) {
+            await this.deps.keyStore
+              .recordFailure(key, attempt.status, attempt.message)
+              .catch(() => undefined);
+          }
           await this.releaseLease();
           if (Date.now() >= deadline) {
             return { ok: false, code: 'setup-timeout', message: 'Live session did not open within 20 s — falling back to push-to-talk.' };
@@ -1237,6 +1363,8 @@ export class VoiceLiveSession {
                   message: classified.message,
                   ...(classified.isModelError ? { isModelError: true } : {}),
                 });
+              } else if (this.resumptionHandle && !this.reconnecting) {
+                void this.reconnectLive('live-error');
               } else {
                 this.sendToBrowser({
                   type: 'error',
@@ -1254,8 +1382,8 @@ export class VoiceLiveSession {
               if (epoch !== this.setupEpoch) return;
               if (!this.ready) {
                 settle({ ok: false, message: 'Live connection closed before setup.' });
-              } else {
-                void this.close('live-closed');
+              } else if (!this.reconnecting) {
+                void this.reconnectLive('live-closed');
               }
             },
           },
@@ -1339,6 +1467,14 @@ export class VoiceLiveSession {
       };
     }
     if (this.isClosed()) return;
+    this.lastActivityAtMs = Date.now();
+    if (msg.sessionResumptionUpdate?.newHandle && msg.sessionResumptionUpdate.resumable !== false) {
+      this.resumptionHandle = msg.sessionResumptionUpdate.newHandle;
+    }
+    if (msg.goAway && this.ready && !this.reconnecting) {
+      void this.reconnectLive('live-goaway');
+      return;
+    }
     if (!this.ready) {
       // R4 voice R4-1: only the attempt currently awaiting setup may
       // complete it — compare the firing attempt's settle with the
@@ -1358,7 +1494,9 @@ export class VoiceLiveSession {
           void this.deps.keyStore.recordSuccess(this.leasedKey, { alreadyReserved }).catch(() => undefined);
         }
         this.startLeaseHeartbeat();
-        this.sendToBrowser({ type: 'ready' });
+        // A resumed session is already 'ready' client-side.
+        if (!this.everReady) this.sendToBrowser({ type: 'ready' });
+        this.everReady = true;
         setupSettle({ ok: true });
         // R2-P2-S18-L5: fall through — serverContent riding in the
         // SAME message as setupComplete is real content, not
@@ -1602,7 +1740,7 @@ export class VoiceLiveSession {
       this.sendToBrowser({
         type: 'preview_ready',
         url: ev.url,
-        ...(typeof ev.html === 'string' && ev.html ? { html: ev.html } : {}),
+        ...(typeof ev.html === 'string' && ev.html && ev.html.length <= 256_000 ? { html: ev.html } : {}),
         ...(typeof ev.sessionId === 'string' && ev.sessionId ? { sessionId: ev.sessionId } : {}),
       });
       return;
@@ -1745,12 +1883,28 @@ export class VoiceLiveSession {
     try {
       msg = JSON.parse(String(data));
     } catch {
+      // Pass1 A08-04: bad-message spam is bounded — error replies
+      // were an unbounded reflection loop.
+      const nowMs = Date.now();
+      this.badMessageWindow = this.badMessageWindow.filter((t) => nowMs - t < 10_000);
+      this.badMessageWindow.push(nowMs);
+      if (this.badMessageWindow.length > 20) {
+        void this.close('bad-message-flood');
+        return;
+      }
       this.sendToBrowser({ type: 'error', code: 'bad-message', message: 'Expected a JSON message.' });
       return;
     }
+    this.lastActivityAtMs = Date.now();
     if (!isRecord(msg)) return;
     switch (msg.type) {
       case 'config': {
+        // Pass1 A08-08: config is pre-ready only — a mid-call switch
+        // re-homed the transcript after turns were spoken.
+        if (this.ready || this.turnSeq > 0 || this.pendingUser || this.pendingAssistant) {
+          this.sendToBrowser({ type: 'error', code: 'config-locked', message: 'The call conversation is already fixed for this call.' });
+          break;
+        }
         if (typeof msg.conversationId === 'string' && msg.conversationId.trim()) {
           // S18-M3: a mid-call conversation switch into another
           // pairing's chat is refused — the call keeps recording into
@@ -1782,6 +1936,16 @@ export class VoiceLiveSession {
           break;
         }
         if (buf.length === 0 || buf.length > MAX_AUDIO_CHUNK_BYTES) break;
+        // Pass1 A08-04: inbound audio byte-rate bucket — frames were
+        // forwarded at whatever rate the client sent.
+        {
+          const nowMs = Date.now();
+          const refill = ((nowMs - this.audioBucketAtMs) / 1000) * this.deps.audioBytesPerSecond;
+          this.audioBucketBytes = Math.min(128 * 1024, this.audioBucketBytes + refill);
+          this.audioBucketAtMs = nowMs;
+          if (buf.length > this.audioBucketBytes) break;
+          this.audioBucketBytes -= buf.length;
+        }
         try {
           this.liveHandle.sendRealtimeInput({
             audio: { data: buf.toString('base64'), mimeType: `audio/pcm;rate=${VOICE_LIVE_INPUT_SAMPLE_RATE.toString()}` },
@@ -1792,6 +1956,10 @@ export class VoiceLiveSession {
         break;
       }
       case 'mute': {
+        const nowMs = Date.now();
+        this.controlWindow = this.controlWindow.filter((t) => nowMs - t < 10_000);
+        this.controlWindow.push(nowMs);
+        if (this.controlWindow.length > 60) break;
         // R1 voice M1: the client sends this on toggle AND on
         // re-connect while still muted — the flag gates the audio case
         // above, so a muted mic never reaches the Live session.
@@ -1845,6 +2013,19 @@ export class VoiceLiveSession {
         msg.type === 'audio'
         && this.socket.bufferedAmount > VOICE_LIVE_MAX_BUFFERED_AUDIO_BYTES
       ) return;
+      // Pass1 A08-11: interim transcripts are disposable under
+      // backpressure; a hopelessly stalled socket is terminated
+      // instead of queueing finals/status/previews without bound.
+      if (
+        msg.type === 'transcript' && msg.final === false
+        && this.socket.bufferedAmount > 256 * 1024
+      ) return;
+      if (this.socket.bufferedAmount > 8 * 1024 * 1024 && msg.type !== 'ended') {
+        const sock = this.socket as unknown as { terminate?: () => void };
+        try { sock.terminate?.(); } catch { /* gone */ }
+        void this.close('client-too-slow');
+        return;
+      }
       this.socket.send(JSON.stringify(msg));
     } catch {
       /* socket going away — close() handles teardown */
@@ -1904,6 +2085,7 @@ export class VoiceLiveSession {
     if (this.state === 'closed') return;
     this.state = 'closed';
     this.clearWatchdog();
+    this.clearSessionBounds();
     this.stopLeaseHeartbeat();
     // Unblock a connect attempt still awaiting setup, so the loop exits
     // promptly instead of waiting out its timer.
@@ -2002,6 +2184,8 @@ export class VoiceLiveSession {
 // Mounting on the existing http server.
 // ---------------------------------------------------------------------------
 const liveSessions = new Set<VoiceLiveSession>();
+/** Pass1 A08-03: per-IP voice upgrade attempts (timestamps, 60 s). */
+const voiceUpgradeHits = new Map<string, number[]>();
 const attachedServers = new WeakMap<object, { closeAll(): Promise<void>; activeCount(): number }>();
 
 export function activeVoiceLiveCount(): number {
@@ -2019,23 +2203,6 @@ export async function closeVoiceLiveSessionsForOwner(ownerKey: string): Promise<
   const target = ownerKeyForPairing(ownerKey);
   const mine = [...liveSessions].filter((s) => s.getOwnerKey() === target);
   await Promise.all(mine.map((s) => s.close('pairing-revoked')));
-}
-
-function rejectUpgrade(
-  socket: Duplex,
-  status: number,
-  statusText: string,
-  message: string,
-): void {
-  // L4: socket.end(data) flushes the queued 403 bytes before closing —
-  // the old write()+destroy() could discard them before the flush.
-  try {
-    socket.end(
-      `HTTP/1.1 ${status.toString()} ${statusText}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n${JSON.stringify({ error: message })}`,
-    );
-  } catch {
-    /* socket already gone */
-  }
 }
 
 /**
@@ -2070,6 +2237,49 @@ export function attachVoiceLive(
       return;
     }
     if (pathname !== VOICE_LIVE_PATH) return; // not ours — Vite HMR etc.
+    // Pass1 A08-03/05: non-retryable rejections are ACCEPTED upgrades
+    // with a pre-close coded error (like pool-full) — a bare 403 is
+    // indistinguishable from a sleeping server and the client burned
+    // ~50 s of wake-retries without ever seeing the reason.
+    const rejectCoded = (code: string, message: string): void => {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        try {
+          ws.send(JSON.stringify({ type: 'error', code, message, fallback: 'push-to-talk' }));
+        } catch { /* socket going away */ }
+        try { ws.close(1008, code); } catch { /* already closed */ }
+      });
+    };
+    // Origin check (defence in depth beyond SameSite=Lax): a present
+    // Origin must be same-host.
+    const origin = req.headers.origin;
+    if (typeof origin === 'string' && origin) {
+      let originHost = '';
+      try { originHost = new URL(origin).host.toLowerCase(); } catch { originHost = ''; }
+      if (!originHost || originHost !== String(req.headers.host || '').toLowerCase()) {
+        rejectCoded('origin-forbidden', 'Cross-origin live calls are refused.');
+        return;
+      }
+    }
+    // Upgrade throttle per IP — invented pairings previously reached
+    // identity/pool reads at whatever rate the caller chose.
+    {
+      const forwarded = req.headers['x-forwarded-for'];
+      const ip = (typeof forwarded === 'string' && forwarded.split(',')[0]?.trim())
+        || req.socket.remoteAddress || 'unknown';
+      const nowMs = Date.now();
+      const hits = (voiceUpgradeHits.get(ip) ?? []).filter((t) => nowMs - t < 60_000);
+      hits.push(nowMs);
+      voiceUpgradeHits.set(ip, hits);
+      if (voiceUpgradeHits.size > 1000) {
+        for (const [key, times] of voiceUpgradeHits) {
+          if (times.every((t) => nowMs - t >= 60_000)) voiceUpgradeHits.delete(key);
+        }
+      }
+      if (hits.length > 60) {
+        rejectCoded('upgrade-throttled', 'Too many live-call attempts — wait a minute and retry.');
+        return;
+      }
+    }
     // R2-P3-S07-M5: hydrate the pairing registry before the
     // revocation read — a WS-only client never triggers the /api
     // middleware ensure, so after a degraded boot hydrate the sync
@@ -2082,7 +2292,7 @@ export function attachVoiceLive(
     // R2 L-4: a revoked pairing may not open new voice sessions (the
     // /api middleware refuses it, but the WS upgrade path never checked).
     if (isPairingRevoked(resolvePairingId(req))) {
-      rejectUpgrade(socket, 403, 'Forbidden', 'This browser pairing has been revoked.');
+      rejectCoded('pairing-revoked', 'This browser pairing has been revoked. Pair again to continue.');
       return;
     }
     // SEC-H1 (Phase 2): no pairing id means no data access. The WS
@@ -2093,7 +2303,13 @@ export function attachVoiceLive(
     // browser always carries its cookie on a same-origin WS upgrade;
     // anything else must pair first (POST /api/auth/pair).
     if (resolvePairingId(req) === null) {
-      rejectUpgrade(socket, 403, 'Forbidden', 'This browser is not paired with the server. Pair again to continue.');
+      rejectCoded('pairing-required', 'This browser is not paired with the server. Pair again to continue.');
+      return;
+    }
+    // Pass1 A08-03: an invented 32-hex id is not an identity — the
+    // pairing must be registered server-side.
+    if (!listPairings().some((entry) => entry.id === resolvePairingId(req))) {
+      rejectCoded('pairing-required', 'This browser is not paired with the server. Pair again to continue.');
       return;
     }
     // S18-M3 (R1): the 4-call cap is per pairing, not global — a
@@ -2107,10 +2323,14 @@ export function attachVoiceLive(
       try {
         gated = await deps.freeTierVoiceGate(req);
       } catch {
-        gated = false;
+        // Pass1 A08-01: gate failure fails CLOSED with a coded,
+        // fail-fast error — resolving open let keyless callers spend
+        // shared keys whenever the identity/pool read hiccuped.
+        rejectCoded('voice-gate-unavailable', 'Could not verify your keys — please try again.');
+        return;
       }
       if (gated) {
-        rejectUpgrade(socket, 403, 'Forbidden', 'Free tier: voice/live calls need your own API key. Please type your message instead.');
+        rejectCoded('free-tier-voice', 'Free tier: voice/live calls need your own API key. Please type your message instead.');
         return;
       }
     }
@@ -2156,6 +2376,9 @@ export function attachVoiceLive(
       liveSessions.add(session);
       ws.on('message', (data) => {
         session.handleBrowserMessage(data);
+      });
+      ws.on('pong', () => {
+        session.notePong();
       });
       ws.on('close', () => {
         liveSessions.delete(session);

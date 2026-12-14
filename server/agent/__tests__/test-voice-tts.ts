@@ -27,6 +27,7 @@ import { createServer as createHttpServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { speakText, handleVoiceSpeak, TtsUpstreamError, TTS_VOICES, TTS_PRIMARY_MODEL, TTS_FALLBACK_MODEL, TTS_MODELS, type TtsKeyStore } from '../voiceTts.ts';
 import { getKeyState, resetKeyStateCacheForTests } from '../keyState.ts';
+import { ensureSessionAccess } from '../sessionOwnership.ts';
 
 const failures: string[] = [];
 let checks = 0;
@@ -54,8 +55,10 @@ const realFetch = globalThis.fetch;
 let scripted: Response[] = [];
 /** Gemini URLs actually called, in order (key + model visible in each). */
 const calledUrls: string[] = [];
+/** Pass1 A08-10: keys travel in the x-goog-api-key header, not the URL. */
+const calledKeys: string[] = [];
 
-const stubFetch: typeof fetch = async (input) => {
+const stubFetch: typeof fetch = async (input, init) => {
   const url =
     typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
   // The handler end-to-end check talks real HTTP on localhost.
@@ -63,6 +66,7 @@ const stubFetch: typeof fetch = async (input) => {
     return realFetch(input);
   }
   calledUrls.push(url);
+  calledKeys.push(new Headers(init?.headers).get('x-goog-api-key') ?? '');
   const next = scripted.shift();
   if (!next) throw new Error(`no scripted Gemini response left for ${url}`);
   return next;
@@ -117,7 +121,7 @@ async function main(): Promise<void> {
         geminiErrorResponse(429, 'Quota exceeded.'),
         geminiAudioResponse(FAKE_AUDIO_B64),
       ];
-      calledUrls.length = 0;
+      calledUrls.length = 0; calledKeys.length = 0;
       const result = await speakText('হ্যালো', {
         keys: [fakeKey('tts-key-a1'), fakeKey('tts-key-a2')],
         fetchImpl: stubFetch,
@@ -126,8 +130,8 @@ async function main(): Promise<void> {
       assert.strictEqual(result.model, 'gemini-3.8-flash-tts');
       assert.strictEqual(result.sampleRateHz, 24000);
       assert.strictEqual(calledUrls.length, 2);
-      assert.ok(calledUrls[0].includes('key=tts-key-a1'), 'first attempt uses key 1');
-      assert.ok(calledUrls[1].includes('key=tts-key-a2'), 'second attempt uses key 2');
+      assert.ok(calledKeys[0] === fakeKey('tts-key-a1'), 'first attempt uses key 1');
+      assert.ok(calledKeys[1] === fakeKey('tts-key-a2'), 'second attempt uses key 2');
       const parked = await getKeyState('gemini', fakeKey('tts-key-a1'));
       assert.strictEqual(parked?.status, 'cooldown');
     });
@@ -140,15 +144,15 @@ async function main(): Promise<void> {
         geminiErrorResponse(401, 'API key not valid.'),
         geminiAudioResponse(FAKE_AUDIO_B64),
       ];
-      calledUrls.length = 0;
+      calledUrls.length = 0; calledKeys.length = 0;
       const result = await speakText('হ্যালো', {
         keys: [fakeKey('tts-key-b1'), fakeKey('tts-key-b2')],
         fetchImpl: stubFetch,
       });
       assert.strictEqual(result.audioBase64, FAKE_AUDIO_B64);
       assert.strictEqual(calledUrls.length, 2);
-      assert.ok(calledUrls[0].includes('key=tts-key-b1'));
-      assert.ok(calledUrls[1].includes('key=tts-key-b2'));
+      assert.ok(calledKeys[0] === fakeKey('tts-key-b1'));
+      assert.ok(calledKeys[1] === fakeKey('tts-key-b2'));
       const parked = await getKeyState('gemini', fakeKey('tts-key-b1'));
       assert.strictEqual(parked?.status, 'disabled');
     });
@@ -160,7 +164,7 @@ async function main(): Promise<void> {
         geminiErrorResponse(500, 'Internal error.'),
         geminiAudioResponse(FAKE_AUDIO_B64),
       ];
-      calledUrls.length = 0;
+      calledUrls.length = 0; calledKeys.length = 0;
       const result = await speakText('হ্যালো', {
         keys: [fakeKey('tts-key-d1'), fakeKey('tts-key-d2')],
         fetchImpl: stubFetch,
@@ -179,7 +183,7 @@ async function main(): Promise<void> {
         geminiErrorResponse(429, 'Quota exceeded.'),
         geminiErrorResponse(429, 'Quota exceeded.'),
       ];
-      calledUrls.length = 0;
+      calledUrls.length = 0; calledKeys.length = 0;
       let caught: unknown = null;
       try {
         await speakText('হ্যালো', {
@@ -202,7 +206,7 @@ async function main(): Promise<void> {
         geminiErrorResponse(404, 'Model not found.'),
         geminiAudioResponse(FAKE_AUDIO_B64),
       ];
-      calledUrls.length = 0;
+      calledUrls.length = 0; calledKeys.length = 0;
       const result = await speakText('হ্যালো', {
         keys: [fakeKey('tts-key-g1'), fakeKey('tts-key-g2')],
         fetchImpl: stubFetch,
@@ -211,9 +215,10 @@ async function main(): Promise<void> {
       assert.strictEqual(result.model, 'gemini-3.8-flash-lite-tts');
       assert.strictEqual(calledUrls.length, 2);
       assert.ok(calledUrls[0].includes('gemini-3.8-flash-tts'));
-      assert.ok(calledUrls[0].includes('key=tts-key-g1'));
+      assert.ok(calledKeys[0] === fakeKey('tts-key-g1'));
       assert.ok(calledUrls[1].includes('gemini-3.8-flash-lite-tts'));
-      assert.ok(!calledUrls.some((u) => u.includes('key=tts-key-g2')), 'second key must never be tried on the retired model');
+      assert.ok(!calledKeys.includes(fakeKey('tts-key-g2')), 'second key must never be tried on the retired model');
+      assert.ok(!calledUrls.some((u) => u.includes('key=')), 'no key in any URL (pass1 A08-10)');
     });
 
     // 4c. C4: 404 on BOTH models -> distinct "voice model retired" error,
@@ -223,7 +228,7 @@ async function main(): Promise<void> {
         geminiErrorResponse(404, 'Model not found.'),
         geminiErrorResponse(404, 'Model not found.'),
       ];
-      calledUrls.length = 0;
+      calledUrls.length = 0; calledKeys.length = 0;
       let caught: unknown = null;
       try {
         await speakText('হ্যালো', {
@@ -249,7 +254,7 @@ async function main(): Promise<void> {
         geminiErrorResponse(429, 'Quota exceeded.'),
         geminiErrorResponse(429, 'Quota exceeded.'),
       ];
-      calledUrls.length = 0;
+      calledUrls.length = 0; calledKeys.length = 0;
       let caught: unknown = null;
       try {
         await speakText('হ্যালো', {
@@ -276,7 +281,7 @@ async function main(): Promise<void> {
       assert.strictEqual(TTS_PRIMARY_MODEL, 'gemini-3.8-flash-tts');
       assert.strictEqual(TTS_FALLBACK_MODEL, 'gemini-3.8-flash-lite-tts');
       scripted = [geminiAudioResponse(FAKE_AUDIO_B64)];
-      calledUrls.length = 0;
+      calledUrls.length = 0; calledKeys.length = 0;
       const result = await speakText('হ্যালো', {
         keys: [fakeKey('tts-key-i1')],
         voice: 'Zephyr',
@@ -306,20 +311,20 @@ async function main(): Promise<void> {
     // 5. One successful call makes exactly one upstream request.
     await check('first key success makes exactly one upstream request', async () => {
       scripted = [geminiAudioResponse(FAKE_AUDIO_B64)];
-      calledUrls.length = 0;
+      calledUrls.length = 0; calledKeys.length = 0;
       const result = await speakText('হ্যালো', {
         keys: [fakeKey('tts-key-e1'), fakeKey('tts-key-e2')],
         fetchImpl: stubFetch,
       });
       assert.strictEqual(result.audioBase64, FAKE_AUDIO_B64);
       assert.strictEqual(calledUrls.length, 1);
-      assert.ok(calledUrls[0].includes('key=tts-key-e1'));
+      assert.ok(calledKeys[0] === fakeKey('tts-key-e1'));
     });
 
     // 6. No keys / empty text / unknown voice -> 400, no upstream call.
     await check('no keys throws 400 without calling Gemini', async () => {
       scripted = [];
-      calledUrls.length = 0;
+      calledUrls.length = 0; calledKeys.length = 0;
       let caught: unknown = null;
       try {
         await speakText('হ্যালো', { keys: [], fetchImpl: stubFetch });
@@ -362,7 +367,7 @@ async function main(): Promise<void> {
       process.env.GEMINI_API_KEYS = fakeKey('handler-key-1');
       process.env.GEMINI_API_KEY = '';
       scripted = [geminiAudioResponse(FAKE_AUDIO_B64)];
-      calledUrls.length = 0;
+      calledUrls.length = 0; calledKeys.length = 0;
       const app = express();
       app.use(express.json());
       app.post('/api/voice/speak', (req, res) => {
@@ -429,7 +434,7 @@ async function main(): Promise<void> {
     //    shared with a live call.
     await check('TTS leases the attempted key and releases it after success', async () => {
       scripted = [geminiAudioResponse(FAKE_AUDIO_B64)];
-      calledUrls.length = 0;
+      calledUrls.length = 0; calledKeys.length = 0;
       const leases: Array<{ key: string; holder: string }> = [];
       const releases: Array<{ key: string; holder: string }> = [];
       const keyStore: TtsKeyStore = {
@@ -457,7 +462,7 @@ async function main(): Promise<void> {
 
     await check('TTS skips a key leased by another holder (negative control)', async () => {
       scripted = [geminiAudioResponse(FAKE_AUDIO_B64)];
-      calledUrls.length = 0;
+      calledUrls.length = 0; calledKeys.length = 0;
       const leasedKeys = new Set<string>();
       const keyStore: TtsKeyStore = {
         lease: (key) => {
@@ -478,8 +483,8 @@ async function main(): Promise<void> {
       });
       assert.strictEqual(result.audioBase64, FAKE_AUDIO_B64);
       assert.strictEqual(calledUrls.length, 1);
-      assert.ok(calledUrls[0].includes('key=tts-key-h2'), 'only the free key is tried');
-      assert.ok(!calledUrls[0].includes('key=tts-key-h1'), 'held key is never called');
+      assert.ok(calledKeys[0] === fakeKey('tts-key-h2'), 'only the free key is tried');
+      assert.ok(calledKeys[0] !== fakeKey('tts-key-h1'), 'held key is never called');
       assert.strictEqual(leasedKeys.size, 0, 'lease released after the attempt');
     });
 
@@ -594,6 +599,10 @@ async function main(): Promise<void> {
         assert.strictEqual(recorded[0]?.conversationId, 'default');
         assert.strictEqual(recorded[0]?.userText, 'হ্যালো বলো');
         assert.strictEqual(recorded[0]?.ownerKey, 'legacy');
+        // Pass1 A08-08: voice bind no longer first-use claims — the
+        // chat must already be owned by the pairing (as after a typed
+        // turn) for the record to land.
+        ensureSessionAccess('chat-paired-tts', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
         // Paired owner: the handler forwards the pairing's owner key with
         // the record (H35, two layers) — the merge branch's recordChatTurn
         // refuses a paired owner's conversation when no owner is passed

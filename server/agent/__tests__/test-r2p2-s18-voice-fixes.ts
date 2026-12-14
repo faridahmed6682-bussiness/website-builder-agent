@@ -35,6 +35,7 @@ const ISOLATED_CWD = fs.mkdtempSync(path.join(os.tmpdir(), 'r2p2-s18-'));
 process.chdir(ISOLATED_CWD);
 
 const { VoiceLiveSession } = await import('../voiceLive.ts');
+const { ensureSessionAccess } = await import('../sessionOwnership.ts');
 const { speakText, TtsUpstreamError } = await import('../voiceTts.ts');
 const {
   registerLiveTabs,
@@ -306,6 +307,7 @@ async function main(): Promise<void> {
       if (reqs.length === 1) return first.promise;
       return Promise.resolve({ handled: true, text: 'second done' });
     };
+    ensureSessionAccess('chat-m5', 'legacy'); // pass1 A08-08: pre-owned chat
     const h = makeHarness(execute, { conversationId: 'chat-m5' });
     await h.start();
     h.modelSay('which colour do you want?');
