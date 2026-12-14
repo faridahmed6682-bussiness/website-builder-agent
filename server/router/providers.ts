@@ -221,6 +221,7 @@ export async function callProvider(
   }
   return fetch(endpoint, {
     method: 'POST',
+    redirect: 'error', // Pass3 C17-L4: credentialed provider leg
     headers,
     body: bodyJson,
     signal: req.signal

@@ -64,6 +64,7 @@ import { canonicalizePath, canonicalInside } from './pathSafety.ts';
 import { resolveProjectDir } from './deployService.ts';
 import { projectDirStem } from './sessionOwnership.ts';
 import { isArchiveExcludedBasename, isSecretDirName } from './secretDenyList.ts';
+import { atomicWriteFile } from './atomicFile.ts';
 
 // ---------------------------------------------------------------------------
 // Types — mirrors bolt.diy's app/types/actions.ts
@@ -625,7 +626,8 @@ export class BoltActionRunner {
     // old code never checked the signal, so an aborted action's file
     // WAS written while its record said 'aborted'.
     if (signal?.aborted) throw new Error('Bolt file action aborted before write.');
-    await fs.writeFile(abs, action.content || '', 'utf8');
+    // Pass3 C05-M3: atomic write (tmp+rename, mode preserved).
+    await atomicWriteFile(abs, action.content || '');
     return { filePath: clean, bytes };
   }
 

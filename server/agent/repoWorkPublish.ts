@@ -402,8 +402,11 @@ function parseMcpJsonContent(result: Record<string, unknown>, what: string): unk
 }
 
 function isAlreadyExistsError(err: unknown): boolean {
+  // Pass3 C10-L9: narrow — any error merely containing "already
+  // exists" (e.g. a file-content validation message) used to take
+  // the idempotent-success path.
   const msg = err instanceof Error ? err.message : String(err ?? '');
-  return /already exists/i.test(msg);
+  return /reference already exists|pull request already exists|already exists for/i.test(msg);
 }
 
 /** Minimal shape of a GitHub PR as returned by list/create_pull_request
@@ -411,7 +414,7 @@ function isAlreadyExistsError(err: unknown): boolean {
 interface McpPullRequest {
   number?: unknown;
   html_url?: unknown;
-  head?: { ref?: unknown };
+  head?: { ref?: unknown; repo?: { full_name?: unknown } | null; user?: { login?: unknown } | null };
   state?: unknown;
 }
 
@@ -543,6 +546,10 @@ export async function publishRepoWorkChange(
   const commitMessage = capPublishText(opts.commitMessage, 500, 'commit message');
   const prTitle = capPublishText(opts.prTitle, 256, 'PR title');
   const prBodyCapped = capPublishText(opts.prBody ?? '', 40_000, 'PR body');
+  // Pass3 C10-M4: free-text publish fields are key-scanned too.
+  if (containsKeyMaterial(commitMessage) || containsKeyMaterial(prTitle) || containsKeyMaterial(prBodyCapped)) {
+    throw new Error('Repo-work publish refused: the commit message / PR title / PR body contains key material — remove it. Nothing was pushed.');
+  }
 
   const d = resolveDeps(deps);
   // M5: one identity for gate + publish. When the orchestrator
@@ -739,7 +746,15 @@ export async function publishRepoWorkChange(
       const pr = asPullRequest(item);
       if (!pr) continue;
       const headRef = typeof pr.head?.ref === 'string' ? pr.head.ref : '';
-      if (headRef && headRef.toLowerCase() === branch.toLowerCase()) return pr;
+      if (!headRef || headRef.toLowerCase() !== branch.toLowerCase()) continue;
+      // Pass3 C10-L9: branch name alone is not identity — a fork's
+      // same-named branch PR must not be adopted as ours. When the
+      // payload names the head repo/owner, it must be this repo.
+      const headRepo = typeof pr.head?.repo?.full_name === 'string' ? pr.head.repo.full_name : '';
+      if (headRepo && headRepo.toLowerCase() !== repoLabel.toLowerCase()) continue;
+      const headUser = typeof pr.head?.user?.login === 'string' ? pr.head.user.login : '';
+      if (!headRepo && headUser && headUser.toLowerCase() !== owner.toLowerCase()) continue;
+      return pr;
     }
     return null;
   };

@@ -48,6 +48,8 @@ import { KNOWN_MCP_TOOLS, isKnownMcpTool } from './knownTools.ts';
 import { getServerDef, listServerDefs } from './registry.ts';
 import { isGitHubWriteTool, isGitHubWriteAllowed, resolveGitHubAllowedRepos } from './servers/github.ts';
 import { sanitizeRepoPath, containsKeyMaterial } from '../agent/githubPush.ts';
+import { isSecretPath } from '../agent/secretDenyList.ts';
+import { scrubKeyMaterial } from '../agent/keyScrub.ts';
 import { isSupabaseWriteTool, isSupabaseWriteEnabledForTurn } from './servers/supabase.ts';
 import { SENTRY_MCP_INSPECT_TOOLS, isSentryWriteTool } from './servers/sentry.ts';
 import { isStripeWriteTool, isStripeWriteEnabledForTurn } from './servers/stripe.ts';
@@ -706,7 +708,14 @@ export async function executeMcpTool(
     {
       const stack: unknown[] = [toolArgs];
       let scanned = 0;
-      while (stack.length > 0 && scanned < 512) {
+      // Pass3 C10-M5: hitting the node cap with unscanned nodes
+      // left used to PASS (pad 512 benign nodes, hide the key
+      // after) — refuse instead.
+      while (stack.length > 0) {
+        if (scanned >= 4096) {
+          logMcpCall(pairingId, parsed.serverId, realToolName, false, 'refused=key-scan-cap');
+          return { error: 'MCP GitHub write refused: arguments too deeply nested to key-scan safely.' };
+        }
         const cur = stack.pop();
         scanned += 1;
         if (typeof cur === 'string') {
@@ -737,6 +746,16 @@ export async function executeMcpTool(
           return { error: `MCP GitHub write refused: "${p}" contains key material (a private key or provider token shape) — remove it and use an env var/secret store.` };
         }
       }
+    }
+  }
+  // Pass3 C10-M3: GitHub READ of a secret path is refused — the
+  // write side had the guard, get_file_contents did not, so a
+  // committed .env/id_rsa in an allowed repo came back raw.
+  if (parsed.serverId === 'github' && (realToolName === 'get_file_contents' || realToolName === 'get_file_contents_raw')) {
+    const readPath = typeof toolArgs.path === 'string' ? toolArgs.path : '';
+    if (readPath && isSecretPath(readPath)) {
+      logMcpCall(pairingId, parsed.serverId, realToolName, false, 'refused=secret-path-read');
+      return { error: `MCP GitHub read refused: "${readPath}" is a secret path and is never read.` };
     }
   }
   // H3: Supabase write gate — read-only by default.
@@ -846,6 +865,20 @@ export async function executeMcpTool(
     : await callMcpToolWithWorkerFallback(def, realToolName, toolArgs, uid, pairingId, manager, undefined, { writesAllowed: true });
   logMcpCall(pairingId, parsed.serverId, realToolName, result.ok);
   if (!result.ok) return { error: result.error ?? `MCP tool "${name}" failed.` };
+  // Pass3 C10-M3: scrub key material from GitHub read results
+  // (file contents, issue/PR text, search hits) before the model
+  // sees them — committed secrets must not echo into the turn.
+  if (parsed.serverId === 'github') {
+    const out: Record<string, unknown> = { content: scrubKeyMaterial(result.text ?? '') };
+    if (result.structuredContent) {
+      try {
+        out.structuredContent = JSON.parse(scrubKeyMaterial(JSON.stringify(result.structuredContent)));
+      } catch {
+        out.structuredContent = result.structuredContent;
+      }
+    }
+    return out;
+  }
   const out: Record<string, unknown> = { content: result.text ?? '' };
   if (result.structuredContent) out.structuredContent = result.structuredContent;
   return out;

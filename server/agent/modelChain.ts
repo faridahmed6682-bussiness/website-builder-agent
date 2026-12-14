@@ -53,6 +53,8 @@ import { isPoolStoreAvailable, isKeyPoolReadFailed, isKeyPoolDocInvalid, readPoo
 import { readCappedBodyTextOrThrow } from './cappedBody.ts';
 import { atomicWriteFile, atomicWriteFileSync, preserveCorruptFile, readFileSyncCapped } from './atomicFile.ts';
 import { currentTurnIdentity } from './turnIdentity.ts';
+import { isPrivateOrReservedIp } from './ssrfFetch.ts';
+import net from 'node:net';
 
 export type TaskKind = 'coding' | 'planning' | 'chat';
 export type ModelTier = 1 | 2 | 3;
@@ -280,6 +282,9 @@ export function validateFreeLlmApiUrl(raw: string | undefined | null): string | 
     const privateHost = privateIpv4 || host === '::1' || host.startsWith('fe80:') || host.startsWith('fc') || host.startsWith('fd')
       || host.endsWith('.local') || host === 'metadata.google.internal' || host === 'localhost';
     if (url.protocol === 'https:' && privateHost) return null;
+    // Pass3 C17-L3: private/reserved IP literals refused (https to
+    // 10.x/192.168.x/[fd00::1] was accepted as an operator URL).
+    if (net.isIP(host) && !loopback && isPrivateOrReservedIp(host)) return null;
     if (!((url.protocol === 'https:') || (url.protocol === 'http:' && loopback))) return null;
     if (url.username || url.password || url.search || url.hash) return null;
     return `${url.origin}${url.pathname.replace(/\/+$/, '')}`;

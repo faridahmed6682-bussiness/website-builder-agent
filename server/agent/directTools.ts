@@ -740,8 +740,10 @@ export async function applyDirectEdit(cmd: DirectCommand): Promise<string> {
   // parent dir) inside the project pointing at repo source.
   if (!canonicalInside(root, abs)) throw new Error('Edit target is outside the project directory.');
   // R2-P3-S20-L11: refuse oversize files before reading them whole.
+  let editStat: Awaited<ReturnType<typeof fs.stat>> | null = null;
   try {
     const st = await fs.stat(abs);
+    editStat = st;
     if (st.size > MAX_DIRECT_EDIT_BYTES) {
       throw new Error(`File too large for a direct edit (${String(st.size)} bytes > ${String(MAX_DIRECT_EDIT_BYTES)} cap): ${path.relative(process.cwd(), abs)}`);
     }
@@ -780,11 +782,11 @@ export async function applyDirectEdit(cmd: DirectCommand): Promise<string> {
       if (m) {
         const at = headStart + m.index;
         const next = `${content.slice(0, at)}<title>${escapedTitle}</title>${content.slice(at + m[0].length)}`;
-        await fs.writeFile(abs, next, 'utf-8');
+        await atomicWriteFile(abs, next, editStat ? { expectedMtimeMs: editStat.mtimeMs, expectedSize: editStat.size } : undefined);
         return `✅ Title changed to "${edit.newText}" in ${path.relative(process.cwd(), abs)} (was "${m[1]}"). No model call used.`;
       }
       const next = `${content.slice(0, headStart)}\n<title>${escapedTitle}</title>${content.slice(headStart)}`;
-      await fs.writeFile(abs, next, 'utf-8');
+      await atomicWriteFile(abs, next, editStat ? { expectedMtimeMs: editStat.mtimeMs, expectedSize: editStat.size } : undefined);
       return `✅ Title set to "${edit.newText}" in ${path.relative(process.cwd(), abs)} (no <title> tag existed — one was added). No model call used.`;
     }
     // No <head>: a bare fragment whose only title is a real one
@@ -792,7 +794,7 @@ export async function applyDirectEdit(cmd: DirectCommand): Promise<string> {
     const m = /<title[^>]*>([\s\S]*?)<\/title\s*>/i.exec(masked);
     if (m) {
       const next = `${content.slice(0, m.index)}<title>${escapedTitle}</title>${content.slice(m.index + m[0].length)}`;
-      await fs.writeFile(abs, next, 'utf-8');
+      await atomicWriteFile(abs, next, editStat ? { expectedMtimeMs: editStat.mtimeMs, expectedSize: editStat.size } : undefined);
       return `✅ Title changed to "${edit.newText}" in ${path.relative(process.cwd(), abs)} (was "${m[1]}"). No model call used.`;
     }
     throw new Error(`No <title> tag and no <head> in ${path.relative(process.cwd(), abs)} — cannot set a title.`);
@@ -805,7 +807,7 @@ export async function applyDirectEdit(cmd: DirectCommand): Promise<string> {
   }
   // R2-P2-S20-L2: replacer function — `$&` etc. in the replacement
   // are literal text, not substitution patterns.
-  await fs.writeFile(abs, content.replace(oldText, () => edit.newText), 'utf-8');
+  await atomicWriteFile(abs, content.replace(oldText, () => edit.newText), editStat ? { expectedMtimeMs: editStat.mtimeMs, expectedSize: editStat.size } : undefined);
   return `✅ Replaced "${oldText}" with "${edit.newText}" in ${path.relative(process.cwd(), abs)} (first occurrence). No model call used.`;
 }
 

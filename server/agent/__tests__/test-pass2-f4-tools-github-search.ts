@@ -108,11 +108,18 @@ await check('B17-H2 preview asset gate', () => {
   assert.ok(gem.previewAssetRefusal(protoRel, page, ctx), protoRel);
 });
 await check('B17-H2 selfFetchHeaders origin pin', () => {
+  // Pass3 C17-M2: trust comes from the env origin, not ctx.origin.
+  const prevSite = process.env.SITE_URL;
+  process.env.SITE_URL = 'https://example.com';
+  try {
   const ctx = { pairingId: 'p1', origin: 'https://example.com' } as never;
   assert.ok(gem.selfFetchHeaders('https://example.com/projects/s/index.html', ctx)['x-nexus-pairing']);
   assert.deepEqual(gem.selfFetchHeaders('https://example.com:8443/projects/s/index.html', ctx), {});
   assert.deepEqual(gem.selfFetchHeaders('http://example.com/projects/s/index.html', ctx), {});
   assert.deepEqual(gem.selfFetchHeaders('http://127.0.0.1:9999/projects/s/index.html', ctx), {});
+  } finally {
+    if (prevSite === undefined) delete process.env.SITE_URL; else process.env.SITE_URL = prevSite;
+  }
 });
 await check('B05-L5 install validation file:/workspaces', async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'f4-install-'));

@@ -48,6 +48,8 @@ import {
 } from '../mcp/types.ts';
 import { isKnownMcpTool, isMcpWriteTool } from '../mcp/knownTools.ts';
 import { enterHeavyChildMode, exitHeavyChildMode } from '../agent/childRamBudget.ts';
+import { isSecretPath } from '../agent/secretDenyList.ts';
+import { KEY_MATERIAL_RE } from '../agent/keyScrub.ts';
 
 /** One RPC request body (POST /internal/mcp/list | /internal/mcp/call).
  * `env`/`spawnArgs` are the per-call spawn credentials the API side
@@ -390,6 +392,43 @@ export async function handleMcpCall(
   if (isMcpWriteTool(req.def.id, tool)) {
     if (req.def.id === 'supabase' && req.spawnArgs.includes('--read-only')) return refuse('supabase is read-only');
     if ((raw as Record<string, unknown>).writesAllowed !== true) return refuse('write tool refused without API write gate');
+  }
+  // Pass3 C10-L9: worker-side GitHub write re-check beyond
+  // create/fork — secret paths and key material in args refuse
+  // here too, not only at the API gate.
+  if (req.def.id === 'github' && isMcpWriteTool('github', tool)) {
+    const a = args as Record<string, unknown>;
+    const paths: string[] = [];
+    if (typeof a.path === 'string') paths.push(a.path);
+    if (Array.isArray(a.files)) {
+      for (const f of a.files) {
+        if (f && typeof f === 'object' && typeof (f as Record<string, unknown>).path === 'string') {
+          paths.push((f as Record<string, unknown>).path as string);
+        }
+      }
+    }
+    for (const pth of paths) {
+      const clean = pth.replace(/\\/g, '/');
+      if (isSecretPath(clean) || /^\.github\/(workflows|actions)\//i.test(clean) || clean.split('/').includes('..')) {
+        return refuse('github write refused: secret/protected path');
+      }
+    }
+    const keyRe = new RegExp(KEY_MATERIAL_RE.source, 'i');
+    const stack: unknown[] = [a];
+    let scanned = 0;
+    while (stack.length > 0) {
+      if (scanned >= 4096) return refuse('github write refused: args too nested to key-scan');
+      const cur = stack.pop();
+      scanned += 1;
+      if (typeof cur === 'string') {
+        if (keyRe.test(cur)) return refuse('github write refused: key material in arguments');
+      } else if (Array.isArray(cur)) stack.push(...cur);
+      else if (cur && typeof cur === 'object') stack.push(...Object.values(cur as Record<string, unknown>));
+    }
+  }
+  if (req.def.id === 'github' && tool === 'get_file_contents') {
+    const pth = (args as Record<string, unknown>).path;
+    if (typeof pth === 'string' && isSecretPath(pth)) return refuse('github read refused: secret path');
   }
   try {
     const result = await manager.callTool(

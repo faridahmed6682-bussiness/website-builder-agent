@@ -1657,8 +1657,15 @@ export async function providerEndpointFetch(
   const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
   const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '::1';
   if (isLoopback) {
-    const embedded = provider === 'freellmapi' && !baseUrl && !validateFreeLlmApiUrl(process.env.FREE_LLM_API_URL);
-    const operatorEnv = provider === 'freellmapi' && !baseUrl && Boolean(validateFreeLlmApiUrl(process.env.FREE_LLM_API_URL));
+    // Pass3 C17-L3: classify by endpoint EQUALITY with the
+    // embedded/operator origin, not by "!baseUrl" — any loopback
+    // port used to qualify when baseUrl was absent.
+    const embeddedOrigin = `http://127.0.0.1:${process.env.PORT || '3000'}`;
+    const operatorUrl = validateFreeLlmApiUrl(process.env.FREE_LLM_API_URL);
+    let operatorOrigin = '';
+    try { operatorOrigin = operatorUrl ? new URL(operatorUrl).origin : ''; } catch { operatorOrigin = ''; }
+    const embedded = provider === 'freellmapi' && !baseUrl && !operatorUrl && u.origin === embeddedOrigin;
+    const operatorEnv = provider === 'freellmapi' && !baseUrl && Boolean(operatorOrigin) && u.origin === operatorOrigin;
     const localUser = provider === 'freellmapi' && Boolean(baseUrl) && !isDeployedEnvironment() && u.protocol === 'http:';
     const localDirect = !provider && !isDeployedEnvironment();
     if (embedded || operatorEnv || localUser || localDirect) {
@@ -1669,7 +1676,12 @@ export async function providerEndpointFetch(
   if (u.protocol !== 'https:') {
     throw new Error('Refusing to fetch a non-https provider endpoint (SSRF guard).');
   }
-  return fetchAllowlisted(endpoint, init);
+  // Pass3 C17-L3: user-supplied custom endpoints are port-limited
+  // to 443 (named residual: a custom provider on :8443 must front
+  // 443); fixed provider hosts keep their known ports.
+  return baseUrl
+    ? fetchAllowlisted(endpoint, { ...init, allowedPorts: [443] })
+    : fetchAllowlisted(endpoint, init);
 }
 export function getOpenAICompatibleEndpoint(provider: string, baseUrl?: string): string {
   if (provider === 'openrouter') return 'https://openrouter.ai/api/v1/chat/completions';
@@ -1822,6 +1834,7 @@ export async function fetchLiveProviderModels(
     if (provider === 'openrouter') {
       const res = await fetch('https://openrouter.ai/api/v1/models', {
         headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
+        redirect: 'error', // Pass3 C17-L4
         signal: AbortSignal.timeout(8000),
       });
       if (res.ok) {
@@ -1862,6 +1875,7 @@ export async function fetchLiveProviderModels(
       }
     } else if (provider === 'gemini' && apiKey) {
       const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`, {
+        redirect: 'error', // Pass3 C17-L4: key in query
         signal: AbortSignal.timeout(8000),
       });
       if (res.ok) {

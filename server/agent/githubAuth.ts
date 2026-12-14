@@ -258,21 +258,56 @@ async function getDecryptionKeys(): Promise<Buffer[]> {
 
 /** Try each candidate key in order; null when none decrypts the payload. */
 function tokenAad(pairingId: string | null, meta: GitHubConnectionMeta): Buffer {
-  // B10-L8: bind ciphertext to slot + authenticated meta.
+  // B10-L8 + Pass3 C10-L9: bind ciphertext to slot + ALL meta
+  // (avatarUrl/createdAt included — they were transplantable).
+  return Buffer.from(`github-token-v2|${pairingId ?? 'legacy'}|${meta.source}|${meta.login}|${meta.oauthClientId ?? ''}|${meta.avatarUrl ?? ''}|${meta.createdAt}`, 'utf8');
+}
+function legacyTokenAad(pairingId: string | null, meta: GitHubConnectionMeta): Buffer {
   return Buffer.from(`github-token|${pairingId ?? 'legacy'}|${meta.source}|${meta.login}|${meta.oauthClientId ?? ''}`, 'utf8');
 }
-function tryDecrypt(stored: StoredTokenFile, keys: Buffer[], pairingId: string | null = null): string | null {
+/** Decrypt trying current AAD, then legacy AAD, then no-AAD.
+ * `legacy` marks records that must be re-encrypted under the
+ * current AAD (Pass3 C10-L9 migration). */
+function tryDecryptRecord(stored: StoredTokenFile, keys: Buffer[], pairingId: string | null = null): { token: string; legacy: boolean } | null {
   for (const key of keys) {
     try {
-      return decryptToken(key, stored, tokenAad(pairingId, stored.meta));
-    } catch { /* try legacy no-AAD record below */ }
+      return { token: decryptToken(key, stored, tokenAad(pairingId, stored.meta)), legacy: false };
+    } catch { /* try legacy forms below */ }
     try {
-      return decryptToken(key, stored);
+      return { token: decryptToken(key, stored, legacyTokenAad(pairingId, stored.meta)), legacy: true };
+    } catch { /* try no-AAD below */ }
+    try {
+      return { token: decryptToken(key, stored), legacy: true };
     } catch {
       // Wrong key for this payload — try the next candidate.
     }
   }
   return null;
+}
+const aadMigrationsInFlight = new Set<string>();
+/** Best-effort re-encryption of a legacy-AAD/no-AAD record under
+ * the current AAD, in the same store it was read from. */
+function migrateLegacyTokenRecord(token: string, meta: GitHubConnectionMeta, pairingId: string | null, fromCloud: boolean): void {
+  const slot = pairingId ?? 'legacy';
+  if (aadMigrationsInFlight.has(slot)) return;
+  aadMigrationsInFlight.add(slot);
+  void (async () => {
+    try {
+      const key = await getPrimaryEncryptionKey();
+      const file: StoredTokenFile = { ...encryptToken(key, token, tokenAad(pairingId, meta)), meta };
+      if (fromCloud && getCloudHandle()) {
+        await writeTokenToFirestore(file, pairingId);
+      } else {
+        await fs.mkdir(DATA_DIR, { recursive: true });
+        await atomicWriteFile(tokenFileFor(pairingId), JSON.stringify(file, null, 2));
+        await fs.chmod(tokenFileFor(pairingId), 0o600).catch(() => {});
+      }
+    } catch (err) {
+      console.error('[github-auth] Legacy token AAD migration failed (record still readable):', err);
+    } finally {
+      aadMigrationsInFlight.delete(slot);
+    }
+  })();
 }
 
 function encryptToken(key: Buffer, token: string, aad?: Buffer): { iv: string; tag: string; data: string } {
@@ -378,7 +413,9 @@ async function readTokenFromFirestore(pairingId: string | null): Promise<StoredG
       return { token: null, meta: null, error: 'Stored GitHub token in Firestore is malformed. Reconnect GitHub.' };
     }
     const keys = await getDecryptionKeys();
-    const token = tryDecrypt(stored, keys, pairingId);
+    const record = tryDecryptRecord(stored, keys, pairingId);
+    const token = record?.token ?? null;
+    if (record?.legacy && token) migrateLegacyTokenRecord(token, stored.meta, pairingId, true);
     if (token === null || token === '') {
       // D15: a stored token that cannot be decrypted used to return null
       // silently — record the failure loudly and surface it via the
@@ -641,7 +678,9 @@ export async function readStoredGitHubTokenWithError(pairingId?: string | null):
     const stored: unknown = JSON.parse(raw);
     if (!isStoredTokenFile(stored)) throw new Error('Malformed stored token file.');
     const keys = await getDecryptionKeys();
-    const token = tryDecrypt(stored, keys, pairing);
+    const record = tryDecryptRecord(stored, keys, pairing);
+    const token = record?.token ?? null;
+    if (record?.legacy && token) migrateLegacyTokenRecord(token, stored.meta, pairing, false);
     if (token === null || token === '') throw new Error('Decryption failed with every candidate key.');
     return { token, meta: stored.meta, error: null };
   } catch (err) {
@@ -927,10 +966,24 @@ function tokenHash(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 function isProvenDead(token: string): boolean {
-  const at = provenDeadTokenHashes.get(tokenHash(token));
-  return at !== undefined && Date.now() - at < 10 * 60_000;
+  // Pass3 C10-L3: a proven-dead token stays proven dead until the
+  // slot's token changes (a new token hashes differently) — the
+  // old 10-minute expiry let MCP spawn with it again.
+  return provenDeadTokenHashes.has(tokenHash(token));
+}
+function markProvenDead(token: string): void {
+  provenDeadTokenHashes.set(tokenHash(token), Date.now());
+  // Bounded: prune oldest entries (insertion order).
+  while (provenDeadTokenHashes.size > 256) {
+    const oldest = provenDeadTokenHashes.keys().next().value;
+    if (oldest === undefined) break;
+    provenDeadTokenHashes.delete(oldest);
+  }
 }
 function verifyGitHubTokenLive(token: string, label: string): Promise<GitHubVerifyResult> {
+  // Pass3 C10-L3 note: an ok-verdict cache was tried and removed —
+  // it masked revocation/scope-loss within its TTL (status kept
+  // reporting connected). In-flight dedupe above is the bound.
   const key = crypto.createHash('sha256').update(token).digest('hex');
   const existing = verifyInFlight.get(key);
   if (existing) return existing;
@@ -983,6 +1036,10 @@ async function resolveGitHubCredential(pairingId?: string | null): Promise<Resol
   const slots: Array<string | null> = access.mayUseLegacy ? [access.pairing, null] : [access.pairing];
   let deadError: string | null = null;
   let sawStored = false;
+  // Pass3 C10-L3: a transient verdict on one slot must not block
+  // a later slot that verifies cleanly — remember the first
+  // transient and keep walking.
+  let firstTransient: ResolvedGitHubCredential | null = null;
   for (const slot of slots) {
     const stored = await readStoredGitHubTokenWithError(slot);
     if (stored.error) {
@@ -997,13 +1054,14 @@ async function resolveGitHubCredential(pairingId?: string | null): Promise<Resol
       return { token: stored.token, source: meta.source, login: verdict.login || meta.login, avatarUrl: verdict.avatarUrl ?? meta.avatarUrl, createdAt: meta.createdAt, error: null, storedToken: true, transient: false };
     }
     if (verdict.kind === 'transient') {
-      return { token: stored.token, source: meta.source, login: meta.login, avatarUrl: meta.avatarUrl, createdAt: meta.createdAt, error: verdict.error, storedToken: true, transient: true };
+      firstTransient ??= { token: stored.token, source: meta.source, login: meta.login, avatarUrl: meta.avatarUrl, createdAt: meta.createdAt, error: verdict.error, storedToken: true, transient: true };
+      continue;
     }
-    provenDeadTokenHashes.set(tokenHash(stored.token), Date.now());
+    markProvenDead(stored.token);
     deadError = verdict.error; // proven dead: fall through
   }
   if (!access.mayUseLegacy) {
-    return { ...none, error: deadError, storedToken: sawStored };
+    return firstTransient ?? { ...none, error: deadError, storedToken: sawStored };
   }
   const envToken = process.env.GITHUB_TOKEN?.trim();
   if (envToken) {
@@ -1012,12 +1070,12 @@ async function resolveGitHubCredential(pairingId?: string | null): Promise<Resol
       return { token: envToken, source: 'env', login: verdict.login, avatarUrl: verdict.avatarUrl, error: null, storedToken: sawStored, transient: false };
     }
     if (verdict.kind === 'transient') {
-      return { token: envToken, source: 'env', login: null, error: verdict.error, storedToken: sawStored, transient: true };
+      return firstTransient ?? { token: envToken, source: 'env', login: null, error: verdict.error, storedToken: sawStored, transient: true };
     }
-    provenDeadTokenHashes.set(tokenHash(envToken), Date.now());
-    return { ...none, error: verdict.error, storedToken: sawStored };
+    markProvenDead(envToken);
+    return firstTransient ?? { ...none, error: verdict.error, storedToken: sawStored };
   }
-  return { ...none, error: deadError, storedToken: sawStored };
+  return firstTransient ?? { ...none, error: deadError, storedToken: sawStored };
 }
 
 export async function getGitHubTokenWithError(pairingId?: string | null): Promise<{ token: { token: string; source: GitHubTokenSource } | null; error: string | null }> {
@@ -1345,6 +1403,7 @@ export async function exchangeCodeForToken(code: string, redirectUri: string): P
   // ERR-H4: bound the OAuth exchange — a hung GitHub used to stall the login callback forever.
   const res = await fetch('https://github.com/login/oauth/access_token', {
     method: 'POST',
+    redirect: 'error', // Pass3 C17-L4: credentialed fixed-host leg
     signal: AbortSignal.timeout(30_000),
     headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -1399,6 +1458,7 @@ export async function revokeOAuthToken(token: string, issuingClientId?: string):
       `https://api.github.com/applications/${encodeURIComponent(clientId)}/token`,
       {
         method: 'DELETE',
+        redirect: 'error', // Pass3 C17-L4
         // ERR-H4: bound the revocation call (same 30 s as the token exchange).
         signal: AbortSignal.timeout(30_000),
         headers: {

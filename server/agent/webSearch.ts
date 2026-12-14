@@ -625,6 +625,17 @@ const SEARCH_MAX_IN_FLIGHT = 4;
 const searchWaiters: Array<() => void> = [];
 
 export async function searchWeb(query: string, opts: SearchWebOptions = {}): Promise<WebSearchOutcome> {
+  // Pass3 C17-L6: cache hits must not consume a semaphore slot.
+  {
+    const q0 = (query || '').trim();
+    if (q0 && q0.length <= MAX_SEARCH_QUERY_CHARS) {
+      const key0 = `${opts.noWorker ? 'noworker' : 'worker'}:${q0}`;
+      const hit0 = searchCache.get(key0);
+      if (hit0 && Date.now() - hit0.at < SEARCH_CACHE_TTL_MS) {
+        return { ...hit0.outcome, cached: true, results: hit0.outcome.results.map((r) => ({ ...r })) };
+      }
+    }
+  }
   // B17-M4: real semaphore — a waiter runs only when a slot is
   // actually handed to it (slot transfer, no increment race), the
   // queue is capped, and a timed-out waiter removes itself instead
@@ -641,7 +652,15 @@ export async function searchWeb(query: string, opts: SearchWebOptions = {}): Pro
       }, 5000);
       searchWaiters.push(waiter);
     });
-    if (!granted) return { provider: 'none', results: [] };
+    if (!granted) {
+      // Pass3 C17-L6: re-check — a slot may have freed (or the
+      // cache filled) while this waiter timed out.
+      if (searchInFlight < SEARCH_MAX_IN_FLIGHT && searchWaiters.length === 0) {
+        searchInFlight += 1;
+      } else {
+        return { provider: 'none', results: [] };
+      }
+    }
     // Slot was transferred by the releaser (searchInFlight unchanged).
   } else {
     searchInFlight += 1;

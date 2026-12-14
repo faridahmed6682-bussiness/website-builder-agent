@@ -243,6 +243,16 @@ async function checkFetchUrl(rawUrl: string, opts: FetchUrlRefusalOptions = {}):
     return { refusal: null, addrs: [], parsed };
   }
   if (net.isIP(host)) {
+    // Pass3 C17-L1: benchmarking 198.18.0.0/15 stays allowed as a
+    // DNS ANSWER (fake-IP resolvers) but never as a literal target
+    // the caller named directly.
+    if (/^198\.(?:18|19)\./.test(host)) {
+      return {
+        refusal: `refusing to fetch ${host}: private/loopback/link-local addresses may not be fetched`,
+        addrs: [],
+        parsed,
+      };
+    }
     return {
       refusal: isPrivateOrReservedIp(host)
         ? `refusing to fetch ${host}: private/loopback/link-local addresses may not be fetched`
@@ -330,19 +340,25 @@ export function stripUrlCredentials(rawUrl: string): string {
  * a private target. */
 /** B17-L2: URL safe for errors/logs/model results — credentials
  * removed and credential-shaped query values redacted. */
+// Pass3 C17-M1/L2: ONE credential-shaped query-param test shared
+// by the Jina strip and log redaction — the old lists missed
+// code/hash/hmac/jwt/bearer/private/oauth_verifier/otp, so OAuth
+// ?code= and HMAC-signed links leaked to the proxy and into logs.
+const CREDENTIAL_QUERY_PARAM_RE = /token|secret|password|passwd|api[-_]?key|auth|credential|signature|sig|session|expires|key|code|hash|hmac|jwt|bearer|private|verifier|otp/i;
+
 export function redactUrlForLog(rawUrl: string): string {
   try {
     const u = new URL(rawUrl);
     u.username = '';
     u.password = '';
     for (const k of [...u.searchParams.keys()]) {
-      if (/token|secret|password|passwd|api[-_]?key|auth|credential|signature|sig|session|key/i.test(k)) {
+      if (CREDENTIAL_QUERY_PARAM_RE.test(k)) {
         u.searchParams.set(k, 'REDACTED');
       }
     }
     return u.toString();
   } catch {
-    return String(rawUrl).replace(/([?&][^=&#]*(?:token|secret|password|api[-_]?key|auth|signature)[^=&#]*=)[^&#]*/gi, '$1REDACTED');
+    return String(rawUrl).replace(/([?&][^=&#]*(?:token|secret|password|api[-_]?key|auth|signature|code|hash|hmac|jwt|bearer|private|verifier|otp)[^=&#]*=)[^&#]*/gi, '$1REDACTED');
   }
 }
 
@@ -360,14 +376,14 @@ export async function jinaReaderUrl(
   let clean = stripUrlCredentials(targetUrl);
   try {
     const u = new URL(clean);
-    let changed = false;
-    for (const k of [...u.searchParams.keys()]) {
-      if (/token|secret|password|passwd|api[-_]?key|auth|credential|signature|sig|session|expires|key/i.test(k)) {
-        u.searchParams.delete(k);
-        changed = true;
-      }
+    // Pass3 C17-M1: when ANY credential-shaped param is present the
+    // URL is a signed/credentialed link — strip the WHOLE query
+    // before it reaches the third-party proxy, not just the params
+    // the list happens to name.
+    if ([...u.searchParams.keys()].some((k) => CREDENTIAL_QUERY_PARAM_RE.test(k))) {
+      u.search = '';
+      clean = u.toString();
     }
-    if (changed) clean = u.toString();
   } catch { /* refusal check above owns parse errors */ }
   return { url: `https://r.jina.ai/${clean}` };
 }
@@ -536,6 +552,15 @@ export async function fetchAllowlisted(
     if (!fetchImpl && checked.parsed) {
       const host = checked.parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
       dispatcher = await pinnedDispatcher(host, checked.addrs);
+      // Pass3 C17-L6: pinning unavailable (undici load failure) on a
+      // deployed host must fail CLOSED for hostname fetches — the
+      // unpinned fallback reopens the rebinding TOCTOU. IP literals
+      // have no addrs and nothing to rebind.
+      const deployed = process.env.RENDER === 'true' || Boolean(process.env.RENDER_EXTERNAL_URL)
+        || process.env.NODE_ENV === 'production';
+      if (!dispatcher && checked.addrs.length > 0 && deployed) {
+        throw new SsrfRefusalError('refusing to fetch: DNS pinning is unavailable on this deployment (undici failed to load)');
+      }
     }
     const res = await doFetch(current, {
       ...fetchInit,
@@ -600,6 +625,14 @@ export async function fetchAllowlisted(
     }
     if (crossOrigin || downgrade) {
       for (const h of CREDENTIAL_HEADERS) headers.delete(h);
+    }
+    // Pass3 C17-L5: cross-origin hops keep ONLY the safe header
+    // allowlist — a non-credential-named custom header can still
+    // carry a secret to the redirect target.
+    if (crossOrigin) {
+      for (const name of [...headers.keys()]) {
+        if (!SAFE_REDIRECT_HEADERS.has(name.toLowerCase())) headers.delete(name);
+      }
     }
     // 301/302/303 downgrade to GET with no body; 307/308 keep both.
     if (status === 301 || status === 302 || status === 303) {

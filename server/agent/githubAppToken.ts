@@ -104,19 +104,26 @@ export async function resolveGitHubAppInstallationId(owner: string): Promise<num
     // (Unknown/unrecorded stays allowed: the env id is the
     // operator's assertion, and the worker list is webhook-fed.)
     if (cfg) {
+      // Pass3 C10-L4: fail closed when the worker list cannot be
+      // checked — "unreachable" used to let the env id mint for
+      // any owner. (A reachable list that simply does not record
+      // the installation stays allowed: webhook-fed, ephemeral.)
+      let body: unknown;
       try {
-        const { body } = await workerFetchWithFallback(cfg, '/api/github/installations', {}, WORKER_TIMEOUT_MS);
-        if (isRecord(body) && body.ok !== false) {
-          const known = parseInstallations(body).find((i) => i.installationId === envId);
-          if (known?.accountLogin && known.accountLogin.toLowerCase() !== owner.toLowerCase()) {
-            throw new Error(
-              `GITHUB_APP_INSTALLATION_ID belongs to ${known.accountLogin}, not ${owner} — refusing to mint that installation's token for ${owner}.`,
-            );
-          }
-        }
+        ({ body } = await workerFetchWithFallback(cfg, '/api/github/installations', {}, WORKER_TIMEOUT_MS));
       } catch (err: unknown) {
-        if (err instanceof Error && /refusing to mint/.test(err.message)) throw err;
-        // Worker list unreachable — env assertion stands.
+        throw new Error(
+          `Could not verify GITHUB_APP_INSTALLATION_ID ownership (worker installations list unreachable: ${workerErrText(err)}) — refusing to mint unverified.`,
+        );
+      }
+      if (!isRecord(body) || body.ok === false) {
+        throw new Error('Could not verify GITHUB_APP_INSTALLATION_ID ownership (worker installations list failed) — refusing to mint unverified.');
+      }
+      const known = parseInstallations(body).find((i) => i.installationId === envId);
+      if (known?.accountLogin && known.accountLogin.toLowerCase() !== owner.toLowerCase()) {
+        throw new Error(
+          `GITHUB_APP_INSTALLATION_ID belongs to ${known.accountLogin}, not ${owner} — refusing to mint that installation's token for ${owner}.`,
+        );
       }
     }
     return envId;
@@ -178,8 +185,14 @@ export async function resolveGitHubAppInstallationId(owner: string): Promise<num
 export async function mintGitHubAppInstallationToken(
   owner: string,
   pairingId: string | null | undefined,
-  repo?: string,
+  // Pass3 C10-L4: repo is REQUIRED — every mint requests
+  // single-repo + read-only narrowing; there is no full-
+  // installation mint path left in this module.
+  repo: string,
 ): Promise<string> {
+  if (!repo || !/^[A-Za-z0-9._-]+$/.test(repo)) {
+    throw new Error('GitHub App installation token mint refused: a single repository name is required for token narrowing.');
+  }
   if (!isOwnerPairing(pairingId ?? null)) {
     throw new Error(
       'GitHub App installation tokens are owner-only: this browser pairing is not the owner pairing, so no installation token was minted.',
@@ -203,7 +216,7 @@ export async function mintGitHubAppInstallationToken(
       // contents permission. Residual: the worker must honour
       // these fields when it calls GitHub's token endpoint; a
       // worker that ignores them still mints full-installation.
-      { method: 'POST', body: JSON.stringify({ installationId, ...(repo ? { repositoryNames: [repo], permissions: { contents: 'read' } } : {}) }) },
+      { method: 'POST', body: JSON.stringify({ installationId, repositoryNames: [repo], permissions: { contents: 'read' } }) },
       WORKER_TIMEOUT_MS,
     ));
   } catch (err: unknown) {

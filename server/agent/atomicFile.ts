@@ -11,14 +11,55 @@ export function readFileSyncCapped(file: string, maxBytes = 4 * 1024 * 1024): st
   return fs.readFileSync(file, 'utf-8');
 }
 
-export function atomicWriteFileSync(file: string, data: string | Buffer, opts?: { mode?: number }): void {
+export interface AtomicWriteOpts {
+  mode?: number;
+  /** Create-only: fail with EEXIST instead of replacing (link(2)
+   * instead of rename — the existence check and the create are
+   * one atomic step, Pass3 C05-M3). */
+  createOnly?: boolean;
+  /** Optimistic-concurrency guard for read-modify-write callers:
+   * refuse when the file's mtime/size moved since the read. The
+   * check runs inside the per-path write lock. */
+  expectedMtimeMs?: number;
+  expectedSize?: number;
+}
+
+/** Per-path write lock (Pass3 C05-M3): serializes atomic writes to
+ * the same file so parallel coders cannot interleave tmp+rename. */
+const fileWriteLocks = new Map<string, Promise<void>>();
+export async function acquireFileLock(file: string): Promise<() => void> {
+  const key = path.resolve(file);
+  const prior = fileWriteLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const mine = new Promise<void>((resolve) => { release = resolve; });
+  const chained = prior.then(() => mine);
+  fileWriteLocks.set(key, chained);
+  await prior;
+  return () => {
+    release();
+    if (fileWriteLocks.get(key) === chained) fileWriteLocks.delete(key);
+  };
+}
+
+export function atomicWriteFileSync(file: string, data: string | Buffer, opts?: AtomicWriteOpts): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
+  // Pass3 C05-M3: preserve the existing file's mode — the rename
+  // used to drop +x / restrictive modes silently.
+  let mode = opts?.mode;
+  if (mode === undefined) {
+    try { mode = fs.statSync(file).mode & 0o7777; } catch { /* new file */ }
+  }
   const tmp = `${file}.tmp-${String(process.pid)}-${crypto.randomBytes(4).toString('hex')}`;
   try {
-    const fd = fs.openSync(tmp, 'w', opts?.mode ?? 0o666);
+    const fd = fs.openSync(tmp, 'w', mode ?? 0o666);
     try { fs.writeFileSync(fd, data); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-    if (opts?.mode !== undefined) fs.chmodSync(tmp, opts.mode);
-    fs.renameSync(tmp, file);
+    if (mode !== undefined) fs.chmodSync(tmp, mode);
+    if (opts?.createOnly) {
+      fs.linkSync(tmp, file);
+      fs.unlinkSync(tmp);
+    } else {
+      fs.renameSync(tmp, file);
+    }
   } catch (err) {
     try { fs.unlinkSync(tmp); } catch { /* already gone */ }
     throw err;
@@ -29,18 +70,47 @@ export function atomicWriteFileSync(file: string, data: string | Buffer, opts?: 
   } catch { /* dir fsync unsupported on some platforms */ }
 }
 
-export async function atomicWriteFile(file: string, data: string | Buffer, opts?: { mode?: number }): Promise<void> {
+export async function atomicWriteFile(file: string, data: string | Buffer, opts?: AtomicWriteOpts): Promise<void> {
+  const release = await acquireFileLock(file);
+  try {
+    await atomicWriteFileLocked(file, data, opts);
+  } finally {
+    release();
+  }
+}
+
+async function atomicWriteFileLocked(file: string, data: string | Buffer, opts?: AtomicWriteOpts): Promise<void> {
   const fsp = await import('node:fs/promises');
   await fsp.mkdir(path.dirname(file), { recursive: true });
+  // Pass3 C05-M3: mtime/size guard + mode preservation, both judged
+  // inside the per-path lock.
+  let mode = opts?.mode;
+  const existing = await fsp.stat(file).catch(() => null);
+  if (existing) {
+    if (opts?.expectedMtimeMs !== undefined && existing.mtimeMs !== opts.expectedMtimeMs) {
+      throw new Error(`File changed on disk since it was read (${path.basename(file)}) — re-read it and retry the edit.`);
+    }
+    if (opts?.expectedSize !== undefined && existing.size !== opts.expectedSize) {
+      throw new Error(`File changed on disk since it was read (${path.basename(file)}) — re-read it and retry the edit.`);
+    }
+    if (mode === undefined) mode = existing.mode & 0o7777;
+  } else if (opts?.expectedMtimeMs !== undefined) {
+    throw new Error(`File changed on disk since it was read (${path.basename(file)}) — re-read it and retry the edit.`);
+  }
   const tmp = `${file}.tmp-${String(process.pid)}-${crypto.randomBytes(4).toString('hex')}`;
   try {
-    const handle = await fsp.open(tmp, 'w', opts?.mode ?? 0o666);
+    const handle = await fsp.open(tmp, 'w', mode ?? 0o666);
     try { await handle.writeFile(data); await handle.sync(); } finally { await handle.close(); }
     // B20-M7: mode must land before the rename (a restored secret file
     // was world-readable 0644); dir fsync so the rename itself is
     // durable; tmp unlinked on any failure instead of orphaned.
-    if (opts?.mode !== undefined) await fsp.chmod(tmp, opts.mode);
-    await fsp.rename(tmp, file);
+    if (mode !== undefined) await fsp.chmod(tmp, mode);
+    if (opts?.createOnly) {
+      await fsp.link(tmp, file);
+      await fsp.rm(tmp, { force: true });
+    } else {
+      await fsp.rename(tmp, file);
+    }
     try {
       const dir = await fsp.open(path.dirname(file), 'r');
       try { await dir.sync(); } finally { await dir.close(); }

@@ -267,8 +267,14 @@ export function isSafePublishPath(filePath: string): boolean {
   if (!clean || clean.startsWith('/') || /^[A-Za-z]:\//.test(clean)) return false;
   const segments = clean.split('/');
   if (segments.some((s) => s === '' || s === '.' || s === '..')) return false;
-  if (clean.toLowerCase().startsWith('.github/workflows/')) return false;
-  if (segments.some((s) => s === '.git' || isSecretDirName(s) || /secret|credential/i.test(s))) return false;
+  // Pass3 C10-L5: CI-executable configs (workflows + composite
+  // actions, CircleCI, GitLab CI, Azure Pipelines), secret
+  // basename as a directory segment, .gitmodules.
+  const lowerSegs = segments.map((seg) => seg.toLowerCase());
+  if (lowerSegs[0] === '.github' && (lowerSegs[1] === 'workflows' || lowerSegs[1] === 'actions')) return false;
+  if (lowerSegs[0] === '.circleci') return false;
+  if (['.gitlab-ci.yml', 'azure-pipelines.yml', 'azure-pipelines.yaml', '.azure-pipelines.yml', '.gitmodules'].includes(lowerSegs[lowerSegs.length - 1] as string)) return false;
+  if (segments.some((s) => s === '.git' || isSecretDirName(s) || isSecretBasename(s) || /secret|credential/i.test(s))) return false;
   if (isArchiveExcludedBasename(segments[segments.length - 1])) return false;
   if (isSecretPath(clean)) return false;
   return true;

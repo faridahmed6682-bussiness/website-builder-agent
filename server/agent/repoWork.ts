@@ -696,6 +696,20 @@ export async function collectRepoWorkPublishFiles(
       {
         const handle = await fs.open(abs, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | (fsConstants.O_NOFOLLOW ?? 0));
         try {
+          // Pass3 C10-M6: O_NOFOLLOW guards only the final
+          // component — a PARENT swapped for a symlink after the
+          // segment checks would still be followed. Verify the
+          // open fd's real path stays inside the import dir.
+          try {
+            const fdPath = await fs.readlink(`/proc/self/fd/${String(handle.fd)}`);
+            if (fdPath && !fdPath.endsWith(' (deleted)')
+              && fdPath !== realImportDir && !fdPath.startsWith(realImportDir + path.sep)) {
+              throw new Error(`Repo-work publish refused: changed file escapes the project: ${rel}`);
+            }
+          } catch (err) {
+            if (err instanceof Error && /escapes the project/.test(err.message)) throw err;
+            /* non-Linux / no procfs: segment checks already ran */
+          }
           const fst = await handle.stat();
           if (!fst.isFile()) { binary.push(rel); continue; }
           if (fst.size > MAX_FILE_BYTES) throw new Error(`Repo-work publish refused: file "${rel}" is too large to publish (${String(fst.size)} bytes). Nothing was pushed.`);
@@ -713,7 +727,7 @@ export async function collectRepoWorkPublishFiles(
         }
       }
     } catch (err) {
-      if (err instanceof Error && /too large to publish/.test(err.message)) throw err;
+      if (err instanceof Error && /too large to publish|escapes the project/.test(err.message)) throw err;
       if ((err as NodeJS.ErrnoException)?.code === 'EISDIR') directories.push(rel);
       else deleted.push(rel);
       continue;

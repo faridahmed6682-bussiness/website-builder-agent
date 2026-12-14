@@ -19,7 +19,7 @@ import path from 'path';
 import crypto from 'crypto';
 import type { Octokit } from 'octokit';
 import { loadAdmZip, loadOctokit } from './lazyDeps.ts';
-import { pushFilesToGitHub, resolveGitHubToken, sanitizeRepoPath } from './githubPush.ts';
+import { pushFilesToGitHub, resolveGitHubToken, sanitizeRepoPath, containsKeyMaterial, containsKeyMaterialBytes } from './githubPush.ts';
 import { mintGitHubAppInstallationToken } from './githubAppToken.ts';
 import { isOwnerPairing } from './pairingRegistry.ts';
 import { normalizePairingId } from './githubAuth.ts';
@@ -359,18 +359,43 @@ async function githubClient(pairingId?: string | null): Promise<Octokit> {
  * apply). Returns a refusal or null. */
 async function directGithubWriteRefusal(owner: string, repo: string, googleSub?: string | null): Promise<string | null> {
   if (!owner || !repo) return null;
-  // B10-M1(d): honour the per-user Firestore allowedRepos list (the
-  // MCP gate's read path), not only the env var.
-  let allowed: string[] = (process.env.GITHUB_MCP_ALLOWED_REPOS || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
-  if (googleSub) {
-    try {
-      const { resolveGitHubAllowedRepos } = await import('../mcp/servers/github.ts');
-      allowed = await resolveGitHubAllowedRepos(googleSub);
-    } catch { /* env list stands */ }
+  // Pass3 C10-M1: strict resolver — an unreadable per-user doc
+  // (null) FAILS CLOSED instead of reading as "no list configured"
+  // and dropping a configured allowlist; the env list never
+  // shrinks on error (resolver returns env ∪ doc).
+  const { resolveGitHubAllowedReposStrict } = await import('../mcp/servers/github.ts');
+  const allowed = await resolveGitHubAllowedReposStrict(googleSub ?? null).catch(() => null);
+  if (allowed === null) {
+    return 'Refusing direct GitHub write: the GitHub allow-list could not be read, so writes fail closed. Try again in a moment.';
   }
   if (!allowed.length) return null; // opt-in tightening, as before
   if (allowed.includes(`${owner}/${repo}`.toLowerCase())) return null;
   return `Refusing direct GitHub write to ${owner}/${repo}: it is not in the GitHub allow-list. Add it in Keys → MCP Servers (GitHub) or GITHUB_MCP_ALLOWED_REPOS, or use a repo-work draft PR.`;
+}
+
+/** Pass3 C10-M4: key-scan free-text write bodies (issue/PR/comment/
+ * release/repo description) — file content was scanned, these
+ * published the same secrets unscanned. */
+function keyMaterialRefusal(...texts: Array<string | undefined>): string | null {
+  for (const t of texts) {
+    if (t && containsKeyMaterial(t)) {
+      return 'Refusing: the text contains key material (a private key or provider token shape) — remove it and use an env var/secret store.';
+    }
+  }
+  return null;
+}
+
+/** Pass3 C10-L8: strict boolean for visibility/draft — an unknown
+ * string ("maybe") must refuse, not silently mean public/publish. */
+function toolBoolStrict(v: unknown, field: string): { value?: boolean; error?: string } {
+  if (v === undefined || v === null) return {};
+  if (typeof v === 'boolean') return { value: v };
+  if (typeof v === 'string') {
+    const t = v.trim().toLowerCase();
+    if (['true', '1', 'yes', 'on'].includes(t)) return { value: true };
+    if (['false', '0', 'no', 'off', ''].includes(t)) return { value: false };
+  }
+  return { error: `${field} must be true or false.` };
 }
 
 /** B10-L2: string-boolean coercion — "false"/"0"/"no"/"off" are
@@ -479,7 +504,9 @@ async function collectRagPassages(execCtx?: LiveExecCtx): Promise<Passage[]> {
   // deadline, and stop collecting far past the 20 used.
   let ragVisited = 0;
   const ragDeadline = Date.now() + 10_000;
-  async function walk(dir: string, rel: string) {
+  async function walk(dir: string, rel: string, depth = 0) {
+    // Pass3 C05-L2: depth cap (deep trees) — visited cap existed.
+    if (depth > 12) return;
     let entries: Dirent[] = [];
     try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return; }
     for (const e of entries) {
@@ -492,7 +519,7 @@ async function collectRagPassages(execCtx?: LiveExecCtx): Promise<Passage[]> {
       // session project — its content would leak into this turn's model
       // context through the ranked passages.
       if (!isNexusPathReadableByOwner(r, ragOwner)) continue;
-      if (e.isDirectory()) await walk(abs, r);
+      if (e.isDirectory()) await walk(abs, r, depth + 1);
       else if (e.isFile()) {
         // R2-P2-S19-M4: secret-file guard (file_grep had it, RAG did
         // not) — an own-project .env/key file was chunked into
@@ -505,7 +532,13 @@ async function collectRagPassages(execCtx?: LiveExecCtx): Promise<Passage[]> {
         try {
           const st = await fs.stat(abs);
           if (st.size > 200 * 1024) continue;
-          if (files.length < 200) files.push({ abs, rel: r, mtime: st.mtimeMs });
+          // Pass3 C05-L2: keep the NEWEST 200 by mtime, not the
+          // first 200 in readdir order.
+          files.push({ abs, rel: r, mtime: st.mtimeMs });
+          if (files.length > 400) {
+            files.sort((a, b) => b.mtime - a.mtime);
+            files.length = 200;
+          }
         } catch { /* skip */ }
       }
     }
@@ -1065,6 +1098,7 @@ export const nexusTools: FunctionDeclaration[] = [
       repo: S('GitHub repo: owner/repo or a plain name (uses the connected account).'),
       branch: S('Branch (default main).'),
       sessionId: S('Session project to deploy; omit for the latest built project.'),
+      isPrivate: B('Create the repo as private when it must be created (default false).'),
     }, required: ['repo'] },
   },
   {
@@ -1417,6 +1451,8 @@ async function execGithubPush(args: ToolArgs, pairingId?: string | null, googleS
     const allowRefusal = await directGithubWriteRefusal(pushOwner, pushRepo, googleSub);
     if (allowRefusal) return { error: allowRefusal };
   }
+  const priv = toolBoolStrict(args.isPrivate, 'isPrivate');
+  if (priv.error) return { error: priv.error };
   try {
     const result = await pushFilesToGitHub({
       owner: pushOwner || undefined,
@@ -1424,7 +1460,7 @@ async function execGithubPush(args: ToolArgs, pairingId?: string | null, googleS
       branch: pushBranch,
       message: toolString(args.message).trim(),
       files,
-      isPrivate: toolBool(args.isPrivate),
+      isPrivate: priv.value,
       googleSub: googleSub ?? null,
       // C4 (2026-12-02): push with THIS pairing's token, never the legacy one.
       pairingId: pairingId ?? null,
@@ -1489,14 +1525,14 @@ function toolLabels(args: ToolArgs): string[] | undefined {
   const list = typeof raw === 'string'
     ? raw.split(',')
     : Array.isArray(raw) ? raw.map((x) => toolString(x)) : [];
-  const labels = list.map((x) => x.trim()).filter(Boolean).slice(0, 20);
+  const labels = list.map((x) => x.trim()).filter((x) => x.length > 0 && x.length <= 50).slice(0, 20); // Pass3 C10-L8 per-label cap
   return labels.length ? labels : undefined;
 }
 
 async function execGithubCreateRepo(args: ToolArgs, pairingId?: string | null, googleSub?: string | null): Promise<ToolResult> {
   const name = toolString(args.name, '').trim();
   // L2: GitHub repo-name rules + connected state, before the API call.
-  if (!name || name.length > 100 || !/^[A-Za-z0-9._-]+$/.test(name) || name === '.' || name === '..' || name.includes('..') || name.startsWith('-') || name.endsWith('-') || name.endsWith('.git')) {
+  if (!name || name.length > 100 || !/^[A-Za-z0-9._-]+$/.test(name) || name === '.' || name === '..' || name.includes('..') || name.startsWith('-') || name.endsWith('-') || name.endsWith('.') || name.endsWith('.git')) {
     return { error: 'Repository name must be 1-100 characters of letters, digits, ".", "-" or "_" (no "/" or spaces).' };
   }
   try {
@@ -1511,10 +1547,15 @@ async function execGithubCreateRepo(args: ToolArgs, pairingId?: string | null, g
       const allowRefusal = await directGithubWriteRefusal(me.login, name, googleSub);
       if (allowRefusal) return { error: allowRefusal };
     }
+    const priv = toolBoolStrict(args.private, 'private');
+    if (priv.error) return { error: priv.error };
+    const description = typeof args.description === 'string' && args.description ? args.description.slice(0, 350) : 'Built with Nexus AI Studio';
+    const keyRefusal = keyMaterialRefusal(description);
+    if (keyRefusal) return { error: keyRefusal };
     const { data } = await octokit.rest.repos.createForAuthenticatedUser({
       name,
-      description: typeof args.description === 'string' && args.description ? args.description.slice(0, 350) : 'Built with Nexus AI Studio',
-      private: toolBool(args.private) ?? false,
+      description,
+      private: priv.value ?? false,
       auto_init: false,
     });
     return { success: true, message: `Created repository ${data.full_name}: ${data.html_url}` };
@@ -1540,14 +1581,14 @@ async function execGithubRepos(args: ToolArgs, pairingId?: string | null): Promi
       const anon = new Octokit({ request: { timeout: 30_000 } });
       const { data } = await anon.rest.repos.listForUser({ username, per_page: 100, sort: 'updated' });
       if (!data.length) return { success: true, message: `No public repos for ${toolString(args.username)}.` };
-      return { success: true, message: data.map((r) => `• ${r.full_name} — ${r.description || ''}`).join('\n') };
+      return { success: true, message: scrubKeyMaterial(data.map((r) => `• ${r.full_name} — ${r.description || ''}`).join('\n')) + (data.length >= 100 ? '\n(Showing the 100 most recently updated — there may be more.)' : '') };
     }
     const token = await resolveGitHubToken(undefined, pairingId ?? null).catch(() => '');
     if (!token) return { error: GITHUB_NOT_CONNECTED };
     const octokit = await githubClient(pairingId);
     const { data } = await octokit.rest.repos.listForAuthenticatedUser({ per_page: 100, sort: 'updated' });
     if (!data.length) return { success: true, message: 'No repos yet.' };
-    return { success: true, message: data.map((r) => `• ${r.full_name} — ${r.description || ''}`).join('\n') };
+    return { success: true, message: scrubKeyMaterial(data.map((r) => `• ${r.full_name} — ${r.description || ''}`).join('\n')) + (data.length >= 100 ? '\n(Showing the 100 most recently updated — there may be more.)' : '') };
   } catch (err: unknown) {
     return { error: errMsg(err) };
   }
@@ -1589,7 +1630,7 @@ async function execGithubIssues(args: ToolArgs, kind: 'issues' | 'prs', pairingI
     const listFn = kind === 'issues' ? octokit.rest.issues.listForRepo : octokit.rest.pulls.list;
     const { data } = await listFn({ owner: toolString(args.owner), repo: toolString(args.repo), state: 'open', per_page: 10 });
     if (!data.length) return { success: true, message: `No open ${kind}.` };
-    return { success: true, message: data.map((i) => `• #${String(i.number)} ${'pull_request' in i && i.pull_request ? '[PR] ' : ''}${i.title}`).join('\n') };
+    return { success: true, message: scrubKeyMaterial(data.map((i) => `• #${String(i.number)} ${'pull_request' in i && i.pull_request ? '[PR] ' : ''}${i.title}`).join('\n')) };
   } catch (err: unknown) {
     return { error: errMsg(err) };
   }
@@ -1601,6 +1642,8 @@ async function execGithubCreateIssue(args: ToolArgs, pairingId?: string | null, 
     if (missing) return { error: `${missing} is required.` };
     const allowRefusal = await directGithubWriteRefusal(toolString(args.owner), toolString(args.repo), googleSub);
     if (allowRefusal) return { error: allowRefusal };
+    const keyRefusal = keyMaterialRefusal(toolString(args.title), args.body ? toolString(args.body) : undefined);
+    if (keyRefusal) return { error: keyRefusal };
     const token = await githubWriteToken(pairingId);
     if (!token) return { error: GITHUB_NOT_CONNECTED };
     const Octokit = await loadOctokit();
@@ -1623,6 +1666,8 @@ async function execGithubCreatePr(args: ToolArgs, pairingId?: string | null, goo
     if (missing) return { error: `${missing} is required.` };
     const allowRefusal = await directGithubWriteRefusal(toolString(args.owner), toolString(args.repo), googleSub);
     if (allowRefusal) return { error: allowRefusal };
+    const keyRefusal = keyMaterialRefusal(toolString(args.title), args.body ? toolString(args.body) : undefined);
+    if (keyRefusal) return { error: keyRefusal };
     {
       // B10-L1: cross-fork head form user:branch is legal.
       const headRaw = toolString(args.head);
@@ -1661,7 +1706,7 @@ async function execGithubPullRequest(args: ToolArgs, pairingId?: string | null, 
     const octokit = await githubClient(pairingId);
     const { data } = await octokit.rest.pulls.list({ owner: toolString(args.owner), repo: toolString(args.repo), state: 'open', per_page: 10 });
     if (!data.length) return { success: true, message: 'No open pull requests.' };
-    return { success: true, message: data.map((p) => `• #${String(p.number)} ${p.title} (${p.head.ref} → ${p.base.ref})`).join('\n') };
+    return { success: true, message: scrubKeyMaterial(data.map((p) => `• #${String(p.number)} ${p.title} (${p.head.ref} → ${p.base.ref})`).join('\n')) };
   } catch (err: unknown) {
     return { error: errMsg(err) };
   }
@@ -1678,8 +1723,16 @@ async function execGithubIssuesUnified(args: ToolArgs, pairingId?: string | null
     if (action === 'comment') {
       const missing = missingGithubField(args, ['owner', 'repo', 'body']);
       if (missing) return { error: `${missing} is required.` };
-      const number = Number(args.number);
+      // Pass3 C10-L8: strict number — boolean true / "1e3" must not
+      // coerce into an issue number.
+      const number = typeof args.number === 'number' && Number.isInteger(args.number)
+        ? args.number
+        : typeof args.number === 'string' && /^\d+$/.test(args.number.trim())
+          ? Number(args.number.trim())
+          : NaN;
       if (!Number.isInteger(number) || number <= 0) return { error: 'number must be a positive issue number to comment on an issue.' };
+      const keyRefusal = keyMaterialRefusal(toolString(args.body));
+      if (keyRefusal) return { error: keyRefusal };
       // B10-M1(b): comment is a write — allowlist applies.
       const allowRefusal = await directGithubWriteRefusal(toolString(args.owner), toolString(args.repo), googleSub);
       if (allowRefusal) return { error: allowRefusal };
@@ -1730,7 +1783,7 @@ async function execGithubActions(args: ToolArgs, pairingId?: string | null, goog
       ...(args.branch ? { branch: toolString(args.branch) } : {}),
     });
     if (!data.workflow_runs.length) return { success: true, message: 'No workflow runs found.' };
-    return { success: true, message: data.workflow_runs.map((r) => `• ${(r.name ?? '')} #${String(r.run_number)} — ${(r.status ?? '')}${r.conclusion ? ` / ${r.conclusion}` : ''} (${(r.head_branch ?? '')}) ${r.html_url}`).join('\n') };
+    return { success: true, message: scrubKeyMaterial(data.workflow_runs.map((r) => `• ${(r.name ?? '')} #${String(r.run_number)} — ${(r.status ?? '')}${r.conclusion ? ` / ${r.conclusion}` : ''} (${(r.head_branch ?? '')}) ${r.html_url}`).join('\n')) };
   } catch (err: unknown) {
     return { error: errMsg(err) };
   }
@@ -1768,75 +1821,166 @@ export function validateReleaseUploadUrl(raw: unknown): string | null {
   return base;
 }
 
-/** B10-L7: list archive entry NAMES (zip central directory / tar
- * headers, bounded reads via explicit positions so the upload
- * stream is undisturbed) and refuse secret entries. Returns an
- * error string or null. Unparseable archive = refuse (fail closed
- * for a publish path). */
+/** Pass3 C10-M7: release asset scan. Format is SNIFFED from magic
+ * bytes (a zip renamed site.bin/.apk/.jar used to skip the scan
+ * entirely); entry names AND bounded text-entry contents are
+ * key-scanned; >5000 entries, short reads, and unscannable text
+ * refuse instead of silently passing. Returns error or null. */
+const RELEASE_SCAN_TEXT_EXT = new Set(['txt', 'md', 'json', 'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'html', 'htm', 'css', 'xml', 'yml', 'yaml', 'toml', 'ini', 'cfg', 'conf', 'env', 'sh', 'py', 'rb', 'php', 'java', 'kt', 'go', 'rs', 'c', 'h', 'cpp', 'sql', 'properties', 'gradle', 'plist', 'pem', 'key', 'csv', 'log']);
+function releaseEntryIsText(name: string): boolean {
+  const ext = name.split('.').pop()?.toLowerCase() || '';
+  return RELEASE_SCAN_TEXT_EXT.has(ext) || !name.split('/').pop()?.includes('.');
+}
 async function scanReleaseArchive(
   handle: Awaited<ReturnType<typeof fs.open>>,
   assetName: string,
 ): Promise<string | null> {
+  const refuse = (why: string) => `assetPath refused: ${why}`;
   try {
     const st = await handle.stat();
-    const names: string[] = [];
-    if (/\.zip$/i.test(assetName)) {
+    const readExact = async (len: number, pos: number): Promise<Buffer | null> => {
+      const buf = Buffer.alloc(len);
+      const { bytesRead } = await handle.read(buf, 0, len, pos);
+      return bytesRead === len ? buf : null;
+    };
+    const checkName = (n: string): string | null => {
+      const clean = n.replace(/^\.\//, '');
+      if (isSecretPath(clean) || isArchiveExcludedBasename(clean)) {
+        return refuse(`archive contains a secret file (${clean}) — remove it before publishing.`);
+      }
+      return null;
+    };
+    let scannedBytes = 0;
+    const scanContent = (name: string, data: Buffer): string | null => {
+      scannedBytes += data.length;
+      if (scannedBytes > 8 * 1024 * 1024) return refuse('archive text content too large to inspect for key material.');
+      if (containsKeyMaterialBytes(data)) {
+        return refuse(`archive entry ${name} contains key material — remove it before publishing.`);
+      }
+      return null;
+    };
+    const head = st.size > 0 ? await readExact(Math.min(512, st.size), 0) : Buffer.alloc(0);
+    if (!head) return refuse('asset could not be read for inspection.');
+    const isZip = head.length >= 4 && head[0] === 0x50 && head[1] === 0x4b
+      && ((head[2] === 0x03 && head[3] === 0x04) || (head[2] === 0x05 && head[3] === 0x06) || (head[2] === 0x07 && head[3] === 0x08));
+    const isGzip = head.length >= 2 && head[0] === 0x1f && head[1] === 0x8b;
+    const isTar = head.length >= 265 && head.subarray(257, 262).toString('ascii') === 'ustar';
+
+    if (isZip) {
       const tailLen = Math.min(st.size, 1024 * 1024);
-      const tail = Buffer.alloc(tailLen);
-      await handle.read(tail, 0, tailLen, st.size - tailLen);
+      const tail = await readExact(tailLen, st.size - tailLen);
+      if (!tail) return refuse('zip archive could not be inspected (short read).');
       let eocd = -1;
       for (let i = tailLen - 22; i >= 0; i--) {
         if (tail.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
       }
-      if (eocd < 0) return 'assetPath refused: zip archive could not be inspected for secret entries.';
+      if (eocd < 0) return refuse('zip archive could not be inspected for secret entries.');
+      const totalEntries = tail.readUInt16LE(eocd + 10);
+      if (totalEntries > 5000) return refuse('zip archive has too many entries to inspect safely.');
       const cdSize = tail.readUInt32LE(eocd + 12);
       const cdOffset = tail.readUInt32LE(eocd + 16);
-      if (cdSize > 8 * 1024 * 1024) return 'assetPath refused: zip central directory too large to inspect.';
-      const cd = Buffer.alloc(cdSize);
-      await handle.read(cd, 0, cdSize, cdOffset);
+      if (cdSize > 8 * 1024 * 1024) return refuse('zip central directory too large to inspect.');
+      const cd = await readExact(cdSize, cdOffset);
+      if (!cd) return refuse('zip archive could not be inspected (short read).');
       let off = 0;
-      while (off + 46 <= cd.length && cd.readUInt32LE(off) === 0x02014b50 && names.length < 5000) {
+      let seen = 0;
+      while (off + 46 <= cd.length && cd.readUInt32LE(off) === 0x02014b50) {
+        seen += 1;
+        if (seen > 5000) return refuse('zip archive has too many entries to inspect safely.');
+        const method = cd.readUInt16LE(off + 10);
+        const compSize = cd.readUInt32LE(off + 20);
+        const rawSize = cd.readUInt32LE(off + 24);
         const nameLen = cd.readUInt16LE(off + 28);
         const extraLen = cd.readUInt16LE(off + 30);
         const commentLen = cd.readUInt16LE(off + 32);
-        names.push(cd.subarray(off + 46, off + 46 + nameLen).toString('utf-8'));
+        const localOff = cd.readUInt32LE(off + 42);
+        const name = cd.subarray(off + 46, off + 46 + nameLen).toString('utf-8');
+        const nameErr = checkName(name);
+        if (nameErr) return nameErr;
+        if (!name.endsWith('/') && releaseEntryIsText(name)) {
+          if (rawSize > 1024 * 1024) return refuse(`archive entry ${name} is too large to inspect for key material.`);
+          const lh = await readExact(30, localOff);
+          if (!lh || lh.readUInt32LE(0) !== 0x04034b50) return refuse('zip archive could not be inspected (bad local header).');
+          const dataOff = localOff + 30 + lh.readUInt16LE(26) + lh.readUInt16LE(28);
+          const comp = await readExact(compSize, dataOff);
+          if (!comp) return refuse('zip archive could not be inspected (short read).');
+          let data: Buffer;
+          if (method === 0) data = comp;
+          else if (method === 8) {
+            const { inflateRawSync } = await import('node:zlib');
+            data = inflateRawSync(comp, { maxOutputLength: 1024 * 1024 });
+          } else return refuse(`archive entry ${name} uses an unsupported compression method and cannot be inspected.`);
+          const contentErr = scanContent(name, data);
+          if (contentErr) return contentErr;
+        }
         off += 46 + nameLen + extraLen + commentLen;
       }
-    } else {
-      // tar / tgz: plain tar headers only; gzip needs decompression
-      // of the whole stream — refuse .tgz/.tar.gz unless small
-      // enough to gunzip in memory (5 MB compressed cap for scan).
-      if (/\.(tgz|tar\.gz)$/i.test(assetName)) {
-        if (st.size > 5 * 1024 * 1024) return 'assetPath refused: compressed archive too large to inspect for secret entries — publish the files uncompressed or split the asset.';
-        const { gunzipSync } = await import('node:zlib');
-        const raw = Buffer.alloc(st.size);
-        await handle.read(raw, 0, st.size, 0);
-        const tar = gunzipSync(raw, { maxOutputLength: 64 * 1024 * 1024 });
-        for (let off = 0; off + 512 <= tar.length && names.length < 5000;) {
-          const name = tar.subarray(off, off + 100).toString('utf-8').replace(/\0.*$/, '');
-          if (!name) break;
-          names.push(name);
-          const size = parseInt(tar.subarray(off + 124, off + 136).toString('ascii').trim() || '0', 8) || 0;
-          off += 512 + Math.ceil(size / 512) * 512;
-        }
-      } else {
-        let off = 0;
-        const hdr = Buffer.alloc(512);
-        while (off + 512 <= st.size && names.length < 5000) {
-          await handle.read(hdr, 0, 512, off);
-          const name = hdr.subarray(0, 100).toString('utf-8').replace(/\0.*$/, '');
-          if (!name) break;
-          names.push(name);
-          const size = parseInt(hdr.subarray(124, 136).toString('ascii').trim() || '0', 8) || 0;
-          off += 512 + Math.ceil(size / 512) * 512;
-        }
-      }
+      return null;
     }
-    for (const n of names) {
-      const clean = n.replace(/^\.\//, '');
-      if (isSecretPath(clean) || isArchiveExcludedBasename(clean)) {
-        return `assetPath refused: archive contains a secret file (${clean}) — remove it before publishing.`;
+
+    if (isGzip || isTar) {
+      let tar: Buffer | null = null;
+      if (isGzip) {
+        if (st.size > 5 * 1024 * 1024) return refuse('compressed archive too large to inspect for secret entries — publish the files uncompressed or split the asset.');
+        const raw = await readExact(st.size, 0);
+        if (!raw) return refuse('archive could not be inspected (short read).');
+        const { gunzipSync } = await import('node:zlib');
+        tar = gunzipSync(raw, { maxOutputLength: 64 * 1024 * 1024 });
       }
+      // Tar walk over buffer (gzip) or positioned reads (plain).
+      let off = 0;
+      let seen = 0;
+      let pendingName: string | null = null;
+      for (;;) {
+        const hdr = tar
+          ? (off + 512 <= tar.length ? tar.subarray(off, off + 512) : null)
+          : (off + 512 <= st.size ? await readExact(512, off) : null);
+        if (!hdr) break;
+        const rawName = hdr.subarray(0, 100).toString('utf-8').replace(/\0.*$/, '');
+        if (!rawName) break;
+        seen += 1;
+        if (seen > 5000) return refuse('tar archive has too many entries to inspect safely.');
+        const size = parseInt(hdr.subarray(124, 136).toString('ascii').trim() || '0', 8) || 0;
+        const typeflag = String.fromCharCode(hdr[156] || 48);
+        const prefix = hdr.subarray(345, 500).toString('utf-8').replace(/\0.*$/, '');
+        const dataOff = off + 512;
+        const readData = async (): Promise<Buffer | null> => tar
+          ? (dataOff + size <= tar.length ? tar.subarray(dataOff, dataOff + size) : null)
+          : readExact(size, dataOff);
+        if (typeflag === 'L') { // GNU longname
+          const d = await readData();
+          if (!d) return refuse('tar archive could not be inspected (short read).');
+          pendingName = d.toString('utf-8').replace(/\0.*$/, '');
+        } else if (typeflag === 'x' || typeflag === 'g') { // pax extended header
+          const d = await readData();
+          if (!d) return refuse('tar archive could not be inspected (short read).');
+          const m = d.toString('utf-8').match(/\d+ path=([^\n]*)\n/);
+          if (m && typeflag === 'x') pendingName = m[1] as string;
+        } else {
+          const name = pendingName ?? (prefix ? `${prefix}/${rawName}` : rawName);
+          pendingName = null;
+          const nameErr = checkName(name);
+          if (nameErr) return nameErr;
+          if ((typeflag === '0' || typeflag === '\0') && releaseEntryIsText(name)) {
+            if (size > 1024 * 1024) return refuse(`archive entry ${name} is too large to inspect for key material.`);
+            const d = await readData();
+            if (!d) return refuse('tar archive could not be inspected (short read).');
+            const contentErr = scanContent(name, Buffer.from(d));
+            if (contentErr) return contentErr;
+          }
+        }
+        off += 512 + Math.ceil(size / 512) * 512;
+      }
+      return null;
+    }
+
+    // Non-archive asset: content-scan bounded text (notes.txt with
+    // a key published unscanned before).
+    if (releaseEntryIsText(assetName)) {
+      if (st.size > 2 * 1024 * 1024) return refuse('text asset too large to inspect for key material.');
+      const data = st.size > 0 ? await readExact(st.size, 0) : Buffer.alloc(0);
+      if (!data) return refuse('asset could not be read for inspection.');
+      if (containsKeyMaterialBytes(data)) return refuse('asset contains key material — remove it before publishing.');
     }
     return null;
   } catch {
@@ -1962,18 +2106,27 @@ async function execGithubRelease(args: ToolArgs, pairingId?: string | null, goog
     try {
       await octokit.rest.git.getRef({ owner, repo, ref: `tags/${tag}` });
       tagPreExisted = true;
-    } catch { tagPreExisted = false; }
-    // B10-L7: scan archive entry names for secret files.
-    if (assetHandle && /\.(zip|tar|tgz|tar\.gz)$/i.test(assetName)) {
+    } catch (err: unknown) {
+      // Pass3 C10-L1: only 404 proves absence — a 403/5xx probe
+      // failure used to mark a pre-existing tag as ours, and
+      // rollback then deleted someone else's tag.
+      if (errStatus(err) === 404) tagPreExisted = false;
+      else tagPreExisted = true; // assume pre-existing: never delete
+    }
+    // Pass3 C10-M7: scan EVERY asset (format sniffed inside).
+    if (assetHandle) {
       const scanErr = await scanReleaseArchive(assetHandle, assetName);
       if (scanErr) return { error: scanErr };
     }
+    const relKeyRefusal = keyMaterialRefusal(toolStringOr(args, 'name', tag), args.body ? toolString(args.body) : undefined);
+    if (relKeyRefusal) return { error: relKeyRefusal };
+    const draft = toolBoolStrict(args.draft, 'draft');
+    if (draft.error) return { error: draft.error };
     const { data: rel } = await octokit.rest.repos.createRelease({
       owner, repo, tag_name: tag,
       name: toolStringOr(args, 'name', tag),
       body: args.body ? toolString(args.body) : undefined,
-      // Pass1 A10-L4: draft option (default published, as before).
-      draft: toolBool(args.draft) ?? false,
+      draft: draft.value ?? false,
     });
     let assetMsg = '';
     if (assetHandle) {
@@ -1994,6 +2147,7 @@ async function execGithubRelease(args: ToolArgs, pairingId?: string | null, goog
         const stream = assetHandle.createReadStream();
         const res = await fetch(uploadUrl, {
           method: 'POST',
+          redirect: 'error', // Pass3 C17-L4: Bearer token leg
           headers: {
             authorization: `Bearer ${token}`,
             'content-type': 'application/octet-stream',
@@ -2054,7 +2208,7 @@ async function execGithubCodeSearch(args: ToolArgs, pairingId?: string | null): 
     if (!q) return { error: 'query is required.' };
     // B10-L6: a query carrying its own repo:/user:/org: qualifier
     // must not broaden past the intended limit.
-    q = q.replace(/\b(?:repo|user|org):\S+/gi, '').replace(/\s+/g, ' ').trim();
+    q = q.replace(/\b(?:repo|user|org|path|filename|extension|language):\S+/gi, '').replace(/\s+/g, ' ').trim(); // Pass3 C10-L8
     if (!q) return { error: 'query is required (repo:/user:/org: qualifiers are not accepted; use the repo argument).' };
     if (args.repo) {
       // L2: args.repo was interpolated raw into the search query, so
@@ -3048,9 +3202,12 @@ async function execDeploySite(args: ToolArgs, execCtx?: LiveExecCtx): Promise<To
   if (!ensureSessionAccess(sessionId, execCtx?.pairingId ?? null)) {
     return { error: 'Access denied — this project belongs to another browser.' };
   }
+  const priv = toolBoolStrict(args.isPrivate, 'isPrivate');
+  if (priv.error) return { error: priv.error };
   const job = await startDeploy({
     sessionId,
     repo,
+    isPrivate: priv.value,
     branch: args.branch ? toolString(args.branch) : 'main',
     commitMessage: 'Deploy site from Nexus AI Studio',
     // C4 (2026-12-02): deploy with THIS pairing's token, never the legacy one.
@@ -3170,10 +3327,11 @@ async function execFileGrep(args: ToolArgs, execCtx?: LiveExecCtx): Promise<Tool
   // whole workspace on every call.
   const grepDeadline = Date.now() + 10000;
   let grepFilesScanned = 0;
+  let grepVisited = 0; // Pass3 C05-L2: empty-dir trees count too
   let grepBytesScanned = 0;
   let grepBudgetHit = false;
   const grepBudgetExhausted = (): boolean => {
-    if (grepFilesScanned >= 2000 || grepBytesScanned >= 20 * 1024 * 1024 || Date.now() > grepDeadline) {
+    if (grepFilesScanned >= 2000 || grepVisited >= 20000 || grepBytesScanned >= 20 * 1024 * 1024 || Date.now() > grepDeadline) {
       grepBudgetHit = true;
       return true;
     }
@@ -3184,6 +3342,7 @@ async function execFileGrep(args: ToolArgs, execCtx?: LiveExecCtx): Promise<Tool
     let entries: Dirent[] = [];
     try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return; }
     for (const e of entries) {
+      grepVisited += 1;
       if (hits.length >= 20 || grepBudgetExhausted()) return;
       if (e.isDirectory()) {
         const dirRel = rel ? `${rel}/${e.name}` : e.name;
