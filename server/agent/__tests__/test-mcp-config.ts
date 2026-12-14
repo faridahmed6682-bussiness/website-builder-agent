@@ -246,11 +246,11 @@ await check('owner POST supabase: stored encrypted, body uid ignored', async () 
   const storedToken = ownerDoc.credentials.accessToken;
   assert.strictEqual(typeof storedToken, 'string');
   assert.notStrictEqual(storedToken, SUPABASE_TOKEN, 'stored value must be ciphertext, not plaintext');
-  assert.strictEqual(await decryptSecretString(storedToken as string), SUPABASE_TOKEN, 'ciphertext must round-trip');
+  assert.strictEqual(await decryptSecretString(storedToken as string, `${OWNER_UID}:supabase:accessToken`), SUPABASE_TOKEN, 'ciphertext must round-trip');
   const storedRef = ownerDoc.credentials.projectRef;
   assert.strictEqual(typeof storedRef, 'string');
   assert.notStrictEqual(storedRef, SUPABASE_REF);
-  assert.strictEqual(await decryptSecretString(storedRef as string), SUPABASE_REF);
+  assert.strictEqual(await decryptSecretString(storedRef as string, `${OWNER_UID}:supabase:projectRef`), SUPABASE_REF);
   assert.strictEqual(store.has(`nexus_users/attacker-uid/mcp/supabase`), false, 'no doc may be created under a body-supplied uid');
 });
 
@@ -744,7 +744,7 @@ await check('F7: non-sbp_ accessToken 400s; sbp_-prefixed token accepted', async
   // A rejected save writes nothing.
   const doc = await readMcpConfigDoc(OWNER_UID, 'supabase');
   assert.ok(doc?.credentials);
-  assert.strictEqual(await decryptSecretString(doc.credentials.accessToken as string), SUPABASE_TOKEN);
+  assert.strictEqual(await decryptSecretString(doc.credentials.accessToken as string, `${OWNER_UID}:supabase:accessToken`), SUPABASE_TOKEN);
 });
 
 // ---------------------------------------------------------------------------

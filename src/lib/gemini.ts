@@ -405,14 +405,14 @@ async function consumeTurnSseResponse(
         if (settled) return;
         settled = true;
         cleanup();
-        void reader.cancel().catch(() => {});
+        void Promise.resolve(reader.cancel?.()).catch(() => {});
         reject(new DOMException('The operation was aborted.', 'AbortError'));
       };
       const timer = inactivityMs > 0 ? setTimeout(() => {
         if (settled) return;
         settled = true;
         cleanup();
-        void reader.cancel().catch(() => {});
+        void Promise.resolve(reader.cancel?.()).catch(() => {});
         // Pass2 B12-M1: typed marker — App must not have to match
         // this Bengali text to recognise a stream break.
         const watchdogErr = new Error(
@@ -689,14 +689,14 @@ async function consumeTurnSseResponse(
       if (sawDone) break;
     }
     if (sawDone) {
-      void reader.cancel().catch(() => {});
+      void Promise.resolve(reader.cancel?.()).catch(() => {});
       break;
     }
   }
   } catch (err) {
     // Pass2 B12-L7: an `error` event (or watchdog/abort) must cancel
     // the reader, not leave the stream dangling.
-    void reader.cancel().catch(() => {});
+    void Promise.resolve(reader.cancel?.()).catch(() => {});
     throw err;
   }
 

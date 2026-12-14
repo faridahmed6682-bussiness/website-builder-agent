@@ -41,7 +41,7 @@ export const KEY_MATERIAL_RE = new RegExp([
   // Cookie: every pair on the line (value must contain a pair '=').
   String.raw`(?<![A-Za-z0-9_-])cookie\\?["']?\s*[:=]\s*\\?["']?[^\r\n"']*=[^\r\n"']*`,
   String.raw`(?<![A-Za-z0-9_-])(?:x-goog-api-key|x-api-key)\\?["']?(?:\s*[:=]\s*|\s+)\\?["']?[^\s"',;]+`,
-  String.raw`(?<![A-Za-z0-9_-])Bearer\s+(?=[^\s"',;]*[0-9\-_./+=]|[^\s"',;]{16,})[^\s"',;]+`,
+  String.raw`(?<![A-Za-z0-9_-])Bearer\s+[^\s\\"',;]{8,}`,
   String.raw`(?<![A-Za-z0-9_-])Basic\s+(?=[A-Za-z0-9+/=]*[0-9+/=])[A-Za-z0-9+/=]{8,}`,
   // URL userinfo password + sensitive query params.
   String.raw`[a-z][a-z0-9+.-]*://[^\s/'"<>@:]+:[^\s/'"<>@]+@`,

@@ -123,7 +123,7 @@ globalThis.fetch = (input: unknown, init?: { body?: unknown; method?: string }):
       if (expression.includes('removeAllRanges')) {
         return Promise.resolve(jsonResponse({ ok: true, result: true }));
       }
-      if (expression.includes('innerText')) {
+      if (expression.includes('createTreeWalker') || expression.includes('innerText')) {
         const sessionId = decodeURIComponent(actionMatch[1]);
         const text = sessionId === 'long' ? 'x'.repeat(9000) : 'hello world';
         return Promise.resolve(jsonResponse({ ok: true, result: text }));

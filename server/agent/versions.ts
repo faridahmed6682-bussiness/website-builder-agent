@@ -320,10 +320,11 @@ async function pruneOldVersions(sessionId: string): Promise<void> {
  * pay. Best-effort: never throws. */
 let globalTotalsCache: { count: number; bytes: number } | null = null;
 export async function pruneGlobalVersions(keepSessionId?: string, keepVersionId?: string, opts?: { maxBytes?: number; maxCount?: number }): Promise<void> {
-  // B14-M4 cache skip, only when it also satisfies any tighter opts.
-  if (globalTotalsCache
-    && globalTotalsCache.count <= (opts?.maxCount ?? MAX_VERSIONS_GLOBAL)
-    && globalTotalsCache.bytes <= (opts?.maxBytes ?? MAX_VERSIONS_GLOBAL_BYTES)) return;
+  // NOTE: no cache skip — totals cached from an earlier prune go
+  // stale when versions appear outside createVersion (another
+  // process, restore, manual copy); an explicit prune must judge
+  // the disk as it is now. globalTotalsCache is kept updated below
+  // for observability only.
   try {
     let sessions: string[];
     try {

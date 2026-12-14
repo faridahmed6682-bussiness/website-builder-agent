@@ -72,7 +72,7 @@ await check('A01-L7 cross-site mutation detection', () => {
 });
 
 await check('A22-M2 image sniffing + session-scoped names', () => {
-  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(32)]);
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(4), Buffer.from('IHDR'), Buffer.alloc(25), Buffer.from('IEND'), Buffer.alloc(8)]); // B16-L2 full structure
   assert.strictEqual(generatedImageExtension(png), 'png');
   assert.strictEqual(generatedImageExtension(Buffer.from('<html>nope</html>')), null);
   assert.strictEqual(generatedImageExtension(Buffer.alloc(0)), null);
