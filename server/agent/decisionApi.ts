@@ -267,6 +267,7 @@ export async function decideWithGemini(opts: {
     try {
       res = await fetch(DECISIONS_ENDPOINT, {
         method: 'POST',
+        redirect: 'error', // Pass3 C17-L4
         headers: { 'x-goog-api-key': key, 'Content-Type': 'application/json' },
         body: JSON.stringify({ model: DECISION_MODEL_ID, input: opts.input, questions: opts.questions }),
         signal: controller.signal,

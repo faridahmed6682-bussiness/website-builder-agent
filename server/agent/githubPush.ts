@@ -10,7 +10,9 @@ import type { Octokit } from 'octokit';
 import { loadOctokit } from './lazyDeps.ts';
 import { normalizePairingId } from './githubAuth.ts';
 import { isOwnerPairing } from './pairingRegistry.ts';
-import { isArchiveExcludedBasename, isSecretDirName, isSecretPath } from './secretDenyList.ts';
+import { isArchiveExcludedBasename, isSecretBasename, isSecretDirName, isSecretPath } from './secretDenyList.ts';
+import { KEY_MATERIAL_RE } from './keyScrub.ts';
+import { canonicalizePath } from './pathSafety.ts';
 
 export interface PushFileInput {
   /** Repo-relative path, e.g. "index.html" or "assets/style.css". */
@@ -27,6 +29,11 @@ export interface PushFileInput {
   /** Byte size recorded at collect time (budget accounting). */
   sizeBytes?: number;
   isBinary?: boolean;
+  /** Project root the lazy sourcePath must stay inside at upload
+   * time (Pass3 C10-M6 parent-symlink TOCTOU). */
+  sourceRoot?: string;
+  /** Git tree mode (Pass3 C10-L9: executable bit was lost). */
+  mode?: '100644' | '100755';
 }
 
 /** Per-file push cap (unchanged): files over this are skipped. */
@@ -54,6 +61,7 @@ export const COLLECT_MAX_TOTAL_BYTES = 32 * 1024 * 1024;
  */
 async function readLazyUploadFile(
   sourcePath: string,
+  sourceRoot?: string,
 ): Promise<{ buf: Buffer } | { skipSuffix: string }> {
   let handle: Awaited<ReturnType<typeof fs.open>>;
   try {
@@ -68,6 +76,20 @@ async function readLazyUploadFile(
   try {
     const st = await handle.stat();
     if (!st.isFile()) return { skipSuffix: '(unreadable at upload)' };
+    // Pass3 C10-M6: O_NOFOLLOW guards only the final component. A
+    // parent directory swapped for a symlink after collect makes
+    // the open land outside the project — verify the OPEN fd's
+    // real path is inside the collect root before reading.
+    if (sourceRoot) {
+      try {
+        const fdPath = await fs.readlink(`/proc/self/fd/${String(handle.fd)}`);
+        const realRoot = canonicalizePath(sourceRoot);
+        if (fdPath && !fdPath.endsWith(' (deleted)')
+          && fdPath !== realRoot && !fdPath.startsWith(realRoot + path.sep)) {
+          return { skipSuffix: '(symlink at upload)' };
+        }
+      } catch { /* no procfs: final-component guard already ran */ }
+    }
     if (st.size > COLLECT_MAX_FILE_BYTES) return { skipSuffix: '(>1 MB)' };
     const buf = Buffer.alloc(COLLECT_MAX_FILE_BYTES + 1);
     let offset = 0;
@@ -105,18 +127,31 @@ export function sanitizeRepoPath(raw: string): string | null {
   let p = (raw || '').replace(/\\/g, '/').trim();
   while (p.startsWith('./')) p = p.slice(2);
   while (p.startsWith('/')) p = p.slice(1);
-  p = p.replace(/\/{2,}/g, '/').replace(/\/\.\//g, '/');
+  p = p.replace(/\/{2,}/g, '/');
+  // Pass3 C10-L5: normalize '.' segments anywhere (x/. , x/./y) —
+  // they used to pass through un-normalised.
+  const segments = p.split('/').filter((seg) => seg !== '' && seg !== '.');
+  p = segments.join('/');
   if (!p) return null;
-  const segments = p.split('/');
-  if (segments.some((s) => s === '..' || s === '.git')) return null;
+  if (segments.some((s) => s === '..' || s.toLowerCase() === '.git')) return null;
   if (segments.some((s) => /secret|credential/i.test(s))) return null;
+  // Pass3 C10-L5: a secret basename as a DIRECTORY segment
+  // (.env/x, id_rsa/x) is still a secret path.
+  if (segments.some((seg) => isSecretBasename(seg))) return null;
+  // Pass3 C10-L9: .gitmodules is not publishable via direct push.
+  if (segments.some((seg) => seg.toLowerCase() === '.gitmodules')) return null;
   // Pass1 A10-M2: secret-store DIRECTORIES (.aws/credentials,
   // .docker/config.json, .kube/config) — the basename checks below
   // never saw them. And A10-M1: .github/workflows/* is executable
   // CI config; direct model pushes must not write it (repo-work PR
   // flow has its own protected list; deploy collect inherits this).
   if (segments.some((s) => isSecretDirName(s))) return null;
-  if (segments[0] === '.github' && segments[1] === 'workflows') return null;
+  // Pass3 C10-L5: CI-executable configs — workflows AND composite
+  // actions (case-insensitive), CircleCI, GitLab CI, Azure Pipelines.
+  const lowerSegs = segments.map((seg) => seg.toLowerCase());
+  if (lowerSegs[0] === '.github' && (lowerSegs[1] === 'workflows' || lowerSegs[1] === 'actions')) return null;
+  if (lowerSegs[0] === '.circleci') return null;
+  if (['.gitlab-ci.yml', 'azure-pipelines.yml', 'azure-pipelines.yaml', '.azure-pipelines.yml'].includes(lowerSegs[lowerSegs.length - 1] as string)) return null;
   if (isSecretPath(p)) return null;
   const fileName = segments[segments.length - 1];
   if (BLOCKED_FILENAME.test(fileName) || BLOCKED_EXTENSION.test(fileName)) return null;
@@ -166,41 +201,81 @@ export function githubRefRefusal(owner: string, repo: string, branch?: string): 
   return null;
 }
 
-/** Pass1 A10-M2: key-material content scan for text being pushed.
- * Filename guards cannot see a key pasted into config.js. Patterns
- * are high-confidence shapes only (private keys, provider key
- * prefixes, GitHub tokens, AWS access keys, bearer assignments) to
- * avoid blocking ordinary code. Firebase web apiKeys (AIza…) are
- * deliberately NOT matched — they are public by design and the
- * firebase.js/ts basenames are already excluded. */
-const KEY_MATERIAL_PATTERNS: RegExp[] = [
-  // B10-M2: aligned with keyScrub.ts shapes (bearer, gsk_, password
-  // assignments, AWS secret, ENCRYPTED/DSA keys, shorter ghp_).
-  /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/,
-  /\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}/,
-  /\bgh[pousr]_[A-Za-z0-9]{10,}/,
-  /\bgithub_pat_[A-Za-z0-9_]{20,}/,
-  /\bAKIA[0-9A-Z]{16}\b/,
-  /\bxox[baprs]-[A-Za-z0-9-]{10,}/,
-  /\bgsk_[A-Za-z0-9]{20,}/,
-  /\bAIza[0-9A-Za-z_-]{35}\b(?![\s\S]{0,200}(?:authDomain|projectId|storageBucket))/,
-  /\bAuthorization\s*:\s*(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/i,
-  /\bBearer\s+[A-Za-z0-9._~+/=-]{16,}/,
+/** Pass1 A10-M2 + Pass3 C10-M2: key-material content scan for text
+ * being pushed. The shape set is DERIVED from keyScrub.ts
+ * KEY_MATERIAL_RE (single source — the push scan used to lag the
+ * scrubber by whole provider families: npm_/pypi-/SG./Stripe
+ * sk_live/Telegram/Discord/userinfo passwords all published).
+ * Supplemental patterns below cover only shapes the scrubber does
+ * not carry (glpat-, PGP block header, Azure AccountKey, prefixed
+ * env names, YAML unquoted passwords, AWS secret assignment).
+ * Firebase web apiKeys (AIza…) in a firebase config context are
+ * public by design and carved out before scanning. */
+const KEY_MATERIAL_SCAN_RE = new RegExp(KEY_MATERIAL_RE.source, 'i');
+const KEY_MATERIAL_SUPPLEMENTAL: RegExp[] = [
+  /-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----/,
+  /\bglpat-[A-Za-z0-9_-]{8,}/,
+  /\b(?:AccountKey|SharedAccessKey)\s*=\s*[A-Za-z0-9+/=]{16,}/i,
   /(?:aws_secret_access_key|aws_session_token)\s*[:=]\s*['"]?[A-Za-z0-9/+=]{16,}/i,
-  /(?:password|passwd|client_secret|api[_-]?key|access[_-]?token|auth[_-]?token|secret)\s*[:=]\s*['"][^'"\s]{8,}['"]/i,
-  /^(?:PASSWORD|PASSWD|CLIENT_SECRET|API_KEY|ACCESS_TOKEN|AUTH_TOKEN|SECRET|AWS_SECRET_ACCESS_KEY)\s*=\s*\S{8,}/im,
-  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/,
-  /\b(?:sbp_|sntrys_|whsec_|hf_|xai-|csk-|GOCSPX-)[A-Za-z0-9_-]{10,}/,
+  // Prefixed env/assignment names (MY_API_KEY=…, app-secret: …,
+  // mySecretKey = …) — the scrubber's lookbehind anchors the bare
+  // name, so prefixed spellings sailed through.
+  /(?:^|[\s"'])[A-Z][A-Z0-9_]*_(?:API_KEY|ACCESS_TOKEN|AUTH_TOKEN|CLIENT_SECRET|SECRET|PASSWORD|PRIVATE_KEY)\s*=\s*\S{8,}/m,
+  /\b[A-Za-z][A-Za-z0-9_-]*[_-](?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|secret|password)\s*[:=]\s*["']?[^\s"',;]{8,}/i,
+  /\b[a-z]+(?:ApiKey|AccessToken|AuthToken|ClientSecret|SecretKey|PrivateKey)\s*[:=]\s*["'][^"'\s]{8,}["']/,
+  // YAML unquoted password/secret (pure-alpha values under the
+  // scrubber's value-shape floor), common placeholder words aside.
+  /^\s*(?:password|passwd|secret|api[_-]?key|access[_-]?token)\s*:\s*(?!(?:true|false|null|~|required|optional|string|your[-_]|example|placeholder|changeme|\$\{|process\.env)\b)[^\s#]{4,}\s*$/im,
 ];
-export function containsKeyMaterial(text: string): boolean {
-  return KEY_MATERIAL_PATTERNS.some((re) => re.test(text));
+
+function containsKeyMaterialInner(text: string, depth: number): boolean {
+  let scan = text;
+  // Firebase web config carve-out: AIza keys beside
+  // authDomain/projectId/storageBucket are public identifiers.
+  if (/authDomain|projectId|storageBucket/.test(scan)) {
+    scan = scan.replace(/AIza[0-9A-Za-z_-]{10,}/g, 'public');
+  }
+  if (KEY_MATERIAL_SCAN_RE.test(scan)) return true;
+  if (KEY_MATERIAL_SUPPLEMENTAL.some((re) => re.test(scan))) return true;
+  // Pass3 C10-M2: a base64 blob of a private key inside a text
+  // file was never decoded. Decode long base64 runs (bounded)
+  // and scan the decoded view once.
+  if (depth === 0) {
+    let runs = 0;
+    for (const m of scan.matchAll(/[A-Za-z0-9+/]{40,}={0,2}/g)) {
+      if (++runs > 8) break;
+      const run = m[0];
+      if (run.length > 100_000 || run.length % 4 === 1) continue;
+      try {
+        const decoded = Buffer.from(run, 'base64');
+        if (decoded.length > 0 && containsKeyMaterialBytesDepth(decoded, 1)) return true;
+      } catch { /* not decodable — the literal scan already ran */ }
+    }
+  }
+  return false;
 }
 
-/** B10-M2: scan raw bytes / base64-decoded content. The isBinary
- * flag and the NUL sniff are model/file-controlled, so neither may
- * skip the scan: decode and scan the text view regardless. */
+export function containsKeyMaterial(text: string): boolean {
+  return containsKeyMaterialInner(text || '', 0);
+}
+
+/** B10-M2 + Pass3 C10-M2: scan raw bytes in utf-8 AND utf-16
+ * views — UTF-16LE/BE key material scanned false via utf-8. */
 export function containsKeyMaterialBytes(buf: Buffer): boolean {
-  return containsKeyMaterial(buf.toString('utf-8'));
+  return containsKeyMaterialBytesDepth(buf, 0);
+}
+function containsKeyMaterialBytesDepth(buf: Buffer, depth: number): boolean {
+  if (containsKeyMaterialInner(buf.toString('utf-8'), depth)) return true;
+  if (buf.length >= 16) {
+    if (containsKeyMaterialInner(buf.toString('utf16le'), 1)) return true;
+    const swapped = Buffer.alloc(buf.length - (buf.length % 2));
+    for (let i = 0; i + 1 < buf.length; i += 2) {
+      swapped[i] = buf[i + 1] as number;
+      swapped[i + 1] = buf[i] as number;
+    }
+    if (containsKeyMaterialInner(swapped.toString('utf16le'), 1)) return true;
+  }
+  return false;
 }
 export function containsKeyMaterialBase64(b64: string): boolean {
   const clean = b64.replace(/\s+/g, '');
@@ -398,6 +473,22 @@ export async function ensureRepo(
       return data.html_url;
     } catch (createErr) {
       const createStatus = errorStatus(createErr);
+      // Pass3 C10-L7: concurrent ensureRepo creates race to 422
+      // (already exists) — re-read and use the winner's repo.
+      if (createStatus === 422) {
+        try {
+          const { data } = await apiCall(() => octokit.rest.repos.get({ owner, repo }));
+          if (isPrivate !== undefined && typeof data.private === 'boolean' && data.private !== isPrivate) {
+            throw new Error(
+              `Repo ${owner}/${repo} already exists as ${data.private ? 'private' : 'public'} but this deploy asked for ${isPrivate ? 'private' : 'public'} — pick a different repo name or match the existing visibility.`,
+            );
+          }
+          return data.html_url;
+        } catch (getErr) {
+          if (getErr instanceof Error && /already exists as/.test(getErr.message)) throw getErr;
+          throw createErr;
+        }
+      }
       if (createStatus === 403 || createStatus === 404) {
         // L-R2-5: word this neutrally — a 403 here is at least as likely
         // to be a PAT/OAuth token without `repo` scope as a GitHub App
@@ -457,19 +548,24 @@ export async function pushFilesToGitHub(opts: {
   // file the user asked to push.
   const byPath = new Map<string, PushFileInput>();
   const skipped: string[] = [];
+  // Pass3 C10-L7: de-duplicate BEFORE the content scan — a skipped
+  // secret entry for a path whose clean twin was already queued
+  // used to report skipped AND push the file.
   for (const f of opts.files) {
     const clean = sanitizeRepoPath(f.repoPath);
     if (!clean) {
       skipped.push(f.repoPath);
       continue;
     }
+    byPath.set(clean, { ...f, repoPath: clean });
+  }
+  for (const [clean, f] of [...byPath.entries()]) {
     // Pass1 A10-M2: content scan for inline text (lazy files are
     // scanned at upload time below).
     if (f.content !== undefined && (f.isBinary ? containsKeyMaterialBase64(f.content) : containsKeyMaterial(f.content))) {
       skipped.push(`${clean} (contains key material)`);
-      continue;
+      byPath.delete(clean);
     }
-    byPath.set(clean, { ...f, repoPath: clean });
   }
   const files = [...byPath.values()];
   if (!files.length) throw new Error('All file paths were blocked by the safety guard (secrets/keys/.env/.git paths are never pushed).');
@@ -480,6 +576,11 @@ export async function pushFilesToGitHub(opts: {
     throw new Error(githubRefRefusal('placeholder-owner', repo, branch) as string);
   }
 
+  // Pass3 C10-M4: commit message / repo description are published
+  // text — key-scan them like file content.
+  if (containsKeyMaterial(opts.message) || (opts.description && containsKeyMaterial(opts.description))) {
+    throw new Error('Refusing GitHub push: the commit message/description contains key material.');
+  }
   const token = await resolveGitHubToken(opts.token, opts.pairingId ?? null);
   const Octokit = await loadOctokit();
   const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
@@ -492,10 +593,16 @@ export async function pushFilesToGitHub(opts: {
     const envList = (process.env.GITHUB_MCP_ALLOWED_REPOS || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
     let allowed = envList;
     if (opts.googleSub) {
-      try {
-        const { resolveGitHubAllowedRepos } = await import('../mcp/servers/github.ts');
-        allowed = await resolveGitHubAllowedRepos(opts.googleSub);
-      } catch { allowed = envList; }
+      // Pass3 C10-M1: an unreadable per-user allowlist doc must
+      // FAIL CLOSED — the old resolver returned [] on error and
+      // the direct path read empty as "not configured", silently
+      // dropping a configured env+per-user list.
+      const { resolveGitHubAllowedReposStrict } = await import('../mcp/servers/github.ts');
+      const resolved = await resolveGitHubAllowedReposStrict(opts.googleSub);
+      if (resolved === null) {
+        throw new Error('Refusing GitHub push: the GitHub allow-list could not be read, so the push fails closed. Retry in a moment.');
+      }
+      allowed = resolved;
     }
     if (allowed.length > 0 && !allowed.includes(`${owner}/${repo}`.toLowerCase())) {
       throw new Error(`Refusing GitHub push to ${owner}/${repo}: it is not in the GitHub allow-list. Add it in Keys → MCP Servers (GitHub) or GITHUB_MCP_ALLOWED_REPOS.`);
@@ -565,8 +672,15 @@ export async function pushFilesToGitHub(opts: {
   // Blobs. RAM S08: lazy files (sourcePath, no content) are read one
   // at a time here — at most one <=1 MB buffer (+ its base64 form) is
   // live per push, however large the collected project is.
-  const tree: Array<{ path: string; mode: '100644'; type: 'blob'; sha: string }> = [];
+  const tree: Array<{ path: string; mode: '100644' | '100755'; type: 'blob'; sha: string }> = [];
+  // Pass3 C10-L7: overall push deadline + actual-byte accounting
+  // (declared sizeBytes was trusted and never rechecked at read).
+  const pushDeadline = Date.now() + 10 * 60_000;
+  let actualTotalBytes = 0;
   for (const f of files) {
+    if (Date.now() > pushDeadline) {
+      throw new Error('GitHub push exceeded its 10-minute deadline — split the push or retry.');
+    }
     let content = f.content;
     let isBinary = f.isBinary;
     if (content === undefined) {
@@ -579,7 +693,7 @@ export async function pushFilesToGitHub(opts: {
       // it symlink-safe and capped (readLazyUploadFile); skip and
       // report it like every other drop instead of buffering it
       // whole, following the link, or failing the whole deploy.
-      const lazy = await readLazyUploadFile(f.sourcePath);
+      const lazy = await readLazyUploadFile(f.sourcePath, f.sourceRoot);
       if (!('buf' in lazy)) {
         skipped.push(`${f.repoPath} ${lazy.skipSuffix}`);
         continue;
@@ -596,6 +710,12 @@ export async function pushFilesToGitHub(opts: {
     }
     const blobContent = content;
     const blobBinary = isBinary;
+    actualTotalBytes += blobBinary
+      ? Buffer.byteLength(blobContent, 'base64')
+      : Buffer.byteLength(blobContent, 'utf-8');
+    if (actualTotalBytes > COLLECT_MAX_TOTAL_BYTES) {
+      throw new Error('Push is over the 32 MB total cap (actual bytes at upload).');
+    }
     const { data: blob } = await apiCall(() =>
       octokit.rest.git.createBlob({
         owner,
@@ -604,7 +724,7 @@ export async function pushFilesToGitHub(opts: {
         encoding: blobBinary ? 'base64' : 'utf-8',
       }),
     );
-    tree.push({ path: f.repoPath, mode: '100644', type: 'blob', sha: blob.sha });
+    tree.push({ path: f.repoPath, mode: f.mode ?? '100644', type: 'blob', sha: blob.sha });
   }
   if (!tree.length) throw new Error('No files could be read for the push — every collected file was skipped (see the deploy log).');
 
@@ -686,10 +806,18 @@ export async function collectProjectDir(dir: string): Promise<{ files: PushFileI
       capHitAt = rel;
     }
   }
+  const realRoot = canonicalizePath(dir);
   async function walk(current: string, rel: string) {
     if (capHit) return;
     if (files.length >= 500) {
       noteCapHit(rel);
+      return;
+    }
+    // Pass3 C10-M6: a parent swapped for a symlink mid-walk must
+    // not let readdir descend outside the project.
+    const realCurrent = canonicalizePath(current);
+    if (realCurrent !== realRoot && !realCurrent.startsWith(realRoot + path.sep)) {
+      skipped.push(`${rel || '.'} (symlink skipped)`);
       return;
     }
     let entries;
@@ -741,8 +869,12 @@ export async function collectProjectDir(dir: string): Promise<{ files: PushFileI
         }
         // Stat BEFORE any read: an oversize file is never buffered.
         let size: number;
+        let fileMode: '100644' | '100755' = '100644';
         try {
-          size = (await fs.stat(abs)).size;
+          const st = await fs.stat(abs);
+          size = st.size;
+          // Pass3 C10-L9: preserve the executable bit.
+          if ((st.mode & 0o111) !== 0) fileMode = '100755';
         } catch {
           skipped.push(`${relPath} (unreadable)`);
           sizeSkippedPaths.add(relPath);
@@ -764,6 +896,18 @@ export async function collectProjectDir(dir: string): Promise<{ files: PushFileI
             }
           } catch { /* unreadable handled by stat path above */ }
         }
+        // Pass3 C10-L9: key-material files are detected at collect
+        // (one bounded buffer at a time) so they neither consume
+        // the deploy budget nor reach the upload scan as surprises.
+        // Binary-extension files keep the upload-time scan only.
+        const ext = entry.name.split('.').pop()?.toLowerCase() || '';
+        if (!BINARY_EXTENSIONS.has(ext)) {
+          const probe = await readLazyUploadFile(abs, dir);
+          if ('buf' in probe && containsKeyMaterialBytes(probe.buf)) {
+            skipped.push(`${relPath} (contains key material)`);
+            continue;
+          }
+        }
         if (totalBytes + size > COLLECT_MAX_TOTAL_BYTES) {
           skipped.push(`${relPath} (over ${String(COLLECT_MAX_TOTAL_BYTES / (1024 * 1024))} MB deploy budget)`);
           sizeSkippedPaths.add(relPath);
@@ -772,7 +916,7 @@ export async function collectProjectDir(dir: string): Promise<{ files: PushFileI
         totalBytes += size;
         // Lazy: path + size only. Binary sniffing happens at upload
         // time on the one buffer read there.
-        files.push({ repoPath: relPath, sourcePath: abs, sizeBytes: size });
+        files.push({ repoPath: relPath, sourcePath: abs, sizeBytes: size, sourceRoot: dir, mode: fileMode });
       }
     }
   }

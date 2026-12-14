@@ -1255,7 +1255,24 @@ function gitDiffSectionPaths(header: string): string[] | null {
     const paths = [a, b].filter((p): p is string => p !== null);
     return paths.length > 0 ? paths : null;
   }
-  const cc = header.match(/^diff --cc\s+(\S+)\s*$/);
+  // Pass3 C05-L1: spaced paths — git quotes them C-style
+  // (diff --git "a/my file" "b/my file") or, with core.quotePath
+  // off, leaves them bare (diff --git a/my file b/my file).
+  // Parse both; anything unparseable still fails closed (null).
+  const quoted = header.match(/^diff --git\s+("(?:[^"\\]|\\.)*")\s+("(?:[^"\\]|\\.)*")\s*$/);
+  if (quoted) {
+    const a = strip(unquote(quoted[1]));
+    const b = strip(unquote(quoted[2]));
+    const paths = [a, b].filter((p): p is string => p !== null);
+    return paths.length > 0 ? paths : null;
+  }
+  const spaced = header.match(/^diff --git\s+a\/(.+)\s+b\/(.+)$/);
+  if (spaced && spaced[1] === spaced[2]) {
+    // Same path both sides (ordinary modify): unambiguous split.
+    const p = strip(`a/${spaced[1]}`);
+    return p === null ? null : [p];
+  }
+  const cc = header.match(/^diff --cc\s+(.+)$/);
   if (cc) {
     const p = unquote(cc[1]);
     return p === '' ? null : [p];

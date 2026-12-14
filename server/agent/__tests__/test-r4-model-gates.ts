@@ -300,8 +300,15 @@ await check('F4 selfFetchHeaders attaches nothing for a model-supplied URL', () 
   assert.deepEqual(headers, {}, `model-supplied fetch must carry no auth, got ${JSON.stringify(headers)}`);
 });
 await check('F4 selfFetchHeaders still attaches the token for server-constructed self-fetches', () => {
-  const headers = selfFetchHeaders('https://example.com/projects/x/index.html', { origin: 'https://example.com' }, false);
-  assert.ok(typeof headers.Authorization === 'string' && headers.Authorization.startsWith('Bearer '), 'server-constructed self-fetch must keep its token');
+  // Pass3 C17-M2: own origin is the env origin, not ctx.origin.
+  const prevSite = process.env.SITE_URL;
+  process.env.SITE_URL = 'https://example.com';
+  try {
+    const headers = selfFetchHeaders('https://example.com/projects/x/index.html', { origin: 'https://example.com' }, false);
+    assert.ok(typeof headers.Authorization === 'string' && headers.Authorization.startsWith('Bearer '), 'server-constructed self-fetch must keep its token');
+  } finally {
+    if (prevSite === undefined) delete process.env.SITE_URL; else process.env.SITE_URL = prevSite;
+  }
 });
 await check('F4 model webFetch of a loopback /api URL is refused, no data', async () => {
   const r = await toolB('webFetch', { url: 'http://127.0.0.1:3000/api/chats' });
@@ -316,7 +323,8 @@ await check('F5 verifyPreviewTargetRefusal unit matrix', () => {
   assert.equal(verifyPreviewTargetRefusal('/projects/session_b/index.html'), null);
   assert.equal(verifyPreviewTargetRefusal('projects/session_b/index.html'), null);
   assert.equal(verifyPreviewTargetRefusal('http://127.0.0.1:3000/projects/session_b/index.html'), null);
-  assert.equal(verifyPreviewTargetRefusal('http://localhost:8787/projects/session_b/index.html'), null);
+  // Pass3 C17-M2: loopback preview only on this server's port.
+  assert.ok(verifyPreviewTargetRefusal('http://localhost:8787/projects/session_b/index.html'));
   assert.ok((verifyPreviewTargetRefusal('/api/chats') || '').includes('/projects/'), 'relative /api path must be refused');
   assert.ok((verifyPreviewTargetRefusal('http://169.254.169.254/projects/x/index.html') || '').length > 0, 'metadata host must be refused');
   assert.ok((verifyPreviewTargetRefusal('https://evil.example.com/projects/x/index.html') || '').length > 0, 'foreign host must be refused');

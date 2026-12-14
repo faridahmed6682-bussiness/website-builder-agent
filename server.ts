@@ -12,7 +12,7 @@ import { pathToFileURL } from 'url';
 import dotenv from 'dotenv';
 import { loadOctokit } from './server/agent/lazyDeps.ts';
 import { checkServerAuthToken, getServerAuthToken, setServerAuthCookie, clearServerAuthCookie, resolvePairingId, isOwnerRequest, requestIsHttps, setPairingIdCookie, clearPairingIdCookie, SERVER_AUTH_REQUIRED_CODE } from './server/auth.ts';
-import { scrubKeyMaterial, installConsoleScrub, scrubbedErrorText } from './server/agent/keyScrub.ts';
+import { scrubKeyMaterial, installConsoleScrub, scrubbedErrorText, KEY_MATERIAL_RE } from './server/agent/keyScrub.ts';
 import { formatMemoryUsage, heapLimitsSummary, startMemorySampler } from './server/agent/memoryInstrumentation.ts';
 import {
   executeServerTool,
@@ -6447,7 +6447,10 @@ export async function startServer() {
       const clientToken = strVal(body.token);
       const bodyRepoName = strVal(body.repoName);
       const bodyRepo = strVal(body.repo);
-      const isPrivate = Boolean(body.isPrivate);
+      // Pass3 C10-L6: default PRIVATE; only an explicit false
+      // (boolean or string) creates a public repo — Boolean('false')
+      // used to mean private and Boolean(undefined) public.
+      const isPrivate = !(body.isPrivate === false || body.isPrivate === 'false');
       const bodyCommitMessage = strVal(body.commitMessage);
       const bodyMessage = strVal(body.message);
       // R4-F2: resolve through getGitHubToken — the GITHUB_TOKEN env
@@ -6498,7 +6501,7 @@ export async function startServer() {
       // interpolated user.name / user.email / commitMessage / the token
       // remote URL into shell strings (only quotes escaped), so $(...) /
       // backticks in any of them executed as shell.
-      await execFilePromise('git', ['config', '--global', '--add', 'safe.directory', '*'], { cwd: process.cwd(), timeout: 60_000, env: gitHardenedEnv() }).catch(() => {});
+      await execFilePromise('git', ['config', '--global', '--add', 'safe.directory', process.cwd()], { cwd: process.cwd(), timeout: 60_000, env: gitHardenedEnv() }).catch(() => {}); // Pass3 C10-L6: scoped, not '*'
       try {
         await execFilePromise('git', ['init', '-b', 'main'], { cwd: process.cwd(), timeout: 60_000, env: gitHardenedEnv() });
       } catch {
@@ -6528,6 +6531,27 @@ export async function startServer() {
       if (stagedSecret.length > 0) {
         await execFilePromise('git', ['reset', '-q', '--', ...stagedSecret], { cwd: process.cwd(), timeout: 60_000, env: gitHardenedEnv() }).catch(() => {});
         return res.status(400).json({ error: `Refusing to sync: these files hold key material and were unstaged: ${stagedSecret.join(', ')}` });
+      }
+      // Pass3 C10-L6: content key-scan of staged files (names were
+      // checked; a key inside an innocently-named file was not).
+      {
+        const keyRe = new RegExp(KEY_MATERIAL_RE.source, 'i');
+        const stagedFiles = cached.split('\0').filter(Boolean);
+        const offenders: string[] = [];
+        for (const f of stagedFiles.slice(0, 2000)) {
+          try {
+            const abs = path.resolve(process.cwd(), f);
+            if (!abs.startsWith(process.cwd() + path.sep)) continue;
+            const st = await fs.stat(abs).catch(() => null);
+            if (!st || !st.isFile() || st.size > 1024 * 1024) continue;
+            const text = await fs.readFile(abs, 'utf-8').catch(() => '');
+            if (text && keyRe.test(text)) offenders.push(f);
+          } catch { /* unreadable staged file: name check already ran */ }
+        }
+        if (offenders.length > 0) {
+          await execFilePromise('git', ['reset', '-q', '--', ...offenders], { cwd: process.cwd(), timeout: 60_000, env: gitHardenedEnv() }).catch(() => {});
+          return res.status(400).json({ error: `Refusing to sync: these staged files contain key material and were unstaged: ${offenders.join(', ')}` });
+        }
       }
       // B10-M5: only "nothing to commit" is benign; hook/signing/
       // lock failures must not force-push old HEAD as success.
@@ -6949,9 +6973,23 @@ service cloud.firestore {
       // strand the user with code and state both spent. A consume
       // race loser revokes its exchanged token instead of dropping
       // a live credential on the floor.
-      const meta = await storeGitHubToken(token, 'oauth', bound.pairingId);
+      let meta;
+      try {
+        meta = await storeGitHubToken(token, 'oauth', bound.pairingId);
+      } catch (storeErr: unknown) {
+        // Pass3 C10-L2: a store failure must not strand a live
+        // exchanged token — revoke it before reporting.
+        await revokeOAuthToken(token).catch(() => undefined);
+        throw storeErr;
+      }
       const consumed = await consumeOAuthStateOwner(state);
       if (!consumed.ok) {
+        // Pass3 C10-L2: delete the just-stored slot if it holds
+        // THIS token (consume race loser), then revoke.
+        const current = await getGitHubToken(bound.pairingId).catch(() => null);
+        if (current && current.token === token) {
+          await deleteStoredGitHubToken(bound.pairingId).catch(() => undefined);
+        }
         await revokeOAuthToken(token).catch(() => undefined);
         redirect('error=invalid_state');
         return;

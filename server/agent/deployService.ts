@@ -13,6 +13,7 @@
 import fs from 'fs/promises';
 import { readCappedBodyText } from './cappedBody.ts';
 import { scrubKeyMaterial } from './keyScrub.ts';
+import { fetchAllowlisted } from './ssrfFetch.ts';
 import fsSync from 'fs';
 import path from 'path';
 import crypto from 'node:crypto';
@@ -614,6 +615,7 @@ export async function pollRenderDeploy(
     try {
       const res = await fetch(`https://api.render.com/v1/services/${encodeURIComponent(serviceId)}/deploys/${encodeURIComponent(deployId)}`, {
         headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+        redirect: 'error', // Pass3 C17-L4
         signal: AbortSignal.timeout(30_000),
       });
       if (!res.ok) {
@@ -660,6 +662,7 @@ export async function fetchRenderServiceUrl(serviceId: string, apiKey: string): 
   try {
     const res = await fetch(`https://api.render.com/v1/services/${encodeURIComponent(serviceId)}`, {
       headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+      redirect: 'error', // Pass3 C17-L4
       signal: AbortSignal.timeout(30_000),
     });
     if (!res.ok) return null;
@@ -2060,7 +2063,7 @@ export function startDeploy(opts: {
           } else {
             let probeStatus: number | null = null;
             try {
-              const probe = await globalThis.fetch(url, { signal: AbortSignal.timeout(10000) });
+              const probe = await fetchAllowlisted(url, { signal: AbortSignal.timeout(10000), allowedPorts: [80, 443] }); // Pass3 C17-L5
               probeStatus = probe.status;
               void probe.body?.cancel().catch(() => undefined); // B17-L3
             } catch {

@@ -203,6 +203,7 @@ export async function callProvider(
   }
   return fetch(endpoint, {
     method: 'POST',
+    redirect: 'error', // Pass3 C17-L4: credentialed provider leg
     headers,
     body: bodyJson,
     // ERR-L2: combine the caller's abort with the per-call timeout

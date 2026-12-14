@@ -33,7 +33,7 @@ import { atomicWriteFile } from "./atomicFile.ts";
 // preciseEdit/nexusTools/server.ts can use it without a cycle;
 // re-exported here for existing callers and tests.
 export { scrubbedChildEnv, installChildEnv, gitHardenedEnv };
-import { fetchAllowlisted, isSsrfRefusal, isPrivateOrReservedIp, jinaReaderUrl, stripUrlCredentials } from "./ssrfFetch.ts";
+import { fetchAllowlisted, isSsrfRefusal, isPrivateOrReservedIp, jinaReaderUrl, stripUrlCredentials, redactUrlForLog } from "./ssrfFetch.ts";
 import { wrapUntrustedWebContent } from "./untrustedContent.ts";
 import { spendWebToolBudget, WEB_TOOL_TURN_CAPS, type WebToolBudget } from "./webToolBudget.ts";
 export { spendWebToolBudget, WEB_TOOL_TURN_CAPS, type WebToolBudget };
@@ -397,9 +397,16 @@ async function withScanChildSlot<T>(fn: () => Promise<T>): Promise<T> {
     return await fn();
   } finally {
     noteScanChildFinished();
-    const next = scanChildWaiters.shift();
-    if (next && scanChildActive <= Math.min(SCAN_CHILD_MAX_CONCURRENT, scanChildCapForBudget())) next();
-    else { scanChildActive -= 1; if (next) scanChildWaiters.unshift(next); }
+    // Pass3 C05-L3: wake waiters while capacity allows. The old
+    // release re-queued the head waiter when the dynamic cap had
+    // shrunk, and once active hit 0 nothing ever woke it again —
+    // scans stalled the full 30 s wait timeout with free capacity.
+    scanChildActive -= 1;
+    const capNow = Math.min(SCAN_CHILD_MAX_CONCURRENT, scanChildCapForBudget());
+    while (scanChildWaiters.length > 0 && scanChildActive < capNow) {
+      scanChildActive += 1;
+      (scanChildWaiters.shift() as () => void)();
+    }
   }
 }
 
@@ -807,6 +814,12 @@ export function manageBackgroundTask(action: 'list' | 'status' | 'kill' | 'send_
   if (!task.process || !task.process.stdin || task.status !== 'running') {
     return { error: `Task ${taskId} is not running or does not accept stdin` };
   }
+  // Pass3 C05-M2: stdin was never EOF — a daemon reading stdin to
+  // EOF hung until the runtime kill. An EOT-only input closes it.
+  if ((input || '') === '\u0004') {
+    try { task.process.stdin.end(); } catch { /* already closed */ }
+    return { success: true, id: task.id, message: 'Stdin closed (EOF sent to running task)' };
+  }
   try {
     task.process.stdin.write((input || '') + '\n', (err) => {
       if (err) appendTaskOutput(task, `\n[stdin write failed: ${err.message}]`);
@@ -937,7 +950,7 @@ const manageTaskTool: FunctionDeclaration = {
     properties: {
       Action: { type: Type.STRING, enum: ["list", "status", "kill", "send_input"], description: "Action to perform on background tasks." },
       TaskId: { type: Type.STRING, description: "The task ID to manage (required for status, kill, send_input)." },
-      Input: { type: Type.STRING, description: "Input text to send to stdin (for send_input)." },
+      Input: { type: Type.STRING, description: "Input text to send to stdin (for send_input). Send a single EOT character (\\u0004) to close stdin (EOF)." },
     },
     required: ["Action"],
   },
@@ -2060,13 +2073,13 @@ export function selectTurnTools(
 const RUN_COMMAND_BLOCKED: Array<{ re: RegExp; why: string }> = [
   { re: /\brm\b[^|;&]*(\s-[a-z]*r|--recursive)/i, why: 'recursive delete (rm -r / rm -rf) is not allowed — delete files with the delete_file tool' },
   { re: /\bsudo\b/i, why: 'sudo is not allowed' },
-  { re: /\|\s*(sh|bash|zsh|dash|node|nodejs|python[0-9]?|perl|ruby|php)\b/i, why: 'piping output into a shell or interpreter is not allowed' },
+  { re: /\|\s*(sh|bash|zsh|dash|node|nodejs|python[0-9.]*|perl|ruby|php|tsx|ts-node|vite-node|bun|deno|lua|Rscript|julia|groovy|osascript)\b/i, why: 'piping output into a shell or interpreter is not allowed' },
   { re: /\b(curl|wget)\b[^|;&]*\|\s*(sh|bash)\b/i, why: 'piping a download into a shell is not allowed' },
   { re: /\beval\b/i, why: 'eval is not allowed' },
   { re: /\bprintenv\b/i, why: 'printing the environment would leak server secrets' },
   { re: /(^|[;&|]\s*)env(\s|$|;)/i, why: 'the env command would leak server secrets' },
   { re: /\.secrets\.json|router-keys\.json|\.server-auth-token|github-token.*\.enc\.json/i, why: 'reading server key/token stores is not allowed' },
-  { re: /(^|[\s"'])\.env\b/i, why: 'reading .env files is not allowed' },
+  { re: /(^|[\s"'=@])\.env\b/i, why: 'reading .env files is not allowed' },
   { re: /\.pem\b/i, why: 'reading private keys is not allowed' },
   { re: /\.ssh\//i, why: 'reading SSH keys is not allowed' },
   { re: /\b(nc|ncat|netcat|socat)\b/i, why: 'raw socket tools (nc / socat) are not allowed in run_command' },
@@ -2084,6 +2097,22 @@ const RUN_COMMAND_BLOCKED: Array<{ re: RegExp; why: string }> = [
   { re: /(^|[|;&]\s*)xargs\b/i, why: 'xargs runs a command over piped input the guard cannot scan and is not allowed' },
   { re: /\btar\b[^|;&]*(--to-command|--checkpoint-action\s*=\s*exec|-I\s|--use-compress-program)/i, why: 'tar command-execution flags are not allowed' },
   { re: /\bsed\b[^|;&]*(\s-e\s*['"]?e\s|['"]e\s+\S|\/e['"\s]|s(.)[^\s]*\2[^\s]*\2[a-z]*e\b)/i, why: 'sed e command executes shell commands and is not allowed' },
+  // Pass3 C05-H3: address-prefixed sed e/w (sed -n '1e id', '1wfile',
+  // '$e ...', '/re/w file') — the patterns above only saw a bare e.
+  { re: /\bsed\b[^|;&]*(?:\s-e\s*['"]?|\s['"])(?:\d+|\$|\/[^/'"]*\/)?\s*[ew](?:\s|\S)/i, why: 'sed e/w commands execute shell commands / write files and are not allowed' },
+  // Pass3 C05-M1: other package managers / runners fetch and execute
+  // registry code with lifecycle scripts, same class as npm install.
+  { re: /\b(pip3?|pipx)\s+(install|run)\b|\bpython[0-9.]*\s+-m\s+pip\b/i, why: 'pip installs run package code as the server user and are not allowed in run_command' },
+  { re: /\bgem\s+install\b|\bcargo\s+install\b|\bgo\s+install\b|\bcomposer\s+(require|install)\b|\bdotnet\s+tool\s+install\b/i, why: 'package-manager installs run registry code as the server user and are not allowed in run_command' },
+  { re: /\b(yarn\s+(dlx|exec)|pnpm\s+exec|bunx|uvx|uv\s+tool\s+(run|install)|poetry\s+add|corepack\s+(prepare|enable|use))\b/i, why: 'package runners download and execute registry code as the server user and are not allowed in run_command' },
+  { re: /\bdeno\s+run\b[^|;&]*(https?:\/\/|\s-A\b|--allow-all)/i, why: 'deno run of a URL / with --allow-all executes remote code with full access and is not allowed in run_command' },
+  // Pass3 C05-M2: session escapes leave the process group the daemon /
+  // foreground kill can reap — orphans accumulate past every cap.
+  { re: /(^|[|;&]\s*)(setsid|nohup|disown)\b/i, why: 'setsid/nohup/disown escape process-group cleanup and are not allowed in run_command — use the background-task tools instead' },
+  // Pass3 C05-H4: a curl config / wget URL-list file carries the
+  // loopback URL (and upload-file) past the command scan.
+  { re: /\bcurl\b[^|;&]*(\s-K(\s|\S)|--config(\s|=))/, why: 'curl -K/--config reads options (URLs, upload files) from a file the guard cannot scan and is not allowed' },
+  { re: /\bwget\b[^|;&]*(\s-i(\s|\S)|--input-file(\s|=))/, why: 'wget -i/--input-file reads URLs from a file the guard cannot scan and is not allowed' },
 ];
 
 /** R3 S01 H-1: split a command into shell words, honouring single/double
@@ -2142,6 +2171,82 @@ function indexOfNextShellOperator(s: string, from: number): number {
   return s.length;
 }
 
+/** Pass3 C05-H1: de-spell quote-concatenated / backslash-escaped
+ * command heads (py''thon3, pyt\hon3, g''it, np''x, cu''rl, 'git')
+ * WITHOUT destroying quoted payload structure — the sub-scans
+ * (inline payloads, git, npx, loopback) need the quotes around
+ * `node -e "<code>"` intact, so the blunt strip-all-quotes
+ * normalization cannot feed them. A quoted run is spliced into the
+ * surrounding word only when it is empty or touches a word
+ * character on either side (concatenation); a standalone quoted
+ * argument keeps its quotes. Backslash escapes outside quotes are
+ * resolved except before shell-special characters (an escaped
+ * operator/space is a literal argument character, not syntax). */
+function normalizeShellHeads(cmd: string): string {
+  let out = '';
+  let i = 0;
+  while (i < cmd.length) {
+    const ch = cmd[i] as string;
+    if (ch === "'" || ch === '"') {
+      const close = cmd.indexOf(ch, i + 1);
+      if (close < 0) { out += cmd.slice(i); break; }
+      const content = cmd.slice(i + 1, close);
+      const prev = out[out.length - 1] || '';
+      const next = cmd[close + 1] || '';
+      const wordy = /[A-Za-z0-9_./-]/;
+      if (content === '' || wordy.test(prev) || wordy.test(next)) {
+        out += content;
+      } else {
+        out += cmd.slice(i, close + 1);
+      }
+      i = close + 1;
+    } else if (ch === '\\' && i + 1 < cmd.length) {
+      const next = cmd[i + 1] as string;
+      if (/[\s|;&<>()$`"'\\]/.test(next)) out += ch + next;
+      else out += next;
+      i += 2;
+    } else {
+      out += ch;
+      i += 1;
+    }
+  }
+  return out;
+}
+
+/** Split a command into pipeline segments on unquoted operators. */
+/** Remove heredoc bodies (data lines between <<EOF and the EOF
+ * terminator) so path/redirect scans do not treat script DATA as
+ * command tokens (python3 script.py <<EOF\ndata\nEOF). The
+ * command line itself and anything after the terminator stay. */
+function stripHeredocBodies(cmd: string): string {
+  if (!cmd.includes('<<')) return cmd;
+  const lines = cmd.split('\n');
+  const out: string[] = [];
+  let delim: string | null = null;
+  for (const line of lines) {
+    if (delim !== null) {
+      if (line.trim() === delim) { delim = null; out.push(line); }
+      continue;
+    }
+    out.push(line);
+    const m = line.match(/<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?/);
+    if (m && !line.includes('<<<')) delim = m[1] as string;
+  }
+  return out.join('\n');
+}
+
+function shellSegments(cmd: string): string[] {
+  const segs: string[] = [];
+  let start = 0;
+  for (;;) {
+    const end = indexOfNextShellOperator(cmd, start);
+    segs.push(cmd.slice(start, end));
+    if (end >= cmd.length) break;
+    start = end + 1;
+  }
+  return segs;
+}
+
 interface InlinePayload {
   kind: 'code' | 'shell';
   payload: string;
@@ -2166,7 +2271,10 @@ function extractInlinePayloads(cmd: string): InlinePayload[] {
     { re: /\bdeno\b/g, flags: ['eval'], kind: 'code' },
     // B05-M1: interpreters the scan used to miss entirely.
     { re: /\b(?:lua|Rscript|julia|groovy|osascript)\b/g, flags: ['-e'], kind: 'code', attachedRe: /^-[a-z]*e(.*)$/ },
-    { re: /\b(?:awk|gawk|mawk|nawk)\b/g, flags: [], kind: 'code', programArg: true },
+    // Pass3 C05-H3: tsx is on the npx allowlist but had no payload
+    // spec, so `npx tsx -e "<computed fs read>"` was never scanned.
+    { re: /\b(?:tsx|ts-node|vite-node)\b/g, flags: ['-e', '--eval'], kind: 'code', attachedRe: /^-[a-z]*e(.*)$/ },
+    { re: /\b(?:awk|gawk|mawk|nawk)\b/g, flags: ['-e', '--source'], kind: 'code', programArg: true },
     { re: /\b(?:sh|bash|zsh|dash)\b/g, flags: ['-c'], kind: 'shell' },
   ];
   for (const spec of specs) {
@@ -2179,6 +2287,9 @@ function extractInlinePayloads(cmd: string): InlinePayload[] {
       const spans = shellWordSpans(tail);
       for (let i = 0; i < spans.length; i++) {
         const w = spans[i].word;
+        // awk -v name=value / -F sep: the next word is a flag
+        // argument, not the program (Pass3 C05-H3).
+        if (spec.programArg && (w === '-v' || w === '-F' || w === '--assign' || w === '--field-separator')) { i += 1; continue; }
         if (w === '--eval' || w.startsWith('--eval=')) {
           found.push({ kind: spec.kind, payload: w.startsWith('--eval=') ? w.slice('--eval='.length) : (spans.at(i + 1)?.word ?? ''), interpreter: m[0] });
           break;
@@ -2249,11 +2360,29 @@ const INLINE_PAYLOAD_DANGEROUS: Array<{ re: RegExp; why: string }> = [
   { re: /\bFunction\s*\(/, why: 'Function() code construction inside inline code' },
   { re: /\bvm\s*\./, why: 'vm module use inside inline code' },
   { re: /\b(getline|system|popen|os\.execute|io\.popen|read\.lines|file\.open|loadstring|load)\b/, why: 'filesystem/process access inside inline code' },
+  // Pass3 C05-H3 payload-construction escapes: dynamic import /
+  // member access that never spells a listed module or method.
+  { re: /\b(importlib|import_module|listdir|scandir|_load|__loader__|__builtins__|__class__|__subclasses__|createRequire|mainModule)\b/, why: 'dynamic module/member loading inside inline code' },
+  { re: /\bmodule\s*\./, why: 'module object access inside inline code' },
+  { re: /\[\s*['"][A-Za-z]*(?:read|write|exec|spawn|open|load|File|Sync)/, why: 'computed member access to a filesystem/process method inside inline code' },
+  { re: /(?:\bqx\s*[{(\/]|%x\s*[{(\[])/, why: 'shell command execution (qx/%x) inside inline code' },
+  { re: /\bio\s*\.\s*[a-zA-Z]/, why: 'filesystem access (io.*) inside inline code' },
+  { re: /\b(File|Files|Paths)\s*\(|\bPaths\s*\.\s*get\b/, why: 'path/file construction inside inline code' },
+  { re: /\b(readLines|read\.csv|read\.table|readline|readlines)\s*\(/, why: 'file reading inside inline code' },
+  { re: /\bread\s*\(/, why: 'file reading (read(...)) inside inline code' },
+  // awk: print/printf redirected to a (possibly computed) filename
+  // writes a file the path scan never sees.
+  { re: /\bprint(?:f)?\b[^;{}]*>>?\s*["'(A-Za-z_$]/, why: 'output redirection to a file inside inline code' },
 ];
 
 function inlinePayloadRefusal(payload: string, interpreter: string): string | null {
   if (!payload) return null;
-  if (payload.includes('$') || payload.includes('`')) {
+  // awk field references ($1, $NF, $x) are awk syntax, not shell
+  // expansion — refusing every $ broke ordinary awk programs.
+  const shellDollar = /^(awk|gawk|mawk|nawk)$/.test(interpreter)
+    ? payload.includes('$(') || payload.includes('${')
+    : payload.includes('$');
+  if (shellDollar || payload.includes('`')) {
     return `inline code for ${interpreter} is passed through a shell variable or substitution, so it cannot be scanned — pass the code literally`;
   }
   for (const d of INLINE_PAYLOAD_DANGEROUS) {
@@ -2278,12 +2407,15 @@ function loopbackUrlRefusal(cmd: string): string | null {
   while ((m = urlRe.exec(cmd)) !== null) {
     let u: URL;
     try { u = new URL(m[0]); } catch { continue; }
-    const host = (u.hostname || '').toLowerCase();
+    // Pass3 C05-H4: URL.hostname keeps the brackets on IPv6
+    // literals ([::1]), so net.isIP never matched and every IPv6
+    // loopback/private URL sailed through. Strip them first.
+    const host = (u.hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
     if (!host) continue;
     if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
       return `fetching loopback/local URLs (${host}) is not allowed in run_command`;
     }
-    if (net.isIP(host) && isPrivateOrReservedIp(host)) {
+    if (net.isIP(host) && (isPrivateOrReservedIp(host) || /^198\.(?:18|19)\./.test(host))) {
       return `fetching private/loopback/metadata URLs (${host}) is not allowed in run_command`;
     }
   }
@@ -2308,11 +2440,14 @@ function loopbackUrlRefusal(cmd: string): string | null {
         return `curl/wget flag ${w} can redirect the connection to a private host and is not allowed in run_command`;
       }
       if (w.startsWith('-')) continue;
-      const host = w.split(':')[0].replace(/^\[|\]$/g, '').toLowerCase();
+      // Bare IPv6 host with port: [::1]:3000/x — splitting on ':'
+      // first would leave just '[' (Pass3 C05-H4).
+      const bracketed = /^\[([^\]]+)\]/.exec(w);
+      const host = (bracketed ? (bracketed[1] as string) : (w.split(':')[0] as string)).toLowerCase();
       if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
         return `fetching loopback/local URLs (${host}) is not allowed in run_command`;
       }
-      if (net.isIP(host) && isPrivateOrReservedIp(host)) {
+      if (net.isIP(host) && (isPrivateOrReservedIp(host) || /^198\.(?:18|19)\./.test(host))) {
         return `fetching private/loopback/metadata URLs (${host}) is not allowed in run_command`;
       }
     }
@@ -2359,7 +2494,7 @@ function gitCommandRefusal(cmd: string): string | null {
       return `git ${sub} reads repository history/content outside your project and is not allowed in run_command — use the git_status / git_diff tools for your own project`;
     }
     if (sub === 'status' || sub === 'diff') {
-      if (!/(^|\s)--\s+\S/.test(` ${seg}`)) {
+      if (!/(^|\s)--(\s+\S|\.\/?(\s|$))/.test(` ${seg}`)) {
         return `git ${sub} without a pathspec shows the whole repository — scope it with \`-- <path inside your project>\` (e.g. \`git ${sub} -- .\`) or use the git_${sub} tool, which is already scoped to your project`;
       }
     }
@@ -2410,7 +2545,7 @@ function gitCommandRefusal(cmd: string): string | null {
 const NPX_ALLOWED_BINARIES = new Set(['tsc', 'vite', 'eslint', 'prettier', 'tsx', 'vitest']);
 
 function npxRefusal(cmd: string): string | null {
-  const re = /\b(npx|npm\s+exec)\b/g;
+  const re = /\b(npx|npm\s+(?:exec|x))\b/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(cmd)) !== null) {
     const segEnd = indexOfNextShellOperator(cmd, m.index + m[0].length);
@@ -2433,21 +2568,97 @@ export function blockedCommandReason(cmd: string, baseDir: string, ownerKey?: st
   // (da''ta, .e''nv) and backslash escapes (\/etc\/passwd) are how
   // the shell sees the word, so the blocklist must see it that way.
   const normalized = cmd.replace(/['"]/g, '').replace(/\\(.)/g, '$1');
+  // Pass3 C05-H1: head-de-spelled form for the sub-scans that need
+  // quote structure (py''thon3 -c "<code>" -> python3 -c "<code>").
+  const headNormalized = normalizeShellHeads(cmd);
   for (const b of RUN_COMMAND_BLOCKED) {
-    if (b.re.test(cmd) || b.re.test(normalized)) return b.why;
+    if (b.re.test(cmd) || b.re.test(normalized) || b.re.test(headNormalized)) return b.why;
   }
   // B05-H1: cd/pushd to an expansion or ~ escapes every later
   // relative token's confinement; popd's stack is untracked.
   if (/\b(cd|pushd)\s+(\$|~|-)/.test(normalized) || /\bpopd\b/.test(normalized)) {
     return 'cd/pushd to a shell expansion, ~ or - (and popd) is not allowed in run_command — paths must stay literal inside the working directory';
   }
-  // Bare $VAR/${VAR} as a whole argument (cat $SECRET) expands past
-  // the path scan. echo/printf of a var stays allowed.
-  for (const seg of normalized.split(/[|;&\n]+/)) {
-    const words = seg.trim().split(/\s+/).filter(Boolean);
-    if (!words.length || words[0] === 'echo' || words[0] === 'printf') continue;
-    for (const w of words.slice(1)) {
-      if (/^\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)$/.test(w)) {
+  // Pass3 C05-H2: ${...} transforms compute a value the literal
+  // scan cannot see (${y:1}, ${y%x}, ${!x}, ${x/a/b}, ${#x},
+  // ${x@Q}); ${IFS}/$IFS join words past every \s-anchored check
+  // (cat${IFS}.env). Only a plain ${VAR} and a safe-default
+  // ${VAR:-word} stay allowed.
+  if (/\$IFS\b/.test(cmd) || /\$\{\s*IFS\s*\}/.test(cmd)) {
+    return 'using $IFS/${IFS} to join words is not allowed in run_command — write the command with literal spaces';
+  }
+  for (const m of cmd.matchAll(/\$\{([^}]*)\}/g)) {
+    const inner = m[1] as string;
+    if (!/^[A-Za-z_][A-Za-z0-9_]*(?:(?::-|-)[A-Za-z0-9][A-Za-z0-9._-]*)?$/.test(inner)) {
+      return `parameter expansion \${${inner}} computes a value the guard cannot scan and is not allowed in run_command — write the literal value instead`;
+    }
+  }
+  // Process substitution <(...) / >(...) runs a command whose
+  // output becomes a path the scan cannot see.
+  if (/(^|[\s|;&])(?:\d*)[<>]\(/.test(cmd)) {
+    return 'process substitution (<(...) / >(...)) is not allowed in run_command';
+  }
+  // Segment-level head checks on the de-spelled form (quoted
+  // payloads stay intact, so a ';' inside node -e "..." does not
+  // split a segment).
+  for (const seg of shellSegments(headNormalized)) {
+    const words = shellWords(seg);
+    if (!words.length) continue;
+    // Skip leading VAR=value assignments to find the command head.
+    let headIdx = 0;
+    while (headIdx < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[headIdx] as string)) headIdx += 1;
+    const head = words[headIdx] || '';
+    const headBase = head.split('/').pop() || head;
+    // Pass3 C05-H1: expansion/glob in command-head position
+    // (x=git; $x log, g*t log) — the head itself is computed.
+    if (head.includes('$') || head.includes('`')) {
+      return `a shell expansion (${head}) as the command name is not allowed in run_command — write the literal command instead`;
+    }
+    if (/[*?[]/.test(head)) {
+      return `a glob (${head}) as the command name is not allowed in run_command — write the literal command instead`;
+    }
+    // Pass3 C05-H2: bare cd/pushd lands in $HOME; cd into a glob
+    // (cd da*; cd [d]ata) lands wherever the glob expands — later
+    // relative tokens are then resolved against the wrong dir.
+    if (headBase === 'cd' || headBase === 'pushd') {
+      const args = words.slice(headIdx + 1).filter((w) => w !== '--');
+      const target = args.find((w) => !w.startsWith('-'));
+      if (!target) {
+        return `bare ${headBase} (no argument) changes to the home directory and is not allowed in run_command — name a literal directory inside the working directory`;
+      }
+      if (/[*?[]/.test(target)) {
+        return `${headBase} into a glob (${target}) is not allowed in run_command — name the literal directory instead`;
+      }
+    }
+    // Pass3 C05-H3: interpreter program from stdin — heredoc
+    // (python3 <<'PY' ...), bare '-' / '-s', or '< file'. The
+    // program text is never payload-scanned in these shapes.
+    if (/^(node|nodejs|python[0-9.]*|perl|ruby|php|bun|deno|tsx|ts-node|vite-node|lua|Rscript|julia|groovy|osascript|sh|bash|zsh|dash)$/.test(headBase)) {
+      const args = words.slice(headIdx + 1);
+      // A script-file argument means stdin is the script's DATA
+      // (python3 script.py <<EOF), not its program — allowed. A
+      // positional AFTER a '<' redirect is the redirect target,
+      // not a script (python3 -s < script.py is stdin program).
+      let firstPositional: string | undefined;
+      for (const w of args) {
+        if (w.startsWith('<')) break;
+        if (!w.startsWith('-')) { firstPositional = w; break; }
+      }
+      const hasScript = firstPositional !== undefined && !/^(eval|run)$/.test(firstPositional);
+      if (seg.includes('<<') && !hasScript) {
+        return `feeding a program to ${headBase} via heredoc is not allowed in run_command — write the code to a file in the project and run that, or pass it with -e/-c`;
+      }
+      const stdinProgram = !hasScript && args.some((w) => w === '-' || w === '-s' || (w.startsWith('<') && !w.startsWith('<<')));
+      if (stdinProgram) {
+        return `feeding a program to ${headBase} via stdin is not allowed in run_command — write the code to a file in the project and run that, or pass it with -e/-c`;
+      }
+    }
+    // Bare $VAR/${VAR}/$1 as a whole argument (cat $SECRET,
+    // f(){ cat $1; }) expands past the path scan. echo/printf of
+    // a var stays allowed.
+    if (headBase === 'echo' || headBase === 'printf') continue;
+    for (const w of words.slice(headIdx + 1)) {
+      if (/^\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*])$/.test(w)) {
         return `a bare shell expansion (${w}) as an argument is not allowed in run_command — write the literal path instead`;
       }
     }
@@ -2484,32 +2695,33 @@ export function blockedCommandReason(cmd: string, baseDir: string, ownerKey?: st
   // (sh -c / bash -c) is refused outright: run_command already runs the
   // command in a shell, so the wrapper is never needed, and refusing it
   // removes a whole class of quote-parsing evasions from the guard.
-  for (const p of extractInlinePayloads(cmd)) {
+  for (const p of [...extractInlinePayloads(cmd), ...extractInlinePayloads(headNormalized)]) {
     if (p.kind === 'shell') {
       return `nested shells (${p.interpreter} -c) are not allowed in run_command — run_command already runs the command in a shell, so drop the wrapper`;
     }
     const bad = inlinePayloadRefusal(p.payload, p.interpreter);
     if (bad) return bad;
   }
-  const loopback = loopbackUrlRefusal(cmd);
+  const loopback = loopbackUrlRefusal(cmd) ?? loopbackUrlRefusal(headNormalized);
   if (loopback) return loopback;
-  const git = gitCommandRefusal(cmd);
+  const git = gitCommandRefusal(cmd) ?? gitCommandRefusal(headNormalized);
   if (git) return git;
-  const npx = npxRefusal(cmd);
+  const npx = npxRefusal(cmd) ?? npxRefusal(headNormalized);
   if (npx) return npx;
   // Redirects (>, >>) must stay inside the confined dir — a redirect to
   // an absolute path outside it could overwrite server files.
   // Pass1 A05-H3: scan EVERY redirect, not just the first — a benign
   // first redirect used to wave a second, escaping one through.
-  for (const redir of cmd.matchAll(/(?:^|[|;&\s])(?:\d*)>>?\s*("([^"]+)"|'([^']+)'|(\S+))/g)) {
+  const pathScanCmd = stripHeredocBodies(cmd);
+  for (const redir of pathScanCmd.matchAll(/(?:^|[|;&\s])(?:\d*)>>?\s*("([^"]+)"|'([^']+)'|(\S+))/g)) {
     const target = redir[2] || redir[3] || redir[4] || '';
     if (!target) continue;
     if (target.startsWith('~') || target.includes('$') || target.includes('{')) {
       return `redirect target ${target} uses a shell expansion and is not allowed in run_command`;
     }
-    const resolved = path.resolve(baseDir, target);
-    if (!isPathInside(baseDir, resolved)) return `redirect target ${target} is outside the working directory`;
-    const relTarget = path.relative(process.cwd(), resolved).replace(/\\/g, '/');
+    const resolved = canonicalizePath(path.resolve(baseDir, target));
+    if (!isPathInside(canonicalizePath(baseDir), resolved)) return `redirect target ${target} is outside the working directory`;
+    const relTarget = path.relative(canonicalizePath(process.cwd()), resolved).replace(/\\/g, '/');
     if (isSecretRelativePath(relTarget)) return `redirect target ${target} is a secret/server store and cannot be written through run_command`;
   }
   // R2 S01 H-1: path-like tokens inside the command (cat ../../data/…,
@@ -2540,7 +2752,7 @@ export function blockedCommandReason(cmd: string, baseDir: string, ownerKey?: st
   // a path through an encoding the guard does not decode (e.g. base64
   // into a file that is then executed — the file write is confined to
   // the project, the execution is the pairing's own code, same as (1)).
-  return commandPathRefusal(cmd, baseDir, ownerKey ?? 'legacy');
+  return commandPathRefusal(pathScanCmd, baseDir, ownerKey ?? 'legacy');
 }
 
 /** H41 (round-2): the session's project dir (projects/<sessionId>/), or
@@ -2709,6 +2921,15 @@ export async function runCodeInSandbox(
   timeoutMs: number = 10000
 ): Promise<{ success: boolean; language: string; stdout: string; stderr: string; exitCode: number; durationMs: number }> {
   const lang = (language || 'javascript').toLowerCase();
+  // Pass3 C05-L4: an unrecognized language silently ran as Node
+  // and reported success under the requested name. Refuse it.
+  if (!['javascript', 'js', 'mjs', 'python', 'py', 'typescript', 'ts', 'bash', 'sh'].includes(lang)) {
+    return {
+      success: false, language: lang, stdout: '',
+      stderr: `Unsupported sandbox language "${lang}" — use javascript, typescript, python or bash.`,
+      exitCode: 1, durationMs: 0,
+    };
+  }
   const safeTimeout = Math.min(Math.max(timeoutMs || 10000, 1000), 15000);
   // Pass1 A05-L5: this is a scratch dir, not an isolation sandbox
   // (same uid, no namespace) — the owner gate on the tool is the
@@ -2750,8 +2971,8 @@ export async function runCodeInSandbox(
       return {
         success: true,
         language: lang,
-        stdout: stdout.trim(),
-        stderr: stderr.trim(),
+        stdout: stdout.trim().slice(0, 16000),
+        stderr: stderr.trim().slice(0, 16000),
         exitCode: 0,
         durationMs: Date.now() - startedAt,
       };
@@ -4310,14 +4531,31 @@ function commandPathRefusal(cmd: string, baseDir: string, ownerKey: string): str
     if (word.includes('://')) continue; // URL, not a filesystem path
     // --flag=value: the value after '=' is the path (if any).
     const eq = word.indexOf('=');
-    const value = eq >= 0 ? word.slice(eq + 1) : word;
+    let value = eq >= 0 ? word.slice(eq + 1) : word;
+    // Pass3 C05-H2: curl @file / -F f=@file upload spelling — the
+    // leading @ is curl syntax, the rest is a filesystem path.
+    if (value.startsWith('@')) value = value.slice(1);
     if (value) candidates.add(value);
   }
   for (const token of candidates) {
-    // B05-H1: globs in a path position expand past the scan
-    // (cat d*/chats/x, cat .e*). Plain *.ts in the cwd stays allowed.
-    if (/[*?[]/.test(token) && (token.includes('/') || token.startsWith('.') || /env|data|secret|credential|token/i.test(token))) {
-      return `path ${token} uses a glob the guard cannot expand — write the literal path instead`;
+    // B05-H1 + Pass3 C05-H2: globs expand past the scan. A plain
+    // extension glob in the cwd (*.ts) stays allowed; anything that
+    // can match a secret basename (*, *.json, [a-z]*.json, r*,
+    // da*, *.*) or carries a slash/dot/secret keyword is refused.
+    if (/[*?[]/.test(token)) {
+      const safeExtGlob = /^(\*|\[[^\]]+\]\*?)(\.[A-Za-z0-9_-]+)+$/.test(token)
+        && !/\.(json|env|pem|key|ya?ml|toml|ini|properties|txt|tfstate|ppk|kdbx|p12|pfx|keystore|jks)$/i.test(token)
+        && !/env|data|secret|credential|token/i.test(token);
+      if (!safeExtGlob) {
+        return `path ${token} uses a glob the guard cannot expand — write the literal path instead`;
+      }
+      continue;
+    }
+    // Pass3 C05-H2: a bare secret basename in the cwd (cat
+    // router-keys.json / id_rsa / credentials.json) has no slash
+    // and used to skip the scan entirely.
+    if (!token.includes('/') && isSecretBasename(token)) {
+      return `path ${token} is a secret/server store and cannot be read through run_command`;
     }
     if (!token.includes('/') && token !== '..' && token !== '.' && token !== '~' && token !== 'data'
       && !/^\.(env|secrets|server-auth|ssh|aws)/i.test(token)) continue;
@@ -4335,15 +4573,18 @@ function commandPathRefusal(cmd: string, baseDir: string, ownerKey: string): str
     if (token.includes('{') || token.includes('}')) {
       return `path ${token} uses brace expansion and is not allowed in run_command`;
     }
-    const resolved = token.startsWith('/') ? path.resolve(token) : path.resolve(baseDir, token);
-    const rel = path.relative(process.cwd(), resolved).replace(/\\/g, '/');
+    // Pass3 C05-H2: canonicalize — a symlinked component
+    // (link -> ../data; cat link/chats/x) resolved lexically
+    // inside the base while the shell reads outside it.
+    const resolved = canonicalizePath(token.startsWith('/') ? path.resolve(token) : path.resolve(baseDir, token));
+    const rel = path.relative(canonicalizePath(process.cwd()), resolved).replace(/\\/g, '/');
     if (rel === 'projects') {
       return 'listing projects/ would enumerate other browsers\u2019 session ids — use the list_dir / list_projects tools instead';
     }
     if (isSecretRelativePath(rel)) {
       return `path ${token} is a secret/server store and cannot be read through run_command`;
     }
-    if (!isPathInside(baseDir, resolved)) {
+    if (!isPathInside(canonicalizePath(baseDir), resolved)) {
       return `path ${token} is outside the working directory`;
     }
     const projectMatch = rel.match(/^projects\/([^/]+)(?:\/|$)/);
@@ -4409,7 +4650,10 @@ export function selfFetchHeaders(url: string, execCtx?: ToolExecutionContext, mo
     const serverPort = String(Number(process.env.PORT) || 3000);
     if (!(parsed.protocol === 'http:' && (parsed.port || '80') === serverPort)) return {};
   } else {
-    const origins = [execCtx?.origin, process.env.RENDER_EXTERNAL_URL, process.env.SITE_URL, process.env.PUBLIC_URL];
+    // Pass3 C17-M2: execCtx.origin is client/body-supplied — a
+    // pairing header must never be attachable to an origin the
+    // client merely named. Env origins only.
+    const origins = [process.env.RENDER_EXTERNAL_URL, process.env.SITE_URL, process.env.PUBLIC_URL];
     const pinned = origins.some((origin) => {
       if (!origin) return false;
       try { return new URL(origin).origin === parsed.origin; } catch { return false; }
@@ -4448,7 +4692,19 @@ export function selfFetchHeaders(url: string, execCtx?: ToolExecutionContext, mo
  * non-server port is still fetched, but only ever for a /projects/*
  * path and only structured check fields (status/title/asset statuses)
  * are returned, never the body — a blind oracle, not a data dump. */
-async function fetchPreviewUrl(url: string, init?: RequestInit): Promise<Response> {
+/** Pass3 C17-M2: the /projects/<own-session>/ prefix preview
+ * fetches (and their redirects) must stay under. */
+function previewOwnPrefix(pageUrl: string, execCtx?: ToolExecutionContext): string {
+  const ownSession = (execCtx?.sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (ownSession) return `/projects/${ownSession}/`;
+  try {
+    const seg = new URL(pageUrl).pathname.match(/^\/projects\/([A-Za-z0-9_-]+)\//)?.[1];
+    if (seg) return `/projects/${seg}/`;
+  } catch { /* fall through */ }
+  return '/projects/';
+}
+
+async function fetchPreviewUrl(url: string, init?: RequestInit, ownPrefix?: string): Promise<Response> {
   let parsed: URL;
   try {
     parsed = new URL(url);
@@ -4468,7 +4724,10 @@ async function fetchPreviewUrl(url: string, init?: RequestInit): Promise<Respons
       if (!loc || hop === 3) return res;
       let next: URL;
       try { next = new URL(loc, current); } catch { return res; }
-      if (next.origin !== parsed.origin || !next.pathname.startsWith('/projects/')) return res;
+      // Pass3 C17-M2: redirect hops stay under the caller's OWN
+      // session prefix, not any /projects/<other-session>/.
+      const prefix = ownPrefix && ownPrefix.startsWith('/projects/') ? ownPrefix : '/projects/';
+      if (next.origin !== parsed.origin || !next.pathname.startsWith(prefix)) return res;
       void res.body?.cancel().catch(() => undefined);
       current = next.toString();
     }
@@ -4531,15 +4790,25 @@ export function verifyPreviewTargetRefusal(rawTarget: string, execCtx?: ToolExec
     } catch {
       return `verify_live_preview target ${target} is not a valid URL.`;
     }
-    const host = u.hostname.toLowerCase();
+    const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
     const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+    // Pass3 C17-M2: loopback targets only on THIS server's port —
+    // any-port loopback was a blind GET oracle against other
+    // loopback services.
+    if (isLoopback) {
+      const serverPort = String(Number(process.env.PORT) || 3000);
+      if ((u.port || '80') !== serverPort) {
+        return `verify_live_preview only verifies this server's own preview pages — ${target} is on a different loopback port.`;
+      }
+    }
     let isOwnOrigin = false;
     if (!isLoopback) {
-      const origins = [execCtx?.origin, process.env.RENDER_EXTERNAL_URL, process.env.SITE_URL, process.env.PUBLIC_URL];
+      // Pass3 C17-M2: body-supplied origin is not own-origin trust.
+      const origins = [process.env.RENDER_EXTERNAL_URL, process.env.SITE_URL, process.env.PUBLIC_URL];
       for (const origin of origins) {
         if (!origin) continue;
         try {
-          if (new URL(origin).hostname.toLowerCase() === host) { isOwnOrigin = true; break; }
+          if (new URL(origin).origin === u.origin) { isOwnOrigin = true; break; }
         } catch { /* bad origin env — ignore */ }
       }
     }
@@ -5480,7 +5749,7 @@ export async function checkPreviewPage(
   checkAssets: boolean,
   execCtx?: ToolExecutionContext
 ): Promise<PreviewPageCheck> {
-  const pageRes = await fetchPreviewUrl(pageUrl, { headers: selfFetchHeaders(pageUrl, execCtx), signal: AbortSignal.timeout(5000) });
+  const pageRes = await fetchPreviewUrl(pageUrl, { headers: selfFetchHeaders(pageUrl, execCtx), signal: AbortSignal.timeout(5000) }, previewOwnPrefix(pageUrl, execCtx));
   // L42: bounded read — the old `pageRes.text()` had no size cap.
   const html = await readCappedText(pageRes, PREVIEW_PAGE_MAX_BYTES, 'preview page body');
   const placeholderMarkers = scanForPlaceholderMarkers(html);
@@ -5678,7 +5947,7 @@ export async function checkPreviewPage(
           const resolved = new URL(assetRef, baseUrlObj).toString();
           const assetRefusal = previewAssetRefusal(resolved, pageUrl, execCtx);
           if (assetRefusal) { brokenAssets.push({ url: assetRef, status: `refused: ${assetRefusal}` }); continue; }
-          const aRes = await fetchPreviewUrl(resolved, { method: 'HEAD', headers: selfFetchHeaders(resolved, execCtx), signal: AbortSignal.timeout(3000) });
+          const aRes = await fetchPreviewUrl(resolved, { method: 'HEAD', headers: selfFetchHeaders(resolved, execCtx), signal: AbortSignal.timeout(3000) }, previewOwnPrefix(pageUrl, execCtx));
           assetsChecked.push({ url: assetRef, status: aRes.status, bytes: 0 });
           if (!aRes.ok) brokenAssets.push({ url: assetRef, status: aRes.status });
           else {
@@ -5697,7 +5966,7 @@ export async function checkPreviewPage(
         const resolved = new URL(assetRef, baseUrlObj).toString();
         const assetRefusal = previewAssetRefusal(resolved, pageUrl, execCtx);
         if (assetRefusal) { brokenAssets.push({ url: assetRef, status: `refused: ${assetRefusal}` }); continue; }
-        const aRes = await fetchPreviewUrl(resolved, { method: 'GET', headers: selfFetchHeaders(resolved, execCtx), signal: AbortSignal.timeout(3000) });
+        const aRes = await fetchPreviewUrl(resolved, { method: 'GET', headers: selfFetchHeaders(resolved, execCtx), signal: AbortSignal.timeout(3000) }, previewOwnPrefix(pageUrl, execCtx));
         // Byte size for the Phase 5 performance budget: content-length
         // when the server sends it (local static serving always does);
         // .js bodies are read anyway, so measure them exactly.
@@ -5778,7 +6047,7 @@ export async function checkPreviewPage(
       if (importRefusal) { brokenAssets.push({ url: t.spec, status: `refused: ${importRefusal}` }); continue; }
       importTargetsChecked++;
       try {
-        const iRes = await fetchPreviewUrl(abs, { method: 'GET', headers: selfFetchHeaders(abs, execCtx), signal: AbortSignal.timeout(3000) });
+        const iRes = await fetchPreviewUrl(abs, { method: 'GET', headers: selfFetchHeaders(abs, execCtx), signal: AbortSignal.timeout(3000) }, previewOwnPrefix(pageUrl, execCtx));
         if (!iRes.ok) {
           assetsChecked.push({ url: t.spec, status: iRes.status, bytes: 0 });
           brokenAssets.push({ url: t.spec, status: iRes.status });
@@ -7889,8 +8158,19 @@ export async function validateInstallProject(dir: string): Promise<string | null
   if (npmrc) {
     return 'Refusing to install: this project contains a .npmrc, which can redirect the registry or inject credentials. Remove the .npmrc and retry — installs here always use the public npm registry.';
   }
+  // Pass3 C05-M4: canonical project root — symlinked file:/workspace
+  // targets must be judged by where they actually point.
+  const realDir = canonicalizePath(dir);
+  const confinedLocal = (target: string): boolean => {
+    const real = canonicalizePath(target);
+    return real === realDir || real.startsWith(realDir + path.sep);
+  };
   let pkg: unknown = null;
   try {
+    const pkgStat = await fs.stat(path.join(dir, 'package.json')).catch(() => null);
+    if (pkgStat && pkgStat.size > 2 * 1024 * 1024) {
+      return 'Refusing to install: package.json is over the 2 MB validation cap.';
+    }
     pkg = JSON.parse(await fs.readFile(path.join(dir, 'package.json'), 'utf-8')) as unknown;
   } catch { /* scaffold guarantee handles missing/broken package.json */ }
   if (isRecord(pkg)) {
@@ -7910,8 +8190,9 @@ export async function validateInstallProject(dir: string): Promise<string | null
           const v = typeof value === 'string' ? value.trim() : '';
           const localMatch = /^(?:file|link):(.+)$/.exec(v);
           if (localMatch) {
-            const target = path.resolve(dir, localMatch[1]);
-            if (target === dir || target.startsWith(path.resolve(dir) + path.sep)) continue;
+            let decoded: string;
+            try { decoded = decodeURIComponent(localMatch[1] as string); } catch { decoded = localMatch[1] as string; }
+            if (confinedLocal(path.resolve(dir, decoded))) continue;
           }
           return `Refusing to install: package.json ${label}["${name}"] = ${JSON.stringify(value)} is not a registry version. file:/git:/URL/path dependency specs are not installed here — use a semver range from the npm registry.`;
         }
@@ -7938,26 +8219,51 @@ export async function validateInstallProject(dir: string): Promise<string | null
       if (typeof ws !== 'string' || path.isAbsolute(ws) || ws.split(/[\\/]/).includes('..')) {
         return `Refusing to install: package.json workspaces entry ${JSON.stringify(ws)} escapes the project directory.`;
       }
+      // Pass3 C05-M4: a symlinked workspace root (packages -> /etc)
+      // passes the lexical check — canonicalize the static prefix
+      // before the glob.
+      const staticPrefix = (ws.split('*')[0] as string).replace(/\/+$/, '');
+      if (staticPrefix && !confinedLocal(path.resolve(dir, staticPrefix))) {
+        return `Refusing to install: package.json workspaces entry ${JSON.stringify(ws)} resolves outside the project directory.`;
+      }
     }
   }
   // Lockfile resolved URLs: scan the raw text for "resolved": "…"
   // (parsing a multi-MB lockfile just for this is wasteful; the
   // pattern is unambiguous in npm lockfiles).
-  try {
-    const lockText = await fs.readFile(path.join(dir, 'package-lock.json'), 'utf-8');
+  // Pass3 C05-M4: only a MISSING lockfile skips the check. A
+  // malformed file: escape used to throw into the outer catch and
+  // abort validation of every later resolved URL (fail-open).
+  const lockStat = await fs.stat(path.join(dir, 'package-lock.json')).catch(() => null);
+  if (lockStat) {
+    if (lockStat.size > 16 * 1024 * 1024) {
+      return 'Refusing to install: package-lock.json is over the 16 MB validation cap. Delete the lockfile and retry.';
+    }
+    let lockText: string;
+    try {
+      lockText = await fs.readFile(path.join(dir, 'package-lock.json'), 'utf-8');
+    } catch {
+      return 'Refusing to install: package-lock.json could not be read for validation. Delete the lockfile and retry.';
+    }
     for (const m of lockText.matchAll(/"resolved"\s*:\s*"([^"]+)"/g)) {
       const url = m[1] as string;
       if (url.startsWith('file:')) {
-        // B05-L5: vendored only when confined inside the project.
-        const target = path.resolve(dir, decodeURIComponent(url.slice('file:'.length)));
-        if (target === path.resolve(dir) || target.startsWith(path.resolve(dir) + path.sep)) continue;
+        let decoded: string;
+        try {
+          decoded = decodeURIComponent(url.slice('file:'.length));
+        } catch {
+          return 'Refusing to install: package-lock.json has a malformed file: resolved URL. Delete the lockfile and retry.';
+        }
+        // B05-L5 + Pass3 C05-M4: vendored only when canonically
+        // confined inside the project (symlinks judged by target).
+        if (confinedLocal(path.resolve(dir, decoded))) continue;
         return 'Refusing to install: package-lock.json resolves a package from a file: path outside the project. Delete the lockfile and retry.';
       }
       if (!url.startsWith(NPM_REGISTRY_URL)) {
         return `Refusing to install: package-lock.json resolves a package from ${url.slice(0, 120)}, not the npm registry. Delete the lockfile (or fix its resolved URLs) and retry.`;
       }
     }
-  } catch { /* no lockfile — nothing to check */ }
+  }
   return null;
 }
 
@@ -8706,12 +9012,20 @@ export async function executeServerTool(
           const st = await fs.stat(abs).catch(() => null);
           if (st?.isFile() && st.size > FILE_TOOL_VIEW_WHOLE_MAX_BYTES) {
             const win = await streamViewWindow(abs, startLine, endLineArg || undefined);
+            if (startLine > win.totalLines) {
+              return { error: `StartLine ${String(startLine)} is past the end of /${relative} (${String(win.totalLines)} lines).` };
+            }
             const moreNote = win.endLine < win.totalLines ? `\n[... ${String(win.totalLines - win.endLine)} more lines — pass StartLine/EndLine to read specific ranges]` : '';
             return `File Path: /${relative}\nTotal Lines: ${String(win.totalLines)}\nShowing lines ${String(startLine)} to ${String(win.endLine)}\n${win.sliced}${moreNote}`;
           }
           const content = await fs.readFile(abs, 'utf-8');
           const lines = content.split('\n');
           const totalLines = lines.length;
+          // Pass3 C05-L1: StartLine past EOF was an empty success
+          // with an inverted "Showing lines N to total" header.
+          if (startLine > totalLines) {
+            return { error: `StartLine ${String(startLine)} is past the end of /${relative} (${String(totalLines)} lines).` };
+          }
           const defaultCap = (!startLineArg && !endLineArg && totalLines > 160) ? 160 : totalLines;
           const endLine = endLineArg ? Math.min(totalLines, endLineArg) : Math.min(totalLines, defaultCap);
           let sliced = lines.slice(startLine - 1, endLine).map((line, idx) => `${String(startLine + idx)}: ${line}`).join('\n');
@@ -8797,7 +9111,17 @@ export async function executeServerTool(
         if (toolArgs.Append) {
           await fs.appendFile(abs, code, 'utf-8');
         } else {
-          await fs.writeFile(abs, code, 'utf-8');
+          // Pass3 C05-M3: atomic write; create-only (link, not
+          // rename) when Overwrite was not asked, so a file created
+          // after the existence check is never clobbered.
+          try {
+            await atomicWriteFile(abs, code, { createOnly: toolArgs.Overwrite !== true });
+          } catch (err: unknown) {
+            if ((err as { code?: unknown } | null)?.code === 'EEXIST') {
+              return { error: `File /${relative} already exists. Set Overwrite: true to replace it, or Append: true to add to the end.` };
+            }
+            throw err;
+          }
         }
 
         let previewUrl: string | undefined;
@@ -8951,7 +9275,13 @@ export async function executeServerTool(
         // than replacing the link or following it.
         const multiLst = await fs.lstat(abs).catch(() => null);
         if (multiLst?.isSymbolicLink()) return { error: `Refusing to edit symlinked file /${relative}.` };
-        await atomicWriteFile(abs, content);
+        try {
+          await atomicWriteFile(abs, content, replaceStat
+            ? { expectedMtimeMs: replaceStat.mtimeMs, expectedSize: replaceStat.size }
+            : undefined);
+        } catch (err: unknown) {
+          return { error: errorText(err) };
+        }
 
         let previewUrl: string | undefined;
         let deployedHtml: string | undefined;
@@ -9081,7 +9411,17 @@ export async function executeServerTool(
         if (Buffer.byteLength(content, 'utf-8') > FILE_TOOL_WRITE_MAX_BYTES) {
           return { error: `Edit would grow /${relative} past the ${String(FILE_TOOL_WRITE_MAX_BYTES)}-byte file-tool cap. Split it into smaller files first.` };
         }
-        await fs.writeFile(abs, content, 'utf-8');
+        // Pass3 C05-M3: atomic write + symlink refusal + mtime
+        // guard, same as replace_file_content.
+        const multiReplaceLst = await fs.lstat(abs).catch(() => null);
+        if (multiReplaceLst?.isSymbolicLink()) return { error: `Refusing to edit symlinked file /${relative}.` };
+        try {
+          await atomicWriteFile(abs, content, multiStat
+            ? { expectedMtimeMs: multiStat.mtimeMs, expectedSize: multiStat.size }
+            : undefined);
+        } catch (err: unknown) {
+          return { error: errorText(err) };
+        }
 
         let previewUrl: string | undefined;
         let deployedHtml: string | undefined;
@@ -9166,36 +9506,37 @@ export async function executeServerTool(
           }
         }
 
-        let entries: import('fs').Dirent[] = [];
+        // Pass3 C05-L1: stream the directory — the old code
+        // materialized every entry + item object, then sliced to
+        // 500. Count all visible entries, retain only the first 500.
+        const cappedItems: Array<{ name: string; type: string; path: string }> = [];
+        let totalItems = 0;
         let dirMissing = false;
         try {
-          entries = await fs.readdir(abs, { withFileTypes: true });
+          const dirHandle = await fs.opendir(abs);
+          for await (const e of dirHandle) {
+            if (isSecretRelativePath(path.join(relative, e.name))) continue;
+            if (e.name === 'google-services.json') continue;
+            if (e.name.endsWith('.key')) continue;
+            if (relSlash === 'projects' && !ownerMatches(getSessionOwner(e.name) ?? 'legacy', listOwner)) continue;
+            totalItems += 1;
+            if (cappedItems.length < 500) {
+              cappedItems.push({
+                name: e.name,
+                type: e.isDirectory() ? 'directory' : 'file',
+                path: path.join(relative, e.name),
+              });
+            }
+          }
         } catch (e: unknown) {
           if (typeof e === 'object' && e !== null && 'code' in e && (e as { code?: unknown }).code === 'ENOENT') {
-            // Pass1 A05-L1: listing must not CREATE directories — a
-            // read tool with a write side effect planted empty dirs
-            // (and claimed paths) wherever the model pointed it.
+            // Pass1 A05-L1: listing must not CREATE directories.
             dirMissing = true;
-            entries = [];
           } else {
             throw e;
           }
         }
-        const items = entries
-          .filter((e) => {
-            if (isSecretRelativePath(path.join(relative, e.name))) return false;
-            if (e.name === 'google-services.json') return false;
-            if (e.name.endsWith('.key')) return false;
-            if (relSlash === 'projects' && !ownerMatches(getSessionOwner(e.name) ?? 'legacy', listOwner)) return false;
-            return true;
-          })
-          .map(e => ({
-            name: e.name,
-            type: e.isDirectory() ? 'directory' : 'file',
-            path: path.join(relative, e.name)
-          }));
-        const cappedItems = items.slice(0, 500);
-        return { directory: `/${relative}`, items: cappedItems, ...(items.length > cappedItems.length ? { truncated: true, totalItems: items.length, note: `Showing first ${String(cappedItems.length)} of ${String(items.length)} entries.` } : {}), ...(dirMissing ? { note: 'Directory does not exist yet — nothing was created.' } : {}) };
+        return { directory: `/${relative}`, items: cappedItems, ...(totalItems > cappedItems.length ? { truncated: true, totalItems, note: `Showing first ${String(cappedItems.length)} of ${String(totalItems)} entries.` } : {}), ...(dirMissing ? { note: 'Directory does not exist yet — nothing was created.' } : {}) };
       }
 
       case 'read_skill': {
@@ -9317,6 +9658,8 @@ export async function executeServerTool(
       case 'grep_search': {
         const pattern = (strField(toolArgs, 'Pattern') || '').trim();
         if (!pattern) return { error: 'Pattern is required' };
+        // Pass3 C05-M5: unbounded -E patterns burn a scan slot.
+        if (pattern.length > 500) return { error: 'Pattern is too long (500 character cap).' };
         const searchPathArg = strField(toolArgs, 'SearchPath');
         // R2 N1: confinement — resolveSafePath canonicalizes, so a
         // symlinked search dir escaping the workspace canonicalizes
@@ -9374,6 +9717,7 @@ export async function executeServerTool(
 
       case 'find_by_name': {
         const pattern = (strField(toolArgs, 'Pattern') || '*').trim();
+        if (pattern.length > 200) return { error: 'Pattern is too long (200 character cap).', files: [] };
         const searchDirArg = strField(toolArgs, 'SearchDirectory');
         // R2 N1: confinement — see grep_search above.
         // R3 N2: a bare find (no SearchDirectory) searches the session
@@ -9397,10 +9741,14 @@ export async function executeServerTool(
         // ! -path <root> (glob-escaped): an explicit SearchDirectory
         // that is itself named dist/node_modules is still searched, as
         // the old -not -path filters allowed.
-        const rootPathPattern = dir.replace(/[\\*?[\]]/g, '\\$&');
+        // Pass3 C05-M5: the directory is find's argv[0] — a bare
+        // '-fprint'/'-fls' was parsed as a find ACTION. Prefix
+        // relative dirs with ./ so they can never be expressions.
+        const findDirArg = path.isAbsolute(dir) || dir.startsWith('.') ? dir : `./${dir}`;
+        const rootPathPattern = findDirArg.replace(/[\\*?[\]]/g, '\\$&');
         const findRun = await collectSpawnLines(
           'find',
-          [dir, '(', '-type', 'd', '!', '-path', rootPathPattern, '(', '-name', 'node_modules', '-o', '-name', '.git', '-o', '-name', 'dist', ')', '(', '-name', pattern, '-print', ',', '-prune', ')', ')', '-o', '-name', pattern, '-print'],
+          [findDirArg, '(', '-type', 'd', '!', '-path', rootPathPattern, '(', '-name', 'node_modules', '-o', '-name', '.git', '-o', '-name', 'dist', ')', '(', '-name', pattern, '-print', ',', '-prune', ')', ')', '-o', '-name', pattern, '-print'],
           { cwd: process.cwd(), timeout: 30_000 },
           100,
           (raw) => {
@@ -9427,6 +9775,7 @@ export async function executeServerTool(
       case 'ast_grep_search': {
         const pattern = (strField(toolArgs, 'Pattern') || '').trim();
         if (!pattern) return { error: 'Pattern is required' };
+        if (pattern.length > 2000) return { error: 'Pattern is too long (2000 character cap).' };
         const searchPathArg = strField(toolArgs, 'SearchPath');
         // R4 N3: a bare search defaults to the session project, exactly
         // as grep_search does (R3 N2) — the old '.' searched the whole
@@ -9456,6 +9805,7 @@ export async function executeServerTool(
         const rewrite = strField(toolArgs, 'Rewrite') || '';
         if (!pattern) return { error: 'Pattern is required' };
         if (!rewrite) return { error: 'Rewrite is required' };
+        if (pattern.length > 2000 || rewrite.length > 2000) return { error: 'Pattern/Rewrite is too long (2000 character cap).' };
         const searchPathArg = strField(toolArgs, 'SearchPath');
         // R4 N3: same session default as ast_grep_search above — a bare
         // rewrite is a mutation, so scoping it to the session matters
@@ -9707,12 +10057,14 @@ export async function executeServerTool(
             env: gitHardenedEnv(),
             label: 'run_command',
           });
-          return await withShellChanges({ stdout: stdout.trim(), stderr: stderr.trim(), exitCode: 0 });
+          // Pass3 C05-L1: cap returned output (was up to the 1 MB
+          // maxBuffer per stream into model context).
+          return await withShellChanges({ stdout: stdout.trim().slice(0, 16000), stderr: stderr.trim().slice(0, 16000), exitCode: 0 });
         } catch (execErr: unknown) {
           return await withShellChanges({
             error: errorText(execErr),
-            stdout: execText(execErr, 'stdout'),
-            stderr: execText(execErr, 'stderr'),
+            stdout: execText(execErr, 'stdout').slice(0, 16000),
+            stderr: execText(execErr, 'stderr').slice(0, 16000),
             exitCode: execExitCode(execErr),
           });
         }
@@ -10422,7 +10774,26 @@ export async function executeServerTool(
           return { error: `Destination /${safeDest.relative} already exists — move will not overwrite it. Delete it first or choose a different destination.` };
         }
         await fs.mkdir(path.dirname(safeDest.abs), { recursive: true });
-        await fs.rename(safeSrc.abs, safeDest.abs);
+        // Pass3 C05-M3: rename(2) overwrites a destination created
+        // after the check above. Files move via link+unlink (link
+        // fails EEXIST atomically); directories re-check right
+        // before the rename (no no-replace rename in Node).
+        if (srcStat?.isFile()) {
+          try {
+            await fs.link(safeSrc.abs, safeDest.abs);
+          } catch (err: unknown) {
+            if ((err as { code?: unknown } | null)?.code === 'EEXIST') {
+              return { error: `Destination /${safeDest.relative} already exists — move will not overwrite it. Delete it first or choose a different destination.` };
+            }
+            throw err;
+          }
+          await fs.unlink(safeSrc.abs);
+        } else {
+          if (await fs.lstat(safeDest.abs).catch(() => null)) {
+            return { error: `Destination /${safeDest.relative} already exists — move will not overwrite it. Delete it first or choose a different destination.` };
+          }
+          await fs.rename(safeSrc.abs, safeDest.abs);
+        }
         return { success: true, from: src, to: dest };
       }
 
@@ -10570,7 +10941,10 @@ export async function executeServerTool(
         const aspectKnown = aspect in sizeByAspect;
         const size = sizeByAspect[aspect] ?? '1024x1024';
         const freeLlmKey = (process.env.FREE_LLM_API_KEY || '').trim();
-        const freeLlmImageUrl = (process.env.FREE_LLM_API_URL || '').trim();
+        // Pass3 C17-L3: env image URL goes through the same
+        // validator as every other FREE_LLM_API_URL consumer.
+        const { validateFreeLlmApiUrl } = await import('./modelChain.ts');
+        const freeLlmImageUrl = validateFreeLlmApiUrl(process.env.FREE_LLM_API_URL) || '';
         if (freeLlmKey && freeLlmImageUrl) {
           const imgOwner = execCtx?.pairingId == null || isOwnerKey(ownerKeyForPairing(execCtx.pairingId));
           const release = reserveGeneratedSlot(generatedSessionTag(execCtx?.pairingId || execCtx?.googleSub || execCtx?.sessionId), imgOwner);
@@ -10579,6 +10953,7 @@ export async function executeServerTool(
             const base = freeLlmImageUrl.replace(/\/+$/, '').replace(/\/chat\/completions$/, '');
             const imgRes = await fetch(`${base}/images/generations`, {
               method: 'POST',
+              redirect: 'error', // Pass3 C17-L4
               headers: { 'Authorization': `Bearer ${freeLlmKey}`, 'Content-Type': 'application/json' },
               body: JSON.stringify({ prompt, model: process.env.FREE_LLM_API_IMAGE_MODEL || 'auto', n: 1, size }),
               signal: AbortSignal.timeout(120000),
@@ -10772,27 +11147,48 @@ export async function executeServerTool(
         const toolArgs = args as Record<string, unknown>;
         const targetUrl = (typeof toolArgs.url === 'string' ? toolArgs.url : '').trim();
         if (!targetUrl) return { error: "URL is required" };
+        // Pass3 C17-L2: results/errors carry the redacted URL —
+        // embedded credentials and signed query values never echo
+        // back to the model verbatim.
+        const safeUrl = redactUrlForLog(targetUrl);
         // Pass1 A17-M7: per-turn fetch budget.
         const budgetRefusal = spendWebToolBudget(execCtx, 'fetch');
-        if (budgetRefusal) return { url: targetUrl, error: budgetRefusal, success: false };
-        // R2 S01 L-3 + R3 S01 M-3: SSRF allowlist, redirect-safe — the
-        // initial URL and every redirect target are re-validated, so a
-        // public URL may not 302 to a private/loopback host. R4 S01 F4:
-        // the direct fetch below carries NO server token (modelSupplied)
-        // — it used to attach it for the site's own host, so an
-        // unfettered webFetch of https://<site>/api/… read the owner's
-        // data through the server's own API as the legacy owner.
-        // Pass1 A17-H1: the TARGET is refusal-checked before the Jina
-        // proxy leg (jinaReaderUrl) — the old code checked only the
-        // r.jina.ai URL, so a private/metadata target was fetched by
-        // the proxy and embedded credentials were sent to it verbatim.
-        // A refusal is final: no fall-through to the direct leg.
-        // Pass1 A17-L4: standard ports only on both legs.
-        // Pass1 A17-M5: returned page text is wrapped as untrusted data.
+        if (budgetRefusal) return { url: safeUrl, error: budgetRefusal, success: false };
+        // Pass1 A17-H1: the TARGET is refusal-checked before any leg
+        // (jinaReaderUrl validates it) — a refusal is final, no
+        // fall-through. Pass3 C17-M1: DIRECT fetch first (mirroring
+        // the reference scrape); the Jina proxy is only a fallback,
+        // so a model-fetched URL is not sent to a third party when
+        // the SSRF-gated direct fetch would succeed. R4 S01 F4: the
+        // direct fetch carries NO server token (modelSupplied).
         const jina = await jinaReaderUrl(targetUrl);
         if ('refusal' in jina) {
-          return { url: targetUrl, error: jina.refusal, success: false };
+          return { url: safeUrl, error: jina.refusal, success: false };
         }
+        let directError = '';
+        try {
+          const res = await fetchAllowlisted(stripUrlCredentials(targetUrl), { headers: selfFetchHeaders(targetUrl, execCtx, true), signal: AbortSignal.timeout(8000), allowedPorts: [80, 443] });
+          if (res.ok) {
+            const capped = await readCappedBodyText(res, WEB_FETCH_MAX_BYTES);
+            const cleaned = capped.text
+              .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
+              .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, '');
+            if (cleaned.trim().length > 80) {
+              return { url: safeUrl, format: "html", data: wrapUntrustedWebContent(cleaned.slice(0, 14000), stripUrlCredentials(targetUrl)), success: true, ...(capped.truncated ? { truncated: true } : {}) };
+            }
+            directError = 'direct fetch returned almost no readable text';
+          } else {
+            void res.body?.cancel().catch(() => undefined);
+            directError = `HTTP ${String(res.status)}${res.statusText ? ` ${res.statusText}` : ''} fetching ${safeUrl}`;
+          }
+        } catch (err: unknown) {
+          const message = err instanceof Error ? err.message : '';
+          // SSRF refusal is final — never hand the target to Jina.
+          if (isSsrfRefusal(err)) return { url: safeUrl, error: message, success: false };
+          directError = message || 'direct fetch failed';
+        }
+        // Jina fallback (credential query stripped whole by
+        // jinaReaderUrl when any credential-shaped param is present).
         try {
           const jinaRes = await fetchAllowlisted(jina.url, {
             headers: {
@@ -10806,40 +11202,13 @@ export async function executeServerTool(
             const capped = await readCappedBodyText(jinaRes, WEB_FETCH_MAX_BYTES);
             const markdown = capped.text;
             if (markdown && markdown.length > 80) {
-              return { url: targetUrl, format: "markdown", data: wrapUntrustedWebContent(markdown.slice(0, 16000), stripUrlCredentials(targetUrl)), success: true, ...(capped.truncated ? { truncated: true } : {}) };
+              return { url: safeUrl, format: "markdown", data: wrapUntrustedWebContent(markdown.slice(0, 16000), stripUrlCredentials(targetUrl)), success: true, ...(capped.truncated ? { truncated: true } : {}) };
             }
           } else {
             void jinaRes.body?.cancel().catch(() => undefined);
           }
-        } catch { /* Jina failed — try a direct fetch */ }
-
-        try {
-          // R4 S01 F4: the direct fetch is model-supplied, so it never
-          // carries the server token (selfFetchHeaders(..., true)) —
-          // the token used to let a second pairing fetch the site's own
-          // /api/* as the legacy owner. Without it the fetch carries no
-          // credentials (and the server lock is removed, so no token
-          // exists to attach at all).
-          const res = await fetchAllowlisted(stripUrlCredentials(targetUrl), { headers: selfFetchHeaders(targetUrl, execCtx, true), signal: AbortSignal.timeout(8000), allowedPorts: [80, 443] });
-          // M10: an HTTP error page is not a successful fetch — the old
-          // code returned success:true with the error page as content,
-          // so the model could quote it as the site's real content.
-          // (Mirrors the Jina branch's res.ok check above.)
-          if (!res.ok) {
-            void res.body?.cancel().catch(() => undefined);
-            return { url: targetUrl, error: `HTTP ${String(res.status)}${res.statusText ? ` ${res.statusText}` : ''} fetching ${targetUrl}`, success: false };
-          }
-          const capped = await readCappedBodyText(res, WEB_FETCH_MAX_BYTES);
-          const rawHtml = capped.text;
-          const cleaned = rawHtml
-            .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
-            .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, '');
-          return { url: targetUrl, format: "html", data: wrapUntrustedWebContent(cleaned.slice(0, 14000), stripUrlCredentials(targetUrl)), success: true, ...(capped.truncated ? { truncated: true } : {}) };
-        } catch (err: unknown) {
-          const message = err instanceof Error ? err.message : '';
-          if (isSsrfRefusal(err)) return { url: targetUrl, error: message, success: false };
-          return { url: targetUrl, error: message || "Failed to fetch website", success: false };
-        }
+        } catch { /* Jina fallback failed too — report the direct error */ }
+        return { url: safeUrl, error: directError || "Failed to fetch website", success: false };
       }
 
       case 'code_execution_sandbox': {
@@ -10921,6 +11290,9 @@ export async function executeServerTool(
         if (isSecretRelativePath(relative)) return { error: 'Access denied — secret files cannot be diffed.' };
         // R2 S01 H-1: ownership — same rule as view_file.
         if (!isModelPathReadableByOwner(relative, modelToolOwnerKey(execCtx))) return { error: 'Access denied — this project belongs to another browser.' };
+        // Pass3 C05-L1: diffing a directory read as "No differences".
+        const diffStat = await fs.stat(abs).catch(() => null);
+        if (diffStat?.isDirectory()) return { error: `/${relative} is a directory — compute_file_diff needs a file.` };
 
         if (typeof toolArgs.ProposedContent === 'string') {
           // Pass1 A05-L5/M1: mkdtemp (the predictable name + recursive

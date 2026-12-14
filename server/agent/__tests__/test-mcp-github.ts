@@ -224,12 +224,20 @@ try {
     console.log = capture as typeof console.log;
     console.error = capture as typeof console.error;
     console.warn = capture as typeof console.warn;
+    // Pass3 C10-L3: spawn resolution is VERIFIED — stub GitHub's
+    // /user so the fake token verifies without a live call.
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () => new Response(
+      JSON.stringify({ login: 'test-user', avatar_url: '' }),
+      { status: 200, headers: { 'content-type': 'application/json', 'x-oauth-scopes': 'repo' } },
+    )) as typeof fetch;
     try {
       const resolved = await githubMcp.resolveGitHubMcpToken(TEST_PAIRING_ID);
       assert.ok(resolved, 'the stored token file must resolve');
       assert.equal(resolved.token, TEST_TOKEN);
       assert.equal(resolved.source, 'oauth');
     } finally {
+      globalThis.fetch = realFetch;
       console.log = realLog;
       console.error = realError;
       console.warn = realWarn;

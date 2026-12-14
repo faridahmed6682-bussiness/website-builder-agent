@@ -126,6 +126,7 @@ async function getAccessToken(): Promise<string> {
   }
   const res = await fetch(TOKEN_URL, {
     method: 'POST',
+    redirect: 'error', // Pass3 C17-L4
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
       client_id: process.env.GOOGLE_OAUTH_CLIENT_ID || '',
@@ -175,6 +176,7 @@ async function googleFetch<T = unknown>(url: string, opts: RequestInit = {}, _re
   }
   const res = await fetch(url, {
     ...opts,
+    redirect: 'error', // Pass3 C17-L4: Bearer leg, fixed Google hosts
     headers,
     // R-MED-4: a hung Google API call used to block the tool forever.
     signal: AbortSignal.timeout(30000),

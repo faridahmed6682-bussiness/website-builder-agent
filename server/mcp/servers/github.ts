@@ -46,7 +46,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getGitHubToken, normalizePairingId } from '../../agent/githubAuth.ts';
+import { getGitHubTokenWithError, normalizePairingId } from '../../agent/githubAuth.ts';
 import type { GitHubTokenSource } from '../../agent/githubAuth.ts';
 import { getFirestoreDb } from '../../agent/durableMemory.ts';
 import { readMcpConfigDocStrict } from '../configRoutes.ts';
@@ -215,19 +215,29 @@ export function parseGitHubAllowedReposEnv(raw: string | undefined | null): stri
 export async function resolveGitHubAllowedRepos(uid: string | null | undefined): Promise<string[]> {
   const clean = (uid || '').trim();
   if (!clean) return [];
+  return (await resolveGitHubAllowedReposStrict(clean)) ?? [];
+}
+
+/** Pass3 C10-M1: strict form distinguishing "no list configured"
+ * ([]) from "list unreadable" (null). The MCP gate treats both as
+ * deny-all, but the DIRECT github tools read [] as opt-in
+ * tightening not configured — so an unreadable doc silently
+ * dropped a configured allowlist there. Direct callers must
+ * refuse on null; an error never shrinks the env list to empty. */
+export async function resolveGitHubAllowedReposStrict(uid: string | null | undefined): Promise<string[] | null> {
+  const clean = (uid || '').trim();
   const out = parseGitHubAllowedReposEnv(process.env.GITHUB_MCP_ALLOWED_REPOS);
+  if (!clean) return out;
   try {
     // R2-P3-S21-L3: strict read — a malformed/unreadable doc fails
-    // CLOSED (no repos at all, env list included) instead of
-    // reading as absent and resolving the env allow-list for a doc
-    // the owner may have emptied/disabled.
+    // CLOSED instead of reading as absent.
     const doc = await readMcpConfigDocStrict(clean, 'github');
     for (const repo of doc?.allowedRepos ?? []) {
       const lowered = repo.toLowerCase();
       if (!out.includes(lowered)) out.push(lowered);
     }
   } catch {
-    return [];
+    return null;
   }
   return out;
 }
@@ -305,9 +315,12 @@ export function buildGitHubMcpEnv(token: string): Record<string, string> {
 export async function resolveGitHubMcpToken(pairingId?: string | null): Promise<GitHubMcpToken | null> {
   if (normalizePairingId(pairingId ?? null) === null) return null;
   try {
-    const got = await getGitHubToken(pairingId ?? null);
-    if (!got) return null;
-    return { token: got.token, source: got.source };
+    // Pass3 C10-L3: verified resolution (dead-slot fallthrough),
+    // not the unverified spawn walk — a dead own-slot token used
+    // to block legacy/env fallback for MCP spawns.
+    const resolved = await getGitHubTokenWithError(pairingId ?? null);
+    if (!resolved.token) return null;
+    return { token: resolved.token.token, source: resolved.token.source };
   } catch {
     return null;
   }
