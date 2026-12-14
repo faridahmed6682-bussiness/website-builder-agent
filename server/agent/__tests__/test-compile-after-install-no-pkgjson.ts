@@ -32,7 +32,7 @@ delete process.env.OPENROUTER_API_KEY;
 const ROOT_PKG = JSON.stringify({ name: 'test-root', private: true, version: '0.0.0', dependencies: {} }, null, 2) + '\n';
 fs.writeFileSync(path.join(tmpRoot, 'package.json'), ROOT_PKG, 'utf-8');
 
-const { checkProjectImportsAndTypes, clearProjectCheckCache, invalidateProjectCheckCache } = await import('../projectTypeCheck.ts');
+const { checkProjectImportsAndTypes, clearProjectCheckCache, invalidateProjectCheckCache, projectCheckCacheFingerprintForTests } = await import('../projectTypeCheck.ts');
 const { executeServerTool, clearTscRunCache, invalidateTscRunCache } = await import('../geminiService.ts');
 
 // Exact fail-fast texts (plan §3 step 2) — asserted verbatim.
@@ -187,16 +187,16 @@ try {
 
   // Step 3b (direct): a node_modules change with no lockfile change
   // invalidates the M9 fingerprint.
+  // C19-L5 pin update: files >1 MiB are now chunk-content-hashed
+  // (within the total hash budget) and the unhashed fallback carries
+  // ctime/ino, so the old "fingerprint-invisible same-size edit"
+  // behavioural proof no longer exists — that edit is now SEEN
+  // (stricter, never false-clean). Cache hit vs re-run is proved via
+  // the retained fingerprint instead: a cache hit keeps it, a re-run
+  // re-caches under the new fingerprint.
   await check('M9 fingerprint invalidates on a node_modules-only change (no lockfile change)', async () => {
     clearProjectCheckCache();
-    // S12-L7 clones cached verdicts, so identity no longer proves a
-    // cache hit. Prove it behaviourally instead: pad App.tsx past the
-    // 1 MiB content-hash bound (fingerprint = mtime/size only), then a
-    // same-size edit with a pinned mtime is fingerprint-invisible —
-    // a cached verdict stays ok, a re-run would fail on the type
-    // error. The node_modules change must then force the re-run.
-    const pad = `//${'x'.repeat(1_100_000)}\n`;
-    const appClean = `${pad}import React from "react";\nexport const a: number = 1;\nexport default function App() { return <div>{a}</div>; }\n`;
+    const appClean = 'import React from "react";\nexport const a: number = 1;\nexport default function App() { return <div>{a}</div>; }\n';
     const appBroken = appClean.replace('const a: number', 'const a: string');
     assert.equal(appBroken.length, appClean.length, 'broken variant must be same-size');
     const d = makeSession('bvf-nm-inv', {
@@ -208,31 +208,42 @@ try {
     fs.utimesSync(appPath, fixedTime, fixedTime);
     const first = await checkProjectImportsAndTypes(d);
     assert.equal(first.ok, true);
+    const fpClean = projectCheckCacheFingerprintForTests(d);
+    assert.ok(fpClean, 'clean verdict must be cached under a fingerprint');
     const second = await checkProjectImportsAndTypes(d);
     assert.notEqual(second, first, 'cached verdict must be a clone, not the stored object');
     assert.deepStrictEqual(second, first, 'unchanged files must return the cached result');
+    assert.equal(projectCheckCacheFingerprintForTests(d), fpClean, 'cache hit keeps the retained fingerprint');
+    // C19-L5: a same-size/same-mtime type-error edit is now seen by
+    // the content hash — the cached clean verdict must NOT replay.
     fs.writeFileSync(appPath, appBroken, 'utf-8');
     fs.utimesSync(appPath, fixedTime, fixedTime);
-    const stillCached = await checkProjectImportsAndTypes(d);
-    assert.equal(stillCached.ok, true, 'fingerprint-invisible edit must still serve the cached verdict (proves the cache hit)');
+    const seen = await checkProjectImportsAndTypes(d);
+    assert.equal(seen.ok, false, 'same-size edit must invalidate (C19-L5 content hash), never replay clean');
+    assert.match(JSON.stringify(seen.issues), /TS2322/, 're-run verdict must carry the real type error');
+    // Restore clean, re-cache, then a node_modules-ONLY change (no
+    // lockfile, no source edit) must force a re-run: the retained
+    // fingerprint moves to the new inventory.
+    fs.writeFileSync(appPath, appClean, 'utf-8');
+    fs.utimesSync(appPath, fixedTime, fixedTime);
+    const reclean = await checkProjectImportsAndTypes(d);
+    assert.equal(reclean.ok, true);
+    const fpReclean = projectCheckCacheFingerprintForTests(d);
     fs.mkdirSync(path.join(d, 'node_modules', 'fake-pkg'), { recursive: true });
     fs.writeFileSync(path.join(d, 'node_modules', 'fake-pkg', 'package.json'), JSON.stringify({ name: 'fake-pkg', version: '1.0.0' }), 'utf-8');
     const third = await checkProjectImportsAndTypes(d);
-    assert.equal(third.ok, false, 'adding a node_modules entry must invalidate the cache even with no lockfile change (re-run sees the type error)');
-    assert.match(JSON.stringify(third.issues), /TS2322/, 're-run verdict must carry the real type error');
+    assert.equal(third.ok, true, 'clean sources still pass after the node_modules-only change');
+    assert.notEqual(projectCheckCacheFingerprintForTests(d), fpReclean, 'adding a node_modules entry must invalidate the cache even with no lockfile change (re-run re-caches under the new fingerprint)');
   });
 
   // Step 3a (direct): targeted invalidation drops only that dir's entry.
   await check('invalidateProjectCheckCache drops only the named dir entry', async () => {
     clearProjectCheckCache();
-    // Same behavioural proof as the M9 check above (S12-L7 clones make
-    // identity meaningless): both dirs get a fingerprint-invisible
-    // same-size/same-mtime type error after their first verdict; only
-    // the invalidated dir may re-run and see it.
-    const pad = `//${'x'.repeat(1_100_000)}\n`;
-    const appClean = `${pad}import React from "react";\nexport const a: number = 1;\nexport default function App() { return <div>{a}</div>; }\n`;
+    // C19-L5 pin update (see M9 above): prove targeted invalidation
+    // via retained fingerprints + a real re-run verdict, not via a
+    // fingerprint-invisible edit (which no longer exists).
+    const appClean = 'import React from "react";\nexport const a: number = 1;\nexport default function App() { return <div>{a}</div>; }\n';
     const appBroken = appClean.replace('const a: number', 'const a: string');
-    const fixedTime = new Date(1700000000000);
     const dX = makeSession('bvf-inv-x', {
       'package.json': JSON.stringify({ name: 'bvf-inv-x', dependencies: { react: '^19.0.0' } }),
       'src/App.tsx': appClean,
@@ -241,22 +252,24 @@ try {
       'package.json': JSON.stringify({ name: 'bvf-inv-y', dependencies: { react: '^19.0.0' } }),
       'src/App.tsx': appClean,
     });
-    for (const d of [dX, dY]) fs.utimesSync(path.join(d, 'src', 'App.tsx'), fixedTime, fixedTime);
     const firstX = await checkProjectImportsAndTypes(dX);
     const firstY = await checkProjectImportsAndTypes(dY);
     assert.equal(firstX.ok, true);
     assert.equal(firstY.ok, true);
-    for (const d of [dX, dY]) {
-      fs.writeFileSync(path.join(d, 'src', 'App.tsx'), appBroken, 'utf-8');
-      fs.utimesSync(path.join(d, 'src', 'App.tsx'), fixedTime, fixedTime);
-    }
+    const fpY = projectCheckCacheFingerprintForTests(dY);
+    assert.ok(projectCheckCacheFingerprintForTests(dX), 'X verdict cached');
+    assert.ok(fpY, 'Y verdict cached');
     invalidateProjectCheckCache(dX);
+    assert.equal(projectCheckCacheFingerprintForTests(dX), null, 'named dir entry dropped');
+    assert.equal(projectCheckCacheFingerprintForTests(dY), fpY, 'other sessions must keep their cached verdict');
+    const stillY = await checkProjectImportsAndTypes(dY);
+    assert.notEqual(stillY, firstY, 'cached verdict must be a clone, not the stored object');
+    assert.deepStrictEqual(stillY, firstY, 'other sessions must keep their cached verdict');
+    assert.equal(projectCheckCacheFingerprintForTests(dY), fpY, 'Y still served from cache');
+    fs.writeFileSync(path.join(dX, 'src', 'App.tsx'), appBroken, 'utf-8');
     const thirdX = await checkProjectImportsAndTypes(dX);
-    const thirdY = await checkProjectImportsAndTypes(dY);
     assert.equal(thirdX.ok, false, 'invalidated dir must re-run the check and see the type error');
     assert.match(JSON.stringify(thirdX.issues), /TS2322/, 're-run verdict must carry the real type error');
-    assert.notEqual(thirdY, firstY, 'cached verdict must be a clone, not the stored object');
-    assert.deepStrictEqual(thirdY, firstY, 'other sessions must keep their cached verdict');
   });
 
   // Step 3a (direct, H7 half): same-size edit with a pinned mtime keeps

@@ -1292,6 +1292,16 @@ export function scriptUsesWatchMode(script: string): boolean {
     const head = segmentHead(seg.text);
     const rest = words.slice(1);
     const hasWatchFlag = rest.some((w) => w === '-w' || w === '--watch' || w.startsWith('--watch='));
+    // A19-L2/VER-L6: vitest/jest (etc.) watch flags hang the runner —
+    // the C19-L2 segment-head rewrite dropped these heads, so
+    // `vitest run --watch` was strip-and-run instead of refused.
+    const hasRunnerWatchFlag = rest.some((w) => w === '--watch' || w === '--watchAll' || w.startsWith('--watch=') || w.startsWith('--watchAll='));
+    const effHead = (head === 'npx' || head === 'bunx')
+      ? (rest.filter((w) => !w.startsWith('-'))[0] ?? '').replace(/^.*\//, '')
+      : ((head === 'pnpm' || head === 'yarn') && words[1] === 'exec')
+        ? (words[2] ?? '').replace(/^.*\//, '')
+        : head;
+    if ((effHead === 'vitest' || effHead === 'jest' || effHead === 'mocha' || effHead === 'ava') && hasRunnerWatchFlag) return true;
     if (head === 'tsc' && hasWatchFlag) return true;
     if (head === 'npx' || head === 'bunx') {
       const cmd = rest.filter((w) => !w.startsWith('-'));
@@ -1303,6 +1313,8 @@ export function scriptUsesWatchMode(script: string): boolean {
       if (cmd === 'tsc' && hasWatchFlag) return true;
       if (cmd === 'vite' && words[3] !== 'build') return true;
     }
+    // VER-L6: `vite build --watch` never exits either.
+    if ((effHead === 'vite' || effHead === 'next' || effHead === 'astro' || effHead === 'nuxt' || effHead === 'rollup' || effHead === 'esbuild' || effHead === 'parcel') && hasWatchFlag) return true;
     if (head === 'vite' && rest[0] !== 'build') return true;
     if ((head === 'next' || head === 'astro' || head === 'nuxt') && rest[0] === 'dev') return true;
     if ((head === 'npm' || head === 'pnpm' || head === 'yarn') && rest[0] === 'run' && rest[1] === 'dev') return true;

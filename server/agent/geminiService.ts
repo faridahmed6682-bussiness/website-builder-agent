@@ -4862,11 +4862,29 @@ export function verifyPreviewTargetRefusal(rawTarget: string, execCtx?: ToolExec
     }
     const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
     const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+    // Path first: a non-/projects/ target is refused as such whatever
+    // its port (the port check below must not mask that reason).
+    if (!u.pathname.startsWith('/projects/')) {
+      return `verify_live_preview only verifies preview pages under /projects/ — ${target} is outside it.`;
+    }
     // Pass3 C17-M2: loopback targets only on THIS server's port —
     // any-port loopback was a blind GET oracle against other
-    // loopback services.
+    // loopback services. Own port mirrors server.ts resolvePort:
+    // --port/--port= flag, then PORT env, then 3000 — a server
+    // started with --port must still verify its own preview.
     if (isLoopback) {
-      const serverPort = String(Number(process.env.PORT) || 3000);
+      const validPort = (v: string | undefined): number | null => {
+        const n = Number(v);
+        return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : null;
+      };
+      const flagIdx = process.argv.indexOf('--port');
+      const eqFlag = process.argv.find((a) => a.startsWith('--port='));
+      const serverPort = String(
+        (flagIdx !== -1 ? validPort(process.argv[flagIdx + 1]) : null)
+        ?? (eqFlag ? validPort(eqFlag.split('=')[1]) : null)
+        ?? validPort(process.env.PORT)
+        ?? 3000,
+      );
       if ((u.port || '80') !== serverPort) {
         return `verify_live_preview only verifies this server's own preview pages — ${target} is on a different loopback port.`;
       }
@@ -4884,9 +4902,6 @@ export function verifyPreviewTargetRefusal(rawTarget: string, execCtx?: ToolExec
     }
     if (!isLoopback && !isOwnOrigin) {
       return `verify_live_preview only verifies this site's own preview pages — ${target} is not the site's own origin.`;
-    }
-    if (!u.pathname.startsWith('/projects/')) {
-      return `verify_live_preview only verifies preview pages under /projects/ — ${target} is outside it.`;
     }
     return sessionRefusal(u.pathname);
   }
@@ -7235,6 +7250,7 @@ export function hashCompileOutput(output: string): string {
 interface CompileFailureEntry {
   hash: string;
   seenByVerify: boolean;
+  seenByCompile: boolean;
 }
 /** RAM S10 (R05 U2): FIFO cap — a project whose last compile failed
  * used to keep its entry for the process lifetime. Evicting the
@@ -7258,7 +7274,7 @@ export function noteCompileFailure(
   if (!prev || prev.hash !== hash) {
     // Delete first so a re-noted project refreshes its FIFO position.
     compileFailureTracking.delete(key);
-    compileFailureTracking.set(key, { hash, seenByVerify: Boolean(opts?.fromVerify) });
+    compileFailureTracking.set(key, { hash, seenByVerify: Boolean(opts?.fromVerify), seenByCompile: !opts?.fromVerify });
     while (compileFailureTracking.size > COMPILE_FAILURE_TRACKING_MAX_ENTRIES) {
       const oldest = compileFailureTracking.keys().next().value;
       if (oldest === undefined) break;
@@ -7273,9 +7289,16 @@ export function noteCompileFailure(
     }
     return true;
   }
-  // C19-M1: compile_applet/run_build between verifies repeating the
-  // failure the verify dispatch already counted is NOT a new charge.
-  if (prev.seenByVerify) return false;
+  // C19-M1: per-channel arming. The FIRST compile sighting of a
+  // failure the verify dispatch already counted is NOT a new charge
+  // (it re-arms the compile channel); a compile repeat after that —
+  // including one whose channel was armed before the verify sightings
+  // (shop-repair sequence) — flags as before. The old
+  // seenByVerify-forever rule made every later compile free.
+  if (!prev.seenByCompile) {
+    prev.seenByCompile = true;
+    return false;
+  }
   return true;
 }
 
@@ -7487,6 +7510,16 @@ export function scriptUsesWatchMode(script: string): boolean {
     const head = segmentHead(seg.text);
     const rest = words.slice(1);
     const hasWatchFlag = rest.some((w) => w === '-w' || w === '--watch' || w.startsWith('--watch='));
+    // A19-L2/VER-L6: vitest/jest (etc.) watch flags hang the runner —
+    // the C19-L2 segment-head rewrite dropped these heads, so
+    // `vitest run --watch` was strip-and-run instead of refused.
+    const hasRunnerWatchFlag = rest.some((w) => w === '--watch' || w === '--watchAll' || w.startsWith('--watch=') || w.startsWith('--watchAll='));
+    const effHead = (head === 'npx' || head === 'bunx')
+      ? (rest.filter((w) => !w.startsWith('-'))[0] ?? '').replace(/^.*\//, '')
+      : ((head === 'pnpm' || head === 'yarn') && words[1] === 'exec')
+        ? (words[2] ?? '').replace(/^.*\//, '')
+        : head;
+    if ((effHead === 'vitest' || effHead === 'jest' || effHead === 'mocha' || effHead === 'ava') && hasRunnerWatchFlag) return true;
     if (head === 'tsc' && hasWatchFlag) return true;
     if (head === 'npx' || head === 'bunx') {
       const cmd = rest.filter((w) => !w.startsWith('-'));
@@ -7498,6 +7531,8 @@ export function scriptUsesWatchMode(script: string): boolean {
       if (cmd === 'tsc' && hasWatchFlag) return true;
       if (cmd === 'vite' && words[3] !== 'build') return true;
     }
+    // VER-L6: `vite build --watch` never exits either.
+    if ((effHead === 'vite' || effHead === 'next' || effHead === 'astro' || effHead === 'nuxt' || effHead === 'rollup' || effHead === 'esbuild' || effHead === 'parcel') && hasWatchFlag) return true;
     if (head === 'vite' && rest[0] !== 'build') return true;
     if ((head === 'next' || head === 'astro' || head === 'nuxt') && rest[0] === 'dev') return true;
     if ((head === 'npm' || head === 'pnpm' || head === 'yarn') && rest[0] === 'run' && rest[1] === 'dev') return true;
@@ -8967,13 +9002,18 @@ async function runCompileAppletCheckInner(
       };
     }
     clearCompileFailureTracking(projectDir);
-    // C19-M2: suppressed uninstalled packages = advisory, not clean:
-    // no clean compile verdict (cache blocked), skip channel named.
+    // C19-M2: suppressed uninstalled packages = advisory pass, exactly
+    // like the type gate (typeGateResultFromCheck ok:true + named
+    // skip): the checker found no issue in the files it could check,
+    // so the verdict is a real PASS for a clean fixture — recording
+    // ok:false beside success:true/"Build succeeded" made every
+    // Sandpack/no-node_modules clean project fail verification
+    // forever. Honesty rides the buildTestSkipped note + the
+    // "NOT fully type-verified" message suffix below, never a
+    // false-clean claim (and never a false-fail verdict either).
     const suppressedPkgs = checkRes.suppressedUninstalledPackages ?? [];
     if (execCtx?.sessionId) {
-      recordCompileVerdict(execCtx.sessionId, suppressedPkgs.length > 0
-        ? { ok: false, typeErrors: false, atMs: Date.now() }
-        : { ok: true, typeErrors: false, atMs: Date.now() });
+      recordCompileVerdict(execCtx.sessionId, { ok: true, typeErrors: false, atMs: Date.now() });
     }
     if (suppressedPkgs.length > 0 && execCtx) {
       const note = `type gate: declared package(s) not installed locally (${suppressedPkgs.join(', ')}) — types degraded/substituted, not fully type-verified`;

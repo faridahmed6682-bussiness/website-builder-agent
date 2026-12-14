@@ -412,7 +412,9 @@ await check('F-03: Gemini loop reviewer pass is metered in the ledger', async ()
     (globalThis as { fetch: typeof fetch }).fetch = serveDir(sessionId) as typeof fetch;
     try {
       const res = await executeServerTool('verify_live_preview', {
-        targetUrl: `http://localhost:8787/projects/${sessionId}/index.html`,
+        // Pass3 C17-M2 pin: own-server loopback port only (3000 default);
+        // the fetch stub serves the template dir regardless of port.
+        targetUrl: `http://localhost:3000/projects/${sessionId}/index.html`,
         checkAllPages: true,
       }) as VerifyRes;
       await check(`S06 F-02: real ${name} template files pass checkAllPages as-is`, () => {

@@ -296,7 +296,15 @@ await check('L5: finalCheckGiveUpDecision also gives up on a 5th+ failure (not o
 // outstanding repair brief.
 await check('N4: fourth consecutive verify failure gives up honestly, after three repairs', async () => {
   const sessionId = 'r2-n4';
-  fs.mkdirSync(path.join(tmpDir, 'projects', sessionId), { recursive: true });
+  fs.mkdirSync(path.join(tmpDir, 'projects', sessionId, 'src'), { recursive: true });
+  // C19-M5 fixture update: a preview FETCH error alone is now infra
+  // (non-deterministic), so the old no-server fixture stops at the
+  // 3rd-round gate after 2 repairs and never reaches give-up. Seed a
+  // deterministic type error the repair writes never fix, so every
+  // verify fails deterministically and the N4 give-up path (3 repairs
+  // + 4th failure) is what this loop check exercises.
+  fs.writeFileSync(path.join(tmpDir, 'projects', sessionId, 'package.json'), JSON.stringify({ name: 'r2-n4', private: true, dependencies: {} }), 'utf-8');
+  fs.writeFileSync(path.join(tmpDir, 'projects', sessionId, 'src', 'broken.ts'), "export const n: number = 'oops';\n", 'utf-8');
   const target = `projects/${sessionId}/index.html`;
   const { text, chatRounds } = await driveGemini(sessionId, [
     [{ functionCall: { name: 'write_to_file', args: { TargetFile: target, CodeContent: VALID_PAGE } } }],

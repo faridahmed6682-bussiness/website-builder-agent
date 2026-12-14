@@ -349,14 +349,21 @@ await check('F5 checkPreviewPage routes a metadata URL through the allowlist (re
 await check('F5 verify_live_preview of a loopback /projects/ URL passes validation and fetches (404 from the test server)', async () => {
   const server = createServer((_req, res) => { res.writeHead(404, { 'content-type': 'text/html' }); res.end(''); });
   await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', () => { resolve(); }); });
+  const prevPort = process.env.PORT;
   try {
     const addr = server.address();
     assert.ok(addr && typeof addr === 'object', 'test server did not bind');
+    // Pass3 C17-M2 pin: loopback preview is own-port only — this test
+    // server stands in as THIS server, so declare its ephemeral port
+    // as the server port. Foreign loopback ports stay refused (unit
+    // matrix above: localhost:8787).
+    process.env.PORT = String(addr.port);
     const r = await toolB('verify_live_preview', { targetUrl: `http://127.0.0.1:${String(addr.port)}/projects/session_b/index.html` }) as Record<string, unknown>;
     assert.equal(r.ok, false, `404 page must not verify ok: ${JSON.stringify(r)}`);
     assert.equal(r.status, 404, `expected the fetch to reach the server (404), got ${JSON.stringify(r)}`);
     assert.equal(r.error, undefined, `validation must have passed, got ${JSON.stringify(r)}`);
   } finally {
+    if (prevPort === undefined) delete process.env.PORT; else process.env.PORT = prevPort;
     await new Promise<void>((resolve) => { server.close(() => { resolve(); }); });
   }
 });

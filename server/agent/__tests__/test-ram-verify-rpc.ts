@@ -674,7 +674,7 @@ await check('AUDIT3 H6: huge .env harvest is capped to the head, values never sh
   assert.ok(!stubText.includes('secret'), 'values must never ship');
   await fs.rm(projEnv, { recursive: true, force: true });
 });
-await check('AUDIT2 F1: collect reports symlink/empty-dir/exec-bit/env-stub drops', async () => {
+await check('AUDIT2 F1: collect reports symlink/env-stub drops; empty-dir/exec-bit carried (C19-L7)', async () => {
   const projDrop = await fs.mkdtemp(path.join(os.tmpdir(), 'wba-verify-drops-'));
   await fs.mkdir(path.join(projDrop, 'src'), { recursive: true });
   await fs.mkdir(path.join(projDrop, 'empty', 'nested'), { recursive: true });
@@ -684,11 +684,21 @@ await check('AUDIT2 F1: collect reports symlink/empty-dir/exec-bit/env-stub drop
   await fs.writeFile(path.join(projDrop, '.env'), 'VITE_API=real-value');
   await fs.symlink(path.join(projDrop, 'src', 'a.ts'), path.join(projDrop, 'src', 'link.ts'));
   let drops: string[] = [];
-  const files = await collectProjectFiles(projDrop, undefined, { onFidelityDrop: (d) => { drops = d; } });
+  let emptyDirs: string[] = [];
+  const files = await collectProjectFiles(projDrop, undefined, {
+    onFidelityDrop: (d) => { drops = d; },
+    onEmptyDirs: (d) => { emptyDirs = d; },
+  });
   assert.ok(files);
-  for (const expected of ['symlink', 'empty-dir', 'exec-bit', 'env-stub']) {
+  for (const expected of ['symlink', 'env-stub']) {
     assert.ok(drops.includes(expected), `${expected} in ${drops.join(',')}`);
   }
+  // C19-L7 pin: empty dirs + exec bit now ride the payload (emptyDirs
+  // job field + per-file mode), so they are NOT fidelity drops.
+  assert.ok(!drops.includes('empty-dir') && !drops.includes('exec-bit'), `carried, not dropped: ${drops.join(',')}`);
+  assert.ok(emptyDirs.includes('empty') && emptyDirs.includes('empty/nested'), `empty dirs carried: ${emptyDirs.join(',')}`);
+  const runSh = files.find((f) => f.path === 'run.sh');
+  assert.ok(runSh && ((runSh.mode ?? 0) & 0o111) !== 0, 'exec bit carried in file mode');
   assert.ok(!files.some((f) => f.path === 'src/link.ts'));
   await fs.rm(projDrop, { recursive: true, force: true });
 });
