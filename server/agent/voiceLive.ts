@@ -2172,11 +2172,24 @@ export class VoiceLiveSession {
         }
         if (typeof msg.conversationId === 'string' && msg.conversationId.trim()) {
           const requestedId = msg.conversationId;
+          // Pass3 C08-L3 made this config frame the ONLY carrier of
+          // the conversation id, so the bind must not lose a race
+          // with `ready`: a same-pairing chat binds synchronously
+          // here; the async uid-recovery path below may still apply
+          // after ready, as long as no turn has been spoken yet
+          // (receipt above was already gated pre-ready/pre-turn, so
+          // A08-08's mid-call switch refusal is unchanged).
+          const syncBound = bindVoiceConversationId(requestedId, this.ownerKey);
+          if (syncBound !== null) {
+            this.conversationId = syncBound;
+            this.requestedConversationId = requestedId;
+            break;
+          }
           void bindVoiceConversationIdAsync(requestedId, this.ownerKey, {
             uid: this.resolvedGoogleSub ?? null,
             isAdmin: false,
           }).then((bound) => {
-            if (this.isClosed() || this.ready || this.turnSeq > 0) return;
+            if (this.isClosed() || this.turnSeq > 0 || this.pendingUser || this.pendingAssistant) return;
             if (bound === null) {
               this.sendToBrowser({ type: 'status', message: 'That voice conversation belongs to another browser — this call stays in its own conversation.' });
             } else {

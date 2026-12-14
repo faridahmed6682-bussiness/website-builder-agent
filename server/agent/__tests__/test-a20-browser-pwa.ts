@@ -496,7 +496,9 @@ await check('L47 static: repeated input failures show one transient notice', () 
 await check('L48 static: handleCloseTab reads the live tab list, not the stale prop', () => {
   const panelSrc = readSrc('src/components/LiveBrowserPanel.tsx');
   const at = panelSrc.indexOf('const handleCloseTab = ');
-  const body = panelSrc.slice(at, at + 1500);
+  // Pass3 C07-L6 lengthened the close handler (gone-only removal);
+  // slice to the next handler instead of a fixed window.
+  const body = panelSrc.slice(at, panelSrc.indexOf('const handleType = ', at));
   assert.ok(body.includes('tabsRef.current'), 'the next active tab must come from tabsRef');
   assert.ok(body.includes('activeTabIdRef.current'), 'the active-tab check must use the live ref');
   assert.ok(!body.includes('const remaining = tabs.filter'), 'the stale-prop computation must be gone');

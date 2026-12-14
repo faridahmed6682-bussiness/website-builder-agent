@@ -1944,6 +1944,7 @@ export async function startServer() {
     const pairingId = resolvePairingId(req);
     let uid: string | null = null;
     let isAdmin = false;
+    let bearerInvalid = false;
     const authHeader = req.headers.authorization;
     if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
       try {
@@ -1951,11 +1952,18 @@ export async function startServer() {
         uid = profile.uid;
         isAdmin = roleForEmail(profile.email, profile.email_verified) === 'admin';
       } catch {
-        // Pass2 B01-L8: invalid Bearer — no slot fallback (fail closed).
-        return 'unknown';
+        // Pass2 B01-L8: invalid Bearer — no slot fallback (fail closed
+        // for everyone else). The recorded OWNER pairing is an
+        // independent credential, though: a stale/expired token in
+        // the owner's own browser must not lock the owner out of
+        // jobs/live/voice (the chat path already bypasses the owner
+        // here). Owner continues with uid=null, isAdmin=false — no
+        // slot identity is ever attributed to the invalid Bearer.
+        if (!ownerRequest) return 'unknown';
+        bearerInvalid = true;
       }
     }
-    if (!uid && pairingId) {
+    if (!uid && !bearerInvalid && pairingId) {
       try {
         const identity = await getGoogleIdentity(pairingId);
         if (identity) {
@@ -1963,7 +1971,10 @@ export async function startServer() {
           isAdmin = identity.role === 'admin';
         }
       } catch {
-        return 'unknown';
+        // Same owner rule: the slot identity is not needed to allow
+        // the recorded owner pairing (env keys are visible to it);
+        // everyone else fails closed on an unreadable identity.
+        if (!ownerRequest) return 'unknown';
       }
     }
     if (ownerRequest || isAdmin) {

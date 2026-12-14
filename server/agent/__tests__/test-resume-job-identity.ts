@@ -259,7 +259,9 @@ async function main(): Promise<void> {
       assert.ok(callAt !== -1, 'resume must drive the detached turn registry');
       const callText = orchText.slice(callAt, orchText.indexOf('resumeFromRestart: true,', callAt));
       assert.ok(callText.includes("pairingId: cp.ownerKey && cp.ownerKey !== 'legacy' ? cp.ownerKey : null"), 'resume hands the checkpoint pairingId to the turn, never legacy as a pairingId');
-      assert.ok(orchText.slice(resumeAt, callAt).includes('resolveCheckpointedUid(cp)'), 'resume revalidates the checkpointed uid before launch');
+      // Pass3 C04-M2: uid revalidation runs bounded-concurrency over
+      // toResume before the launch loop.
+      assert.ok(orchText.slice(resumeAt, callAt).includes('googleSubs[idx] = await resolveCheckpointedUid(toResume[idx])'), 'resume revalidates the checkpointed uid before launch');
       assert.ok(callText.includes('googleSub: googleSubs[i]'), 'resume passes the checkpointed VERIFIED uid only after revalidation (Fix 4) — not a frozen ownerKey-derived uid — so a re-sign-in that minted a new pairing cannot strand the resume under the old slot');
       assert.equal(callText.includes('googleSub: checkpointedGoogleSub(cp)'), false, 'resume never passes the raw checkpointed uid without revalidation');
       assert.equal(callText.includes('googleSub: cp.ownerKey'), false, 'resume never derives the uid from the frozen ownerKey');

@@ -309,21 +309,24 @@ await check('S03 M2 cross-pairing harvest is refused (no worker call)', async ()
 });
 await check('S03 M2 the owner harvests its own tab and resumes', async () => {
   fetchLog.length = 0;
-  await recordBrowseJob('job-x', PAIRING_OWNER, WORKER_URL);
+  // Pass3 C07-L9: recordBrowseJob is keep-first on owner mismatch —
+  // job-x already belongs to pairing B and can never transfer to the
+  // owner, so the owner's own job gets its own id.
+  await recordBrowseJob('job-x-owner', PAIRING_OWNER, WORKER_URL);
   const out = await resume(
-    { jobId: 'job-x', sessionId: 'live-a' },
+    { jobId: 'job-x-owner', sessionId: 'live-a' },
     { sessionId: 'session_a', pairingId: PAIRING_OWNER },
   );
   assert.strictEqual(out.success, true, JSON.stringify(out));
   const msg = typeof out.message === 'string' ? out.message : '';
   assert.ok(msg.includes('1 harvested cookie'), msg);
   assert.ok(fetchLog.some((c) => c.includes('/api/live/live-a/cookies')), `cookies never harvested: ${JSON.stringify(fetchLog)}`);
-  assert.ok(fetchLog.some((c) => c.includes('/api/job/job-x/resume')), `job never resumed: ${JSON.stringify(fetchLog)}`);
+  assert.ok(fetchLog.some((c) => c.includes('/api/job/job-x-owner/resume')), `job never resumed: ${JSON.stringify(fetchLog)}`);
 });
 await check('S03 M2 the turn default tab (own) passes without a sessionId arg', async () => {
-  await recordBrowseJob('job-x', PAIRING_OWNER, WORKER_URL);
+  await recordBrowseJob('job-x-owner', PAIRING_OWNER, WORKER_URL);
   const out = await resume(
-    { jobId: 'job-x' },
+    { jobId: 'job-x-owner' },
     { sessionId: 'session_a', pairingId: PAIRING_OWNER, liveSessionId: 'live-a' },
   );
   assert.strictEqual(out.success, true, JSON.stringify(out));

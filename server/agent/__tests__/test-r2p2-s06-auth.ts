@@ -199,7 +199,8 @@ try {
     assert.ok(signin.indexOf('isPairingRevoked') !== -1 && signin.indexOf('isPairingRevoked') < signin.indexOf('storeFirebaseIdentity'), 'revocation checked before store');
     assert.ok(signin.indexOf('ensurePairingRegistryReady') < signin.indexOf('storeFirebaseIdentity'), 'hydrate before store');
     const discAt = serverSrc.indexOf("app.post('/api/google/disconnect'");
-    assert.ok(serverSrc.slice(discAt, discAt + 1400).includes('relinquishOwnerPairing'), 'disconnect must relinquish owner flag');
+    // Pass3 lengthened disconnect (identity checks before relinquish).
+    assert.ok(serverSrc.slice(discAt, discAt + 3600).includes('relinquishOwnerPairing(pairingId)'), 'disconnect must relinquish owner flag');
     const setupAt = serverSrc.indexOf("app.post('/api/firebase/setup'");
     const setup = serverSrc.slice(setupAt, setupAt + 2600);
     assert.ok(setup.includes('result.warning') && setup.includes('result.verified ?'), 'setup must mirror unverified warning');

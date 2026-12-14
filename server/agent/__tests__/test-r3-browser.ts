@@ -160,6 +160,10 @@ const realFetch = globalThis.fetch;
 globalThis.fetch = async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
   if (url.includes('/health')) return jsonResponse({ ok: true });
+  // Pass3 C07-H1: non-owner live start probes the saved sign-in
+  // stores first — answer stored:false so the gate allows the start
+  // (an unanswered probe correctly fails closed with 503).
+  if (url.includes('/api/live/google-cookies') || url.includes('/api/live/site-cookies')) return jsonResponse({ stored: false });
   if (url.includes('/api/live/aged-1')) return jsonResponse({ id: 'aged-1', url: 'https://example.com' });
   if (url.includes('/api/live/start')) return jsonResponse({ sessionId: 'new-1', url: 'https://example.com' });
   return realFetch(input, init);

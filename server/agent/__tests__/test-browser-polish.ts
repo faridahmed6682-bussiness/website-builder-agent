@@ -161,7 +161,9 @@ await check('buildReaderExpression: under the 4000-char evaluate cap', () => {
   assert.ok(expr.includes("querySelector('article')"), 'the expression must prefer <article>');
   assert.ok(expr.includes("querySelector('main')"), 'the expression must fall back to <main>');
   assert.ok(expr.includes('NAV'), 'the expression must strip navigation');
-  assert.ok(expr.includes('slice(0, 8001)'), 'the expression must cap text at 8001 chars');
+  // Pass3 C07-M5: cap is a named const in the expression now.
+  assert.ok(expr.includes('const cap = 8001;'), 'the expression must cap text at 8001 chars');
+  assert.ok(expr.includes('slice(0, cap)'), 'the expression must slice text to the cap');
 });
 
 await check('liveReaderText: returns title + article text', async () => {
