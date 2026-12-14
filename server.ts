@@ -43,7 +43,7 @@ import { CODING_SKILLS_REGISTRY, getSkillByName } from './server/agent/skillsReg
 import { getFirebaseStatus, storeFirebaseConfig, deleteFirebaseConfig, parseFirebaseWebConfig, parseGoogleServicesJson, addFirebaseToProject, deployFirebaseHosting } from './server/agent/firebaseConnect.ts';
 import { getGitHubConnection, getGitHubToken, getGitHubTokenWithError, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthStateOwner, peekOAuthStateOwner, burnOAuthState, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, deleteStoredGitHubToken, disconnectGitHubToken, tokenRepoScope, revokeOAuthToken } from './server/agent/githubAuth.ts';
 import { isGoogleSignInConfigured, verifyFirebaseIdToken, storeFirebaseIdentity, getGoogleConnection, disconnectFirebaseIdentity, getGoogleIdentity, isGoogleIdentityReadError, GOOGLE_IDENTITY_READ_FAILED, adoptLegacyIdentityForPairing, isDeployedEnvironment, roleForEmail, readLegacyIdentity } from './server/agent/googleSignIn.ts';
-import { canRestoreServerKeys, isKeyPoolReadFailed, isPoolStoreAvailable, probeKeyPoolStore } from './server/agent/userKeyPools.ts';
+import { canRestoreServerKeys, isKeyPoolReadFailed, isKeyPoolDocInvalid, isPoolStoreAvailable, probeKeyPoolStore } from './server/agent/userKeyPools.ts';
 import { listCloudSessions, getCloudSession, saveCloudSession, deleteCloudSession } from './server/agent/cloudSessions.ts';
 import { claimSession, projectDirStem, countSessionsForOwner, hasSessionAccessNoClaim, listSessionIdsForOwner, withProjectDirLock } from './server/agent/sessionOwnership.ts';
 import { decodeStaticPath, isLoopbackAddress, validPort, trustProxyEnabled, isCrossSiteMutation, mintShareToken, verifyShareToken, shareTokenExpiry, normalizeRoutePath, throttleIpKey, makeLogLimiter, SlidingWindowBuckets, checkTwoBucketSets, normalizeStaticSegment, verifiedShareBucketKey, apiGuardFamily, ReservationLedger } from './server/agent/auditPass1Guards.ts';
@@ -83,7 +83,7 @@ import { canonicalizePath, canonicalInside } from './server/agent/pathSafety.ts'
 import { createJob, listJobs, getJob, cancelJob, cancelJobsForPairing, startJobWorker, stopJobWorker, flushJobsToCloud, JOB_QUEUE_FULL_MESSAGE, JOB_PAIRING_QUOTA_MESSAGE, MAX_JOB_PROMPT_CHARS, JobDeferredError, referencedJobPairingIds, type Job } from './server/agent/jobs.ts';
 import { mountRouter, routerStatus, routerUsageSummary, flushRouterUsage } from './server/router/index.ts';
 import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion, flushPersistedUsage } from './server/agent/usage.ts';
-import { addRouterKey, addRouterKeysBulk, isRouterKeyDuplicate, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo, hasAnyRouterKey, hasOwnRouterKey, type RouterProvider } from './server/router/keys.ts';
+import { addRouterKey, addRouterKeysBulk, isRouterKeyDuplicate, invalidatePoolDuplicateCache, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo, hasAnyRouterKey, hasOwnRouterKey, type RouterProvider } from './server/router/keys.ts';
 import { classifyTask } from './server/agent/llmClient.ts';
 import { freeTierEnabled, shouldApplyFreeTierCaps, admitFreeTurn, releaseFreeSlot, ensureFreeTierCapsReady, noteFreeTierOwnerTurnStart, noteFreeTierOwnerTurnEnd, touchFreeTierOwnerTurn, touchFreeSlot, freeTierVisitorStatus, FREE_TIER_MESSAGES } from './server/agent/freeTierCaps.ts';
 import { freeProviderLaneStatus, validateFreeProviderRegistryAtBoot, isFreeTierConfigured } from './server/agent/freeProviders.ts';
@@ -103,8 +103,7 @@ import {
   stopDetachedAdmission,
   getLastTurnFiles,
   loadSecrets, 
-  saveSecrets, 
-  mergeSecretsSave,
+  mergeSecretsSave, mutateSecrets,
   testApiKey, 
   fetchLiveProviderModels,
   getKeyPoolStatus,
@@ -961,7 +960,7 @@ export interface RejectedSecretKey {
 }
 
 /** Phase 5: validate + normalize a user-supplied Gemini project label.
- * Rules: text only, trimmed, at most 64 chars, charset [A-Za-z0-9_-].
+ * Rules: text only, trimmed, at most 40 chars, charset [A-Za-z0-9_-].
  * A blank / absent label means "no label" (the key is its own project
  * unit). The failure reason is plain words — it is shown to the user, so
  * it must never contain provider detail. */
@@ -973,7 +972,7 @@ export function normalizeProjectId(value: unknown): NormalizeProjectIdResult {
   if (typeof value !== 'string') return { ok: false, reason: 'Project label must be text.' };
   const trimmed = value.trim();
   if (!trimmed) return { ok: true, projectId: undefined };
-  if (trimmed.length > 64) return { ok: false, reason: 'Project label is too long — use at most 64 characters.' };
+  if (trimmed.length > 40) return { ok: false, reason: 'Project label is too long — use at most 40 characters.' };
   if (!/^[A-Za-z0-9_-]+$/.test(trimmed)) return { ok: false, reason: 'Project label may only use letters, numbers, "-" and "_".' };
   return { ok: true, projectId: trimmed };
 }
@@ -2025,6 +2024,8 @@ export async function startServer() {
     const status = freeTierVisitorStatus({ pairingId, ip: req.ip ?? null, uid });
     res.json({
       freeTierAvailable: status.available,
+      freeTierChatAvailable: status.chatAvailable,
+      freeTierCodingAvailable: status.codingAvailable,
       freeTierBusy: status.busy,
       dailyLimit: status.dailyLimit,
       remainingToday: status.remainingToday,
@@ -2931,6 +2932,9 @@ export async function startServer() {
       const heartbeat = setInterval(() => { if (freeSlotId) touchFreeSlot(freeSlotId); if (ownerTurnTracked) touchFreeTierOwnerTurn(); }, 30_000);
       heartbeat.unref?.();
       let sessionChecked: boolean = false;
+      let routeHandedOff = false;
+      let detached: ReturnType<typeof startDetachedChatTurn> | undefined;
+      try { // C11-M7: heartbeat/slot/owner-count owned until handoff
       // Verified caller identity resolved by the free-tier block
       // below (mirrored out so the session check can bind/recover by
       // uid without a second token verification).
@@ -3002,7 +3006,12 @@ export async function startServer() {
           if (!hasOwnKeys && !isAdmin && !eligibilityUnknown && !useFreeLanesOptIn) {
             for (const k of clientKeys) {
               if (!k.isActive || typeof k.apiKey !== 'string' || !k.apiKey.trim()) continue;
-              if (await isKeyUsable(k.provider, k.apiKey.trim(), uid).catch(() => false)) { hasOwnKeys = true; break; }
+              const v = k.apiKey.trim();
+              const shapeOk = k.provider === 'gemini' ? (v.startsWith('AIza') || v.startsWith('AQ.'))
+                : k.provider === 'groq' ? v.startsWith('gsk_')
+                : k.provider === 'openrouter' ? v.startsWith('sk-or-v1-') : v.length >= 8;
+              if (!shapeOk) continue; // C11-M2
+              if (await isKeyUsable(k.provider, v, uid).catch(() => false)) { hasOwnKeys = true; break; }
             }
           }
           if (!hasOwnKeys && !isAdmin && !eligibilityUnknown && !useFreeLanesOptIn) {
@@ -3144,7 +3153,6 @@ export async function startServer() {
       // settles — a client disconnect ends only this wait, never the
       // turn. Explicit Stop/cancel (/api/gemini/cancel) is still the
       // only way a client ends a turn early.
-      let detached: ReturnType<typeof startDetachedChatTurn>;
       try {
         detached = startDetachedChatTurn({
           ...parsed,
@@ -3174,7 +3182,8 @@ export async function startServer() {
       // Slot/owner release on turn settle (done/error/cancel) —
       // attached to the detached promise so a client disconnect
       // cannot leak the free concurrency slot.
-      void detached.promise.then(
+      routeHandedOff = true;
+      void detached!.promise.then(
         () => {
           turnAdmission.release();
           clearInterval(heartbeat);
@@ -3188,6 +3197,15 @@ export async function startServer() {
           if (ownerTurnTracked) noteFreeTierOwnerTurnEnd();
         },
       );
+      } catch (routeErr: unknown) {
+        if (!routeHandedOff) {
+          clearInterval(heartbeat);
+          if (freeSlotId) releaseFreeSlot(freeSlotId);
+          if (ownerTurnTracked) noteFreeTierOwnerTurnEnd();
+        }
+        throw routeErr;
+      }
+      if (!detached) throw new Error('Chat turn failed to start');
       const activeTurn = await waitForDetachedTurnActive(detached.turnId, 15_000);
       if (!activeTurn && detached.status === 'running') {
         // B04-H3/B09-H2: still queued behind admission — answer with a
@@ -4869,10 +4887,10 @@ export async function startServer() {
     // listing (stricter than router visibility, where env-freellmapi
     // stays routable); legacy/null keys are visible symmetrically to
     // the whole owner pool. Non-env keys defer to the router rule.
-    if (k.id === 'env-freellmapi' || k.id.startsWith('env-')) return isOwnerKey(owner);
+    if (k.id === 'env-freellmapi' || k.id.startsWith('env-')) return isOwnerPairing(owner); // C02-M1 bare legacy owns nothing
     if (k.googleSub) return googleSub != null && k.googleSub === googleSub;
     const kOwner = k.addedBy ?? null;
-    if (kOwner === null || kOwner === 'legacy') return isOwnerKey(owner);
+    if (kOwner === null || kOwner === 'legacy') return isOwnerPairing(owner);
     return ownerMatches(kOwner, owner)
       && isRouterKeyVisibleTo({ id: k.id, source: k.id.startsWith('pool-') ? 'pool' : 'secrets', addedBy: k.addedBy ?? null, googleSub: k.googleSub ?? null }, owner, googleSub);
   }
@@ -4909,7 +4927,7 @@ export async function startServer() {
             group: k.group ?? null,
             // R1 L4: env keys are '****' for non-owner pairings — the
             // old 4+4 mask confirmed key identity across pairings.
-            apiKeyMasked: maskSecretApiKey(k.apiKey, k.id === 'env-freellmapi' || k.id.startsWith('env-'), isOwnerKey(owner)),
+            apiKeyMasked: maskSecretApiKey(k.apiKey, k.id === 'env-freellmapi' || k.id.startsWith('env-'), isOwnerPairing(owner)),
             status: st?.status || 'healthy',
             cooldownRemainingSec: st?.cooldownRemainingSec || 0,
             requestsThisMinute: st?.requestsThisMinute || 0,
@@ -4936,6 +4954,9 @@ export async function startServer() {
       // A restore-flagged POST without a verified Google identity is
       // refused outright; ordinary saves keep the old signed-out path.
       const googleSub = await googleSubForRequest(req);
+      if (!googleSub && ownerKeyForPairing(resolvePairingId(req)) === 'legacy' && rawKeys.length > 0) {
+        return res.status(403).json({ error: 'Pair this browser or sign in with Google first — keys added without a pairing cannot be kept as yours.' });
+      }
       if (bodyRecord(req).restore === true && !canRestoreServerKeys(googleSub)) {
         return res.status(401).json({ error: 'Sign in with Google first — restoring saved keys needs a signed-in account.' });
       }
@@ -4991,20 +5012,28 @@ export async function startServer() {
       // mergeSecretsSave keeps every key the caller does not own and
       // stamps the caller's keys with their pairing — and returns null
       // when a posted entry tries to modify another pairing's key.
-      const merged = mergeSecretsSave(current, accepted, ownerKeyForPairing(resolvePairingId(req)), googleSub);
-      if (!merged) {
+      // C02-M4: re-load + merge + save inside the secrets mutex
+      // (verification above used the earlier snapshot only to decide
+      // which keys are new).
+      const callerOwner = ownerKeyForPairing(resolvePairingId(req));
+      const mergeOutcome = await mutateSecrets(googleSub, (fresh) => {
+        const merged = mergeSecretsSave(fresh, accepted, callerOwner, googleSub);
+        if (!merged) return { save: null, result: 'forbidden' as const };
+        const perProvider = new Map<string, number>();
+        for (const k of merged) { if ((k.addedBy ?? null) === callerOwner || (googleSub && k.googleSub === googleSub)) perProvider.set(k.provider, (perProvider.get(k.provider) ?? 0) + 1); }
+        if ([...perProvider.values()].some((n) => n > 50)) return { save: null, result: 'too-many' as const };
+        return { save: merged, result: 'ok' as const };
+      });
+      if (mergeOutcome === 'forbidden') {
         return res.status(403).json({ error: 'One of the keys belongs to another browser.' });
       }
-      const callerOwner = ownerKeyForPairing(resolvePairingId(req));
-      const perProvider = new Map<string, number>();
-      for (const k of merged) { if ((k.addedBy ?? null) === callerOwner || (googleSub && k.googleSub === googleSub)) perProvider.set(k.provider, (perProvider.get(k.provider) ?? 0) + 1); }
-      if ([...perProvider.values()].some((n) => n > 50)) return res.status(400).json({ error: 'Too many keys for one provider — at most 50 per provider.' });
-      // Pass2 B28-M8: skip the whole-pool rewrite when nothing changed.
-      const stable = (list: KeyConfig[]): string => JSON.stringify(
-        [...list].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
-      );
-      if (stable(merged) !== stable(current)) await saveSecrets(merged);
-      invalidateLiveGate(); // Pass3 C01-M4: uid-keyed pools span pairings — clear all
+      if (mergeOutcome === 'too-many') return res.status(400).json({ error: 'Too many keys for one provider — at most 50 per provider.' });
+      invalidatePoolDuplicateCache(googleSub);
+      // Pass3 merge (F1+F2a): F1 C01-M4 clear-all (uid-keyed pools span
+      // pairings) is a superset of F2a's per-pairing invalidation; the
+      // per-provider cap + stable-skip rewrite now live inside
+      // mutateSecrets (C02-M4), so F1's inline copies are not repeated.
+      invalidateLiveGate();
       // R2P2 S04 L6: keys saved via the secrets pool seed the catalog
       // too (debounced; only when a genuinely new key was saved).
       if (hasNewKey && accepted.length) {
@@ -5179,7 +5208,7 @@ export async function startServer() {
         pool: poolStatus,
         googleSignedIn: googleSub !== null,
         lastSuccessfulKeyId: getLastSuccessfulKeyId(googleSub ?? owner),
-        hasEnvGeminiKey: isOwnerKey(owner) && !!process.env.GEMINI_API_KEY,
+        hasEnvGeminiKey: isOwnerPairing(owner) && !!process.env.GEMINI_API_KEY,
         // GEMINI_API_KEYS: one key per Google Cloud project (10 in the user's
         // case). Count only — values are never exposed.
         envGeminiKeyCount: poolStatus.filter((p) => p.id.startsWith('env-gemini-')).length,
@@ -5188,12 +5217,12 @@ export async function startServer() {
         envGroqKeyCount: poolStatus.filter((p) => p.id.startsWith('env-groq-')).length,
         envOpenRouterKeyCount: poolStatus.filter((p) => p.id.startsWith('env-openrouter-')).length,
         // FreeLLMAPI router status (env-seeded key only; the key value is never exposed)
-        hasEnvFreeLLMAPIKey: isOwnerKey(owner) && !!process.env.FREE_LLM_API_KEY,
+        hasEnvFreeLLMAPIKey: isOwnerPairing(owner) && !!process.env.FREE_LLM_API_KEY,
         // D18: show the URL the server actually uses (env override, else
         // the embedded router on this same port) — the old hardcoded
         // localhost:3001 default was a different service that no longer
         // exists since the merge.
-        freeLLMAPIUrl: isOwnerKey(owner) ? getFreeLLMAPIUrl() : null,
+        freeLLMAPIUrl: isOwnerPairing(owner) ? getFreeLLMAPIUrl() : null,
         freeLLMAPIEnvModel: (process.env.FREE_LLM_API_MODEL || 'auto:balanced').trim()
       });
     } catch (err: unknown) {
@@ -8159,8 +8188,13 @@ service cloud.firestore {
           rejected.push({ index: i, provider, hint, status: 'failed', reason: rowGroup.reason });
           continue;
         }
-        if (await isRouterKeyDuplicate(provider, rawKey, ownerKey, googleSub)) {
-          rejected.push({ index: i, provider, hint, status: 'exists', reason: 'This key is already in the pool.' });
+        try {
+          if (await isRouterKeyDuplicate(provider, rawKey, ownerKey, googleSub)) {
+            rejected.push({ index: i, provider, hint, status: 'exists', reason: 'This key is already in the pool.' });
+            continue;
+          }
+        } catch {
+          rejected.push({ index: i, provider, hint, status: 'failed', reason: 'Could not read your key pool — please try again.' });
           continue;
         }
         candidates.push({ index: i, provider, rawKey, hint, ...(label.projectId ? { projectId: label.projectId } : {}), ...(rowGroup.group ? { group: rowGroup.group } : {}) });
@@ -8188,7 +8222,13 @@ service cloud.firestore {
           for (const provider of ['gemini', 'groq', 'openrouter'] as RouterProvider[]) {
             const rows = verifiedRows.filter((r) => r.provider === provider);
             if (!rows.length) continue;
-            const results = await addRouterKeysBulk(provider, rows.map((r) => ({ value: r.rawKey, projectId: r.projectId, group: r.group })), ownerKey, googleSub);
+            let results;
+            try {
+              results = await addRouterKeysBulk(provider, rows.map((r) => ({ value: r.rawKey, projectId: r.projectId, group: r.group })), ownerKey, googleSub);
+            } catch {
+              for (const row of rows) rejected.push({ index: row.index, provider, hint: row.hint, status: 'failed', reason: 'Could not read your key pool — please try again.' });
+              continue;
+            }
             for (const result of results) {
               const row = rows[result.index];
               if (result.id) {
@@ -8237,8 +8277,12 @@ service cloud.firestore {
       if (!detectedSingle || detectedSingle !== provider) {
         return res.status(400).json({ error: detectedSingle ? `Key format looks like ${detectedSingle}, not ${provider} — it was not sent to the wrong provider.` : 'Unrecognized key format — expected Gemini (AIza…/AQ.…), Groq (gsk_…), or OpenRouter (sk-or-v1-…).' });
       }
-      if (await isRouterKeyDuplicate(provider, clean, ownerKey, googleSub)) {
-        return res.status(400).json({ error: 'This key is already in the pool.' });
+      try {
+        if (await isRouterKeyDuplicate(provider, clean, ownerKey, googleSub)) {
+          return res.status(400).json({ error: 'This key is already in the pool.' });
+        }
+      } catch {
+        return res.status(503).json({ error: 'Could not read your key pool — please try again.' });
       }
       // R2P1-S22-M1: the single-key path shares the key-test budget
       // (10/min per pairing/IP, same bucket as the batch and
@@ -8976,7 +9020,7 @@ service cloud.firestore {
       }
       return res.status(lastError?.status === 429 ? 429 : 502).json({ error: scrubKeyMaterial(lastError?.message || 'Groq Whisper failed on every configured key.') });
     } catch (err: unknown) {
-      if (isKeyPoolReadFailed(err) || isGoogleIdentityReadError(err)) {
+      if (isKeyPoolReadFailed(err) || isKeyPoolDocInvalid(err) || isGoogleIdentityReadError(err)) {
         return res.status(500).json({ error: scrubKeyMaterial(errMsg(err, 'Could not read your key pool — please try again.')) });
       }
       res.status(500).json({ error: scrubKeyMaterial(errMsg(err)) });

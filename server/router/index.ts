@@ -41,8 +41,8 @@ import {
   type TaskKind,
 } from '../agent/modelChain.ts';
 import { classifyTask } from '../agent/llmClient.ts';
-import { listRouterKeys, recordRouterKeyFailure, recordRouterKeySuccess, routerKeyStatus, routerKeyCounts, getRouterApiKey, hasAnyRouterKey, hasAnyConfiguredRouterKey, createPoolReadCache, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE, KEY_POOL_READ_FAILED_MESSAGE, KEY_POOL_READ_FAILED_CODE, type RouterProvider } from './keys.ts';
-import { isKeyPoolReadFailed } from '../agent/userKeyPools.ts';
+import { listRouterKeys, recordRouterKeyFailure, recordRouterKeySuccess, routerKeyStatus, routerKeyCounts, getRouterApiKey, hasAnyRouterKey, hasAnyConfiguredRouterKey, createPoolReadCache, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE, KEY_POOL_READ_FAILED_MESSAGE, KEY_POOL_READ_FAILED_CODE, KEY_POOL_DOC_INVALID_MESSAGE, type RouterProvider } from './keys.ts';
+import { isKeyPoolReadFailed, isKeyPoolDocInvalid, KEY_POOL_DOC_INVALID_CODE } from '../agent/userKeyPools.ts';
 import { keyFingerprint, fingerprintPrefix, reserveDailyUse, refundDailyUse } from '../agent/keyState.ts';
 import { scrubKeyMaterial } from '../agent/keyScrub.ts';
 import { callProvider, NonSerializableRequestBodyError, type RouterChatRequest } from './providers.ts';
@@ -1030,8 +1030,8 @@ async function routeChatCompletionInner(reqIn: RouterChatRequest): Promise<Route
   try {
     hasKey = await hasAnyRouterKey(req.leaseHolder, req.ownerKey, req.googleSub, poolCache);
   } catch (err) {
-    if (isKeyPoolReadFailed(err)) {
-      throw new RouterCodedError(KEY_POOL_READ_FAILED_MESSAGE, KEY_POOL_READ_FAILED_CODE);
+    if (isKeyPoolReadFailed(err) || isKeyPoolDocInvalid(err)) {
+      throw new RouterCodedError(isKeyPoolDocInvalid(err) ? KEY_POOL_DOC_INVALID_MESSAGE : KEY_POOL_READ_FAILED_MESSAGE, isKeyPoolDocInvalid(err) ? KEY_POOL_DOC_INVALID_CODE : KEY_POOL_READ_FAILED_CODE);
     }
     throw err;
   }
@@ -1045,8 +1045,8 @@ async function routeChatCompletionInner(reqIn: RouterChatRequest): Promise<Route
     try {
       configured = await hasAnyConfiguredRouterKey({ ownerKey: req.ownerKey, googleSub: req.googleSub, poolCache });
     } catch (err) {
-      if (isKeyPoolReadFailed(err)) {
-        throw new RouterCodedError(KEY_POOL_READ_FAILED_MESSAGE, KEY_POOL_READ_FAILED_CODE);
+      if (isKeyPoolReadFailed(err) || isKeyPoolDocInvalid(err)) {
+        throw new RouterCodedError(isKeyPoolDocInvalid(err) ? KEY_POOL_DOC_INVALID_MESSAGE : KEY_POOL_READ_FAILED_MESSAGE, isKeyPoolDocInvalid(err) ? KEY_POOL_DOC_INVALID_CODE : KEY_POOL_READ_FAILED_CODE);
       }
       throw err;
     }
@@ -1102,7 +1102,7 @@ async function routeChatCompletionInner(reqIn: RouterChatRequest): Promise<Route
       // is remembered: if NO provider survives, the turn fails honestly
       // with KEY_POOL_READ_FAILED below instead of the misleading
       // "no live model" error. Non-pool errors still throw.
-      if (isKeyPoolReadFailed(err)) {
+      if (isKeyPoolReadFailed(err) || isKeyPoolDocInvalid(err)) {
         if (!poolReadFailed) poolReadFailed = err;
         continue;
       }
@@ -1110,7 +1110,7 @@ async function routeChatCompletionInner(reqIn: RouterChatRequest): Promise<Route
     }
   }
   if (keyedProviders.size === 0 && poolReadFailed) {
-    throw new RouterCodedError(KEY_POOL_READ_FAILED_MESSAGE, KEY_POOL_READ_FAILED_CODE);
+    throw new RouterCodedError(isKeyPoolDocInvalid(poolReadFailed) ? KEY_POOL_DOC_INVALID_MESSAGE : KEY_POOL_READ_FAILED_MESSAGE, isKeyPoolDocInvalid(poolReadFailed) ? KEY_POOL_DOC_INVALID_CODE : KEY_POOL_READ_FAILED_CODE);
   }
   // M1 (slice 23): an unfiltered caller skipped the gate's
   // NO_PROVIDER_KEYS throw above, so the chain builder is the
@@ -1125,8 +1125,8 @@ async function routeChatCompletionInner(reqIn: RouterChatRequest): Promise<Route
     try {
       configured = await hasAnyConfiguredRouterKey({ googleSub: req.googleSub, unfiltered: true, poolCache });
     } catch (err) {
-      if (isKeyPoolReadFailed(err)) {
-        throw new RouterCodedError(KEY_POOL_READ_FAILED_MESSAGE, KEY_POOL_READ_FAILED_CODE);
+      if (isKeyPoolReadFailed(err) || isKeyPoolDocInvalid(err)) {
+        throw new RouterCodedError(isKeyPoolDocInvalid(err) ? KEY_POOL_DOC_INVALID_MESSAGE : KEY_POOL_READ_FAILED_MESSAGE, isKeyPoolDocInvalid(err) ? KEY_POOL_DOC_INVALID_CODE : KEY_POOL_READ_FAILED_CODE);
       }
       throw err;
     }
@@ -1306,7 +1306,7 @@ async function routeChatCompletionInner(reqIn: RouterChatRequest): Promise<Route
       // was built from its cached keys) drops just its own models —
       // the chain still tries the other providers' models. Non-pool
       // errors still throw.
-      if (isKeyPoolReadFailed(err)) {
+      if (isKeyPoolReadFailed(err) || isKeyPoolDocInvalid(err)) {
         if (!poolReadFailed) poolReadFailed = err;
         poolSkippedModel = true;
         continue;
@@ -1670,7 +1670,7 @@ async function routeChatCompletionInner(reqIn: RouterChatRequest): Promise<Route
   // stale "no provider key" lastErr. When at least one model WAS
   // attempted, lastErr already carries the honest provider error.
   if (poolSkippedModel && !attemptedAnyKey) {
-    throw new RouterCodedError(KEY_POOL_READ_FAILED_MESSAGE, KEY_POOL_READ_FAILED_CODE);
+    throw new RouterCodedError(isKeyPoolDocInvalid(poolReadFailed) ? KEY_POOL_DOC_INVALID_MESSAGE : KEY_POOL_READ_FAILED_MESSAGE, isKeyPoolDocInvalid(poolReadFailed) ? KEY_POOL_DOC_INVALID_CODE : KEY_POOL_READ_FAILED_CODE);
   }
   // L4 (slice 23): no key was ever attempted because every model's keys
   // became unselectable mid-turn (daily budget reached, leased by
@@ -1750,7 +1750,7 @@ export function routerMountErrorResponse(err: unknown): { status: number; retryA
   // exceed the cap again) — 413, not a failover-able 502.
   if (code === RESPONSE_TOO_LARGE_CODE) return { status: 413 };
   // R2-P2-S23-L2: no live model is routine unavailability — 503.
-  if (code === KEY_POOL_READ_FAILED_CODE || code === NO_LIVE_MODEL_CODE) return { status: 503 };
+  if (code === KEY_POOL_READ_FAILED_CODE || code === KEY_POOL_DOC_INVALID_CODE || code === NO_LIVE_MODEL_CODE) return { status: 503 };
   if (code === DAILY_BUDGET_REACHED_CODE) {
     return { status: 429, retryAfterSec: Math.max(1, Math.ceil((nextMidnightPacificMs() - Date.now()) / 1000)) };
   }

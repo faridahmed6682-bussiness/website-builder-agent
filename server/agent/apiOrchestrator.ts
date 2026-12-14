@@ -33,8 +33,8 @@ import {
   freeProviderEndpointForKeyId, freeProviderHeadersForKeyId,
   freeProviderStripParamsForKeyId, isFreeLaneModel,
   isFreeProviderCircuitOpen, noteFreeProviderFailure,
-  noteFreeProviderSuccess, buildFreeProviderKeyConfigs, noteFreeProviderAttempt, freeProviderById,
-  freeProviderChatOnce, FREE_TIER_UNAVAILABLE_CODE,
+  noteFreeProviderSuccess, buildFreeProviderKeyConfigs, noteFreeProviderAttempt,
+  freeProviderChatOnce, FREE_TIER_UNAVAILABLE_CODE, freeChatDisclosureLanes,
 } from "./freeProviders.ts";
 import {
   admitFreeTurn, recordFreeTurnUsage, freeTierEnabled,
@@ -156,7 +156,7 @@ import {
   type TaskKind, type RateLimitKind,
 } from "./modelChain.ts";
 import { getGoogleIdentity, verifyFirebaseIdToken, revalidateCheckpointUid, roleForEmail, isDeployedEnvironment } from './googleSignIn.ts';
-import { readPoolKeysForCall, isKeyPoolReadFailed, isKeyPoolDocInvalid, KEY_POOL_READ_FAILED_CODE, type UserKeyProvider } from './userKeyPools.ts';
+import { readPoolKeysForCall, isKeyPoolDocInvalid, KEY_POOL_READ_FAILED_CODE, KEY_POOL_DOC_INVALID_CODE, setPoolKeyDisabled, type UserKeyProvider } from './userKeyPools.ts';
 import {
   getKeyState as getPersistedKeyState,
   isOverDailyBudget,
@@ -2153,7 +2153,14 @@ export async function loadSecrets(
   }
   // Env-seeded FreeLLMAPI key always comes first and is never stale:
   // the env var is the source of truth, so drop any persisted copy.
-  const withoutEnv = parsed.filter(k => !isEnvSeededKeyId(k.id));
+  // C02-H1: pool- rows in the JSON file are plaintext copies of
+  // Firestore pool keys (auto-heal bug) — drop and rewrite cleaned
+  // so no surviving copy remains.
+  const hadPoolCopies = parsed.some((k) => k.id.startsWith('pool-'));
+  const withoutEnv = parsed.filter(k => !isEnvSeededKeyId(k.id) && !k.id.startsWith('pool-'));
+  if (hadPoolCopies) {
+    await writeSecretsAtomic(withoutEnv).catch((e: unknown) => { console.error('[secrets] Failed to clean pool copies from secrets file:', e); });
+  }
   const envKey = buildEnvFreeLLMAPIKey();
   const envGeminiKeys = buildEnvGeminiKeys();
   const envGroqKeys = buildEnvGroqKeys();
@@ -2185,19 +2192,23 @@ export async function loadSecrets(
   // usable keys on another provider; the gate already proceeds in that
   // case). Other callers keep the fail-closed `[]`.
   let firstPoolReadFailure: unknown = null;
-  let anyPoolReadSucceeded = false;
+  let poolRowsLoaded = 0;
   if (googleSub) {
-    for (const provider of ['gemini', 'groq', 'openrouter'] as UserKeyProvider[]) {
-      let poolRows: Awaited<ReturnType<typeof readPoolKeysForCall>>;
+    // C02-L1: providers in parallel.
+    const perProvider = await Promise.all((['gemini', 'groq', 'openrouter'] as UserKeyProvider[]).map(async (provider) => {
       try {
-        poolRows = await readPoolKeysForCall(googleSub, provider);
+        return { provider, rows: await readPoolKeysForCall(googleSub, provider), error: null as unknown };
       } catch (err) {
-        if (isKeyPoolReadFailed(err) || isKeyPoolDocInvalid(err)) {
-          if (!firstPoolReadFailure) firstPoolReadFailure = err;
-        }
+        return { provider, rows: [] as Awaited<ReturnType<typeof readPoolKeysForCall>>, error: err };
+      }
+    }));
+    for (const { provider, rows: poolRows, error } of perProvider) {
+      if (error) {
+        // C02-M2: non-coded pool errors are not swallowed either.
+        if (!firstPoolReadFailure) firstPoolReadFailure = error;
         continue;
       }
-      anyPoolReadSucceeded = true;
+      poolRowsLoaded += poolRows.length;
       for (const row of poolRows) {
         // R2-P3-S05-M1: dedupe a pool row only against entries visible
         // to the acting account (env keys, plus entries stamped with
@@ -2224,9 +2235,12 @@ export async function loadSecrets(
         });
       }
     }
-    if (opts?.failOnPoolReadError && firstPoolReadFailure && !anyPoolReadSucceeded) {
-      const coded = new Error(KEY_POOL_READ_FAILED_MESSAGE);
-      (coded as { code?: string }).code = KEY_POOL_READ_FAILED_CODE;
+    if (opts?.failOnPoolReadError && firstPoolReadFailure && poolRowsLoaded === 0) {
+      const invalid = isKeyPoolDocInvalid(firstPoolReadFailure);
+      const coded = new Error(invalid
+        ? 'Your key pool data is unreadable — delete the corrupt pool doc and re-add your keys.'
+        : KEY_POOL_READ_FAILED_MESSAGE);
+      (coded as { code?: string }).code = invalid ? KEY_POOL_DOC_INVALID_CODE : KEY_POOL_READ_FAILED_CODE;
       throw coded;
     }
   }
@@ -2403,7 +2417,7 @@ export function mergeSecretsSave(
   };
   void isLegacy;
   for (const p of posted) {
-    if (!p.id || isEnvId(p.id)) continue;
+    if (!p.id || isEnvId(p.id) || p.id.startsWith('pool-')) continue; // C02-H1
     const existing = current.find((k) => k.id === p.id);
     if (!existing) continue;
     if (!isCallersOwn(existing.addedBy ?? null, existing.googleSub ?? null)) return null;
@@ -2413,6 +2427,7 @@ export function mergeSecretsSave(
     // Env-seeded keys are server-wide and read-only — no save ever
     // drops them (a legacy save used to drop them from the merged list
     // whenever they were absent from the posted ids).
+    if (k.id.startsWith('pool-')) return false; // C02-H1: never persist pool copies
     if (isEnvId(k.id)) return true;
     // Keep every key the caller does not own — including, for the legacy
     // owner, other pairings' keys (the old replace-everything behaviour
@@ -2425,7 +2440,7 @@ export function mergeSecretsSave(
     // Audit F3: a posted env-seeded/synthetic entry is dropped, never
     // merged — the server's own copy (kept above) is the only one,
     // and a client copy must not replace it even in memory.
-    if (p.id && isEnvId(p.id)) continue;
+    if (p.id && (isEnvId(p.id) || p.id.startsWith('pool-'))) continue;
     const entry: KeyConfig = {
       ...p,
       addedBy: callerOwnerKey,
@@ -2447,10 +2462,10 @@ export function mergeSecretsSave(
 // success while the keys were never persisted (silent data loss on the
 // next restart). Callers (the /api/secrets route) surface the 500.
 export async function saveSecrets(keys: KeyConfig[]): Promise<void> {
-  // Never persist env-seeded keys: env vars own them (FreeLLMAPI key and
-  // the GEMINI_API_KEYS / GROQ_API_KEYS / OPENROUTER_API_KEYS lists).
-  // Persisted copies would leak key material.
-  const toSave = keys.filter(k => !isEnvSeededKeyId(k.id));
+  // Never persist env-seeded keys (env vars own them) or pool- keys
+  // (C02-H1: Firestore pool keys are AES-GCM at rest; a JSON copy
+  // would void that). Persisted copies would leak key material.
+  const toSave = keys.filter(k => !isEnvSeededKeyId(k.id) && !k.id.startsWith('pool-'));
   for (const k of toSave) {
     k.model = normalizeModelName(k.provider, k.model);
   }
@@ -2463,6 +2478,49 @@ export async function saveSecrets(keys: KeyConfig[]): Promise<void> {
   return task;
 }
 
+/** C02-M4: serialise whole load-merge-save under one mutex.
+ * Mutator receives a freshly loaded list (inside the lock) and
+ * returns the list to save, or null to save nothing. */
+let secretsMutationQueue: Promise<unknown> = Promise.resolve();
+export function mutateSecrets<T>(googleSub: string | null | undefined, mutator: (current: KeyConfig[]) => { save: KeyConfig[] | null; result: T }): Promise<T> {
+  const run = async (): Promise<T> => {
+    const current = await loadSecrets(googleSub ?? undefined);
+    const { save, result } = mutator(current);
+    if (save) {
+      const stable = (list: KeyConfig[]): string => JSON.stringify([...list].sort((a, b) => (a.id < b.id ? -1 : 1)));
+      if (stable(save) !== stable(current)) await saveSecrets(save);
+    }
+    return result;
+  };
+  const task = secretsMutationQueue.then(run, run);
+  secretsMutationQueue = task.then(() => undefined, () => undefined);
+  return task;
+}
+/** Targeted auto-heal mutation (C02-H1/M4): pool rows disable in
+ * Firestore; JSON rows mutate under the secrets mutex. */
+export async function updateSecretsKeyState(
+  keyId: string,
+  googleSub: string | null | undefined,
+  mutate: (k: KeyConfig) => void,
+): Promise<void> {
+  if (keyId.startsWith('pool-')) {
+    const rest = keyId.slice('pool-'.length);
+    const dash = rest.indexOf('-');
+    if (dash > 0 && googleSub) {
+      const provider = rest.slice(0, dash) as UserKeyProvider;
+      if (provider === 'gemini' || provider === 'groq' || provider === 'openrouter') {
+        await setPoolKeyDisabled(googleSub, provider, rest.slice(dash + 1), true).catch(() => false);
+      }
+    }
+    return;
+  }
+  await mutateSecrets(googleSub, (current) => {
+    const existing = current.find((k) => k.id === keyId && !k.id.startsWith('pool-'));
+    if (!existing) return { save: null, result: undefined };
+    mutate(existing);
+    return { save: current, result: undefined };
+  });
+}
 // R2-P2-S05-L3: (owner, keyId) composite — see rehydrateKeyStats.
 function statsMapKey(keyId: string, ownerUid?: string | null): string {
   return `${ownerUid ?? ''}\u0000${keyId}`;
@@ -7684,7 +7742,7 @@ The server will execute it immediately and send back the result so you can conti
               signal: turnAbort.signal,
               body: buildPayload(targetModel, false)
             }, trackedKey?.baseUrl);
-          } else if (slugMatch && slugMatch[1] && slugMatch[1] !== targetModel && (!freeTierLoop || isFreeLaneModel(trackedKey?.id, slugMatch[1]))) {
+          } else if (slugMatch && slugMatch[1] && slugMatch[1] !== targetModel && (!freeTierLoop || isFreeLaneModel(trackedKey?.id, slugMatch[1], Date.now(), 'coding'))) {
             targetModel = slugMatch[1];
             sendEvent({
               type: "action",
@@ -11399,6 +11457,12 @@ async function handleOrchestratedChatInner(
       // (disabled/cooldown in keyState) — B11-M1.
       for (const k of clientKeys) {
         if (!k?.isActive || !k.apiKey) continue;
+        // C11-M2: shape-invalid keys are not usable.
+        const v = k.apiKey.trim();
+        const shapeOk = k.provider === 'gemini' ? (v.startsWith('AIza') || v.startsWith('AQ.'))
+          : k.provider === 'groq' ? v.startsWith('gsk_')
+          : k.provider === 'openrouter' ? v.startsWith('sk-or-v1-') : v.length >= 8;
+        if (!shapeOk) continue;
         const st = await getPersistedKeyState(k.provider, k.apiKey, turnGoogleSub ?? undefined).catch(() => null);
         if (!st || (st.status !== 'disabled' && st.cooldownUntil <= Date.now())) { hasUsableOwnKeys = true; break; }
       }
@@ -12508,6 +12572,12 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
         await finishTurn({ status: 'done' });
         return;
       }
+      if (freeTierCandidate) {
+        const disclosure = freeChatDisclosureLanes();
+        if (disclosure.length) {
+          sendEvent({ type: 'action', action: `⚠️ ফ্রি সার্ভিসে এই উত্তর ${disclosure.join(', ')} লেনের যেকোনো একটিতে যেতে পারে — কিছু লেন প্রম্পট শেখার কাজে ব্যবহার করতে পারে বা লগ রাখতে পারে, গোপন কোড/চাবি দেবেন না।` });
+        }
+      }
       const { text, model, usage, providerId: freeProviderId } = freeTierCandidate
         ? await freeProviderChatOnce({
             system: `You are Nexus, a helpful assistant. Reply in the user's language, warmly and briefly.\n[FREE-TIER CHAT: no turn limit; text only here — no image/video/live-call/grounding in casual chat. Website building, free Pollinations image and web_search are available in a build turn. Some free models may train on prompts; warn against secret code if asked.]`,
@@ -12549,12 +12619,6 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
         return;
       }
       addLlmStep(usageLedger, { kind: 'llm', agent: 'main', model, tier: costTierOfModel(model), promptTokens: usage?.prompt_tokens ?? estimateTokens(initialLastMessage), completionTokens: usage?.completion_tokens ?? estimateTokens(text), estimated: !usage });
-      if (freeTierCandidate && freeProviderId) {
-        const lane = freeProviderById(freeProviderId);
-        if (lane?.terms.trainOnPrompts || lane?.cautionLabel) {
-          sendEvent({ type: 'action', action: `⚠️ এই উত্তরটা ${lane.label} ফ্রি লেন থেকে এসেছে${lane.terms.trainOnPrompts ? ' — এই লেন আপনার লেখা মডেল শেখাতে ব্যবহার করতে পারে, গোপন কোড/চাবি দেবেন না' : ' (সতর্ক লেন)'}` });
-        }
-      }
       sendEvent({ type: 'text', text });
       finalAssistantText = text;
       sendEvent({ type: 'done', fullText: text, model, direct: false, apiCalls: 1 });
@@ -12944,8 +13008,9 @@ When modifying or adding features to the current session app, FIRST inspect the 
         activePool.splice(0, activePool.length, ...freeKeys);
         freeTierTurn = true;
         lastMessage += FREE_TIER_TURN_NOTE;
-        const kiloNote = freeKeys.some((k) => k.id.startsWith('env-free-kilo-'))
-          ? ' শেষ বিকল্প Kilo Gateway প্রম্পট শেখার কাজে ব্যবহার করতে পারে — গোপন/ব্যক্তিগত কোড দেবেন না।'
+        const trainLabels = [...new Set(freeKeys.filter((k) => k.name.includes('may train on prompts')).map((k) => k.name.replace(/ free tier.*$/, '')))];
+        const kiloNote = trainLabels.length
+          ? ` শেষ বিকল্প ${trainLabels.join(', ')} প্রম্পট শেখার কাজে ব্যবহার করতে পারে — গোপন/ব্যক্তিগত কোড দেবেন না।`
           : '';
         // Caution lanes (xKiro/TokenHarbor in coding): labelled
         // last-resort lanes — disclose before any prompt rides one.
@@ -13676,7 +13741,7 @@ When modifying or adding features to the current session app, FIRST inspect the 
           await recordKeySuccess(key.id, key.provider, key.apiKey, { alreadyReserved: true, count: deliveredUses }, key.googleSub ?? null);
           if (isFreeTierKeyId(key.id)) {
             const laneId = freeProviderIdForKeyId(key.id);
-            if (laneId) noteFreeProviderSuccess(laneId, undefined, key.model);
+            if (laneId) noteFreeProviderSuccess(laneId, undefined, key.model, { countAttempt: false });
           }
           // M15: first successful model round on this key — the
           // "Selected key" step may now honestly say "Connected".
@@ -13811,7 +13876,7 @@ When modifying or adding features to the current session app, FIRST inspect the 
           await recordKeySuccess(key.id, key.provider, key.apiKey, { alreadyReserved: true, count: deliveredUses }, key.googleSub ?? null);
           if (isFreeTierKeyId(key.id)) {
             const laneId = freeProviderIdForKeyId(key.id);
-            if (laneId) noteFreeProviderSuccess(laneId, undefined, key.model);
+            if (laneId) noteFreeProviderSuccess(laneId, undefined, key.model, { countAttempt: false });
           }
           // M15: first successful model round on this key — the
           // "Selected key" step may now honestly say "Connected".
@@ -13940,6 +14005,7 @@ When modifying or adding features to the current session app, FIRST inspect the 
                 status: errStatus ?? (is429 ? 429 : undefined),
                 retryAfterSeconds: retryAfterSec ?? undefined,
                 model: key.model,
+                countAttempt: false,
               });
               addSystemLog({
                 level: 'warn',
@@ -13994,15 +14060,11 @@ When modifying or adding features to the current session app, FIRST inspect the 
             details: errMsg
           });
           key.isActive = false;
-          if (!isFreeTierKeyId(key.id)) loadSecrets(turnGoogleSub ?? undefined).then((allSecrets) => {
-            const existing = allSecrets.find(k => k.id === key.id);
-            if (existing) {
-              existing.isActive = false;
-              existing.status = 'error';
-              existing.lastError = 'Invalid API key format or unauthorized';
-              saveSecrets(allSecrets).catch((e: unknown) => { console.error("[secrets] Failed to persist key state:", e); });
-            }
-          }).catch((e: unknown) => { console.error('[secrets] Failed to load secrets to persist key state:', e); });
+          if (!isFreeTierKeyId(key.id)) void updateSecretsKeyState(key.id, turnGoogleSub ?? undefined, (existing) => {
+            existing.isActive = false;
+            existing.status = 'error';
+            existing.lastError = 'Invalid API key format or unauthorized';
+          }).catch((e: unknown) => { console.error('[secrets] Failed to persist key state:', e); });
           await recordKeyCooldown(key.id, 86400, "Invalid API key", key.provider, key.apiKey, 401, key.googleSub ?? null);
           sendEvent({
             type: "action",
@@ -14013,13 +14075,9 @@ When modifying or adding features to the current session app, FIRST inspect the 
           if (isModelNotSupported && key.provider === 'gemini' && key.model !== 'gemini-3.5-flash-lite') {
             const oldModel = key.model;
             key.model = 'gemini-3.5-flash-lite';
-            loadSecrets(turnGoogleSub ?? undefined).then((allSecrets) => {
-              const existing = allSecrets.find(k => k.id === key.id);
-              if (existing) {
-                existing.model = 'gemini-3.5-flash-lite';
-                saveSecrets(allSecrets).catch((e: unknown) => { console.error("[secrets] Failed to persist key state:", e); });
-              }
-            }).catch((e: unknown) => { console.error('[secrets] Failed to load secrets to persist auto-healed model:', e); });
+            if (!key.id.startsWith('pool-')) void updateSecretsKeyState(key.id, turnGoogleSub ?? undefined, (existing) => {
+              existing.model = 'gemini-3.5-flash-lite';
+            }).catch((e: unknown) => { console.error('[secrets] Failed to persist auto-healed model:', e); });
             addSystemLog({
               level: 'warn',
               category: 'rotation',

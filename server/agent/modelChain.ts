@@ -48,7 +48,7 @@ import { mkdirSync } from 'node:fs';
 import path from 'path';
 import { isOwnerPairing } from './pairingRegistry.ts';
 import { envProviderKeys } from './envKeys.ts';
-import { isPoolStoreAvailable, isKeyPoolReadFailed, readPoolKeysForCall } from './userKeyPools.ts';
+import { isPoolStoreAvailable, isKeyPoolReadFailed, isKeyPoolDocInvalid, readPoolKeysForCall } from './userKeyPools.ts';
 import { readCappedBodyTextOrThrow } from './cappedBody.ts';
 import { atomicWriteFile, atomicWriteFileSync, preserveCorruptFile, readFileSyncCapped } from './atomicFile.ts';
 import { currentTurnIdentity } from './turnIdentity.ts';
@@ -1424,7 +1424,7 @@ async function refreshCatalogInner(ownerKey?: string, googleSub?: string | null)
     // live Gemini discovery is skipped for this refresh, the pool keys
     // are treated as unknown (not absent), and the other catalog sources
     // still run. No crash, no silent empty-list.
-    if (isKeyPoolReadFailed(err)) {
+    if (isKeyPoolReadFailed(err) || isKeyPoolDocInvalid(err)) {
       console.warn('[model-chain] Gemini live catalog fetch skipped: key pool read failed (KEY_POOL_READ_FAILED) — pool keys unknown, not empty; using other catalog sources.');
     } else {
       console.warn(`[model-chain] Gemini live catalog fetch failed: ${err instanceof Error ? err.message : String(err)}`);

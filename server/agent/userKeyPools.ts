@@ -52,8 +52,8 @@
 // base64 32 bytes) > SHA-256 derived from SERVER_AUTH_TOKEN
 // (domain-separated) > machine-local data/key-pool-enc-key (0600,
 // generated once). Never reuse GITHUB_TOKEN_ENCRYPTION_KEY. Decryption
-// happens ONLY inside the LLM call path (readPoolKeysForCall); the
-// Keys-tab list path never decrypts (listMaskedPool).
+// happens server-side only (call path + one detailed pass for
+// masked status/dedupe); values never leave the server.
 //
 // Fail closed like cloud memory: when Firestore is unavailable there are
 // NO keys for that user — never another user's pool, never a silent
@@ -137,6 +137,10 @@ export interface MaskedPoolKey {
   group?: string;
   disabled?: boolean;
   undecryptable?: boolean;
+  /** SHA-256 of value when decryptable (dedupe/duplicate checks
+   * incl. disabled rows — never the value itself). */
+  valueHash?: string;
+  hintLast4?: string;
   addedAtMs: number;
   status: 'live' | 'disabled';
 }
@@ -562,6 +566,17 @@ async function getPrimaryEncryptionKey(): Promise<Buffer> {
   return getOrCreateFileKey();
 }
 
+// C02-L2: legacy decryption candidates (no-AAD / constant-AAD /
+ // token-derived / file+backup keys when an env primary exists) are
+ // a migration window, not forever: open until 2027-02-01, or when
+ // KEY_POOL_LEGACY_DECRYPT=1 explicitly; =0 closes immediately.
+ // Rows opened via a legacy path are re-encrypted on read.
+export function legacyDecryptAllowed(nowMs: number = Date.now()): boolean {
+  const flag = (process.env.KEY_POOL_LEGACY_DECRYPT || '').trim();
+  if (flag === '1') return true;
+  if (flag === '0') return false;
+  return nowMs < Date.parse('2027-02-01T00:00:00Z');
+}
 let decryptionKeysCache: { atMs: number; envFingerprint: string; keys: Buffer[] } | null = null;
 async function getDecryptionKeys(): Promise<Buffer[]> {
   // Cache key includes the key-file identity: a fresh file key
@@ -582,6 +597,7 @@ async function getDecryptionKeys(): Promise<Buffer[]> {
   };
   const envKey = process.env.KEY_POOL_ENCRYPTION_KEY;
   if (envKey) push(parseKey(envKey));
+  if (envKey && !legacyDecryptAllowed()) { decryptionKeysCache = { atMs: Date.now(), envFingerprint, keys: out }; return out; }
   push(deriveKeyPoolEncryptionKey(process.env.SERVER_AUTH_TOKEN || '', true)); // legacy decrypt only
   // L6: an unreadable file key yields no candidate here (decryption
   // fails closed to null) — generation is the path that must refuse.
@@ -621,16 +637,23 @@ function decryptValue(key: Buffer, enc: EncryptedValue, aad?: string): string {
   return Buffer.concat([decipher.update(Buffer.from(enc.data, 'base64')), decipher.final()]).toString('utf8');
 }
 
-function tryDecrypt(enc: EncryptedValue, keys: Buffer[], aad?: string): string | null {
-  for (const key of keys) {
-    // AAD-bound first (Pass1 A02-L10); legacy no-AAD payloads still open.
+function tryDecryptInfo(enc: EncryptedValue, keys: Buffer[], aad?: string): { value: string; legacy: boolean } | null {
+  for (let ki = 0; ki < keys.length; ki++) {
+    const key = keys[ki];
     for (const candidateAad of aad ? [aad, undefined] : [undefined]) {
+      if (candidateAad === undefined && aad && !legacyDecryptAllowed()) continue;
       try {
-        return decryptValue(key, enc, candidateAad);
+        return { value: decryptValue(key, enc, candidateAad), legacy: ki > 0 || candidateAad !== aad };
       } catch { /* wrong key/AAD — next candidate */ }
     }
   }
   return null;
+}
+function tryDecrypt(enc: EncryptedValue, keys: Buffer[], aad?: string): string | null {
+  return tryDecryptInfo(enc, keys, aad)?.value ?? null;
+}
+export function poolValueHash(value: string): string {
+  return crypto.createHash('sha256').update((value || '').trim()).digest('hex');
 }
 export function poolKeyAad(uid: string, provider: string, keyId: string): string {
   return `keypool:v1:${uid}:${provider}:${keyId}`;
@@ -669,8 +692,10 @@ export async function decryptSecretString(serialized: string, context?: string):
   const bound = context
     ? tryDecrypt({ iv: enc.iv, tag: enc.tag, data: enc.data }, keys, `secret-string:v2:${context}`)
     : null;
-  // Legacy constant-AAD payloads still open (migration); new writes bind.
-  return bound ?? tryDecrypt({ iv: enc.iv, tag: enc.tag, data: enc.data }, keys, 'secret-string:v1');
+  // Legacy constant-AAD payloads open only in the migration window.
+  if (bound) return bound;
+  if (context && !legacyDecryptAllowed()) return null;
+  return tryDecrypt({ iv: enc.iv, tag: enc.tag, data: enc.data }, keys, 'secret-string:v1');
 }
 
 /** Stable per-value id — the same value is the same key in every pool. */
@@ -886,7 +911,12 @@ export interface AddPoolKeysInput {
 
 export interface AddPoolKeysResult {
   added: MaskedPoolKey[];
-  rejected: Array<{ hint: string; reason: string }>;
+  rejected: Array<{ hint: string; reason: string; index: number }>;
+  /** C02-M3: per-candidate results keyed by input INDEX (hints
+   * collide — every Gemini key shares AIza). Server contract:
+   * hint is always first4+ellipsis; added id is the bare pool id
+   * here, callers prefix pool-<provider>- for the API shape. */
+  results: Array<{ index: number; id?: string; hint: string; reason?: string }>;
 }
 
 /** Add keys to this user's pool (live-test-before-save happens in the
@@ -906,48 +936,50 @@ export async function addKeysToPool(
   // within-batch dedupe do not depend on the stored doc, so they stay
   // outside it. Dedupe against the stored pool and the cap happen
   // INSIDE mutatePool, against the doc the transaction read.
-  const candidates: Array<{ value: string; hint: string; projectId?: string; group?: string; name: string }> = [];
+  const candidates: Array<{ index: number; value: string; hint: string; projectId?: string; group?: string; name: string }> = [];
   const rejected: AddPoolKeysResult['rejected'] = [];
   const seenIds = new Set<string>();
   const now = Date.now();
-  for (const raw of raws) {
+  for (let index = 0; index < raws.length; index++) {
+    const raw = raws[index];
     const value = (raw.key || '').trim();
     const hint = value.length > 8 ? `${value.slice(0, 4)}…` : '…';
     if (!value) {
-      rejected.push({ hint, reason: 'Key value is empty.' });
+      rejected.push({ index, hint, reason: 'Key value is empty.' });
       continue;
     }
     if (!isValidPoolKeyFormat(provider, value)) {
-      rejected.push({ hint, reason: 'Unrecognized key format for this provider.' });
+      rejected.push({ index, hint, reason: 'Unrecognized key format for this provider.' });
       continue;
     }
     const id = poolKeyIdForValue(value, clean);
     if (seenIds.has(id)) {
-      rejected.push({ hint, reason: 'This key is already in the pool.' });
+      rejected.push({ index, hint, reason: 'This key is already in the pool.' });
       continue;
     }
     const projectId = normalizePoolLabel(raw.projectId);
     const group = normalizePoolLabel(raw.group);
     if (raw.projectId !== undefined && raw.projectId.trim() !== '' && !projectId) {
-      rejected.push({ hint, reason: 'Project label may only use letters, numbers, ".", "_", "@" and "-", at most 40 characters.' });
+      rejected.push({ index, hint, reason: 'Project label may only use letters, numbers, ".", "_", "@" and "-", at most 40 characters.' });
       continue;
     }
     if (raw.group !== undefined && raw.group.trim() !== '' && !group) {
-      rejected.push({ hint, reason: 'Group label may only use letters, numbers, ".", "_", "@" and "-", at most 40 characters.' });
+      rejected.push({ index, hint, reason: 'Group label may only use letters, numbers, ".", "_", "@" and "-", at most 40 characters.' });
       continue;
     }
     candidates.push({
-      value, hint: safeKeyHint(value),
+      index, value, hint: safeKeyHint(value),
       name: ((raw.name || '').trim() || `${provider} key`).slice(0, MAX_POOL_KEY_NAME_CHARS),
       ...(projectId ? { projectId } : {}), ...(group ? { group } : {}),
     });
     seenIds.add(id);
   }
-  if (candidates.length === 0) return { added: [], rejected };
+  if (candidates.length === 0) return { added: [], rejected, results: rejected.map((r) => ({ index: r.index, hint: r.hint, reason: r.reason })) };
   const encKey = await getPrimaryEncryptionKey();
   const decryptionKeys = await getDecryptionKeys();
   let landed: MaskedPoolKey[] = [];
-  let blocked: Array<{ hint: string; reason: string }> = [];
+  let blocked: AddPoolKeysResult['rejected'] = [];
+  let landedResults: AddPoolKeysResult['results'] = [];
   await mutatePool(clean, provider, (doc) => {
     const existing: UserKeyPoolDoc = doc ?? {
       ownerUid: clean,
@@ -956,13 +988,11 @@ export async function addKeysToPool(
       updatedAtMs: Date.now(),
       keys: [],
     };
-    if (existing.keys.length >= MAX_KEYS_PER_PROVIDER && candidates.length > 0) {
-      throw new Error(`This provider's pool already holds ${String(MAX_KEYS_PER_PROVIDER)} keys — delete one first.`);
-    }
     const ids = new Set(existing.keys.map((k) => k.id));
     const nextKeys = [...existing.keys];
     const landedNow: MaskedPoolKey[] = [];
-    const blockedNow: Array<{ hint: string; reason: string }> = [];
+    const blockedNow: AddPoolKeysResult['rejected'] = [];
+    const landedNowResults: AddPoolKeysResult['results'] = [];
     // Value dedupe INSIDE the transaction against ALL rows incl.
     // disabled (decrypting them) and legacy ids (B02-M5).
     const existingValues = new Map<string, UserPoolKeyEntry>();
@@ -974,13 +1004,13 @@ export async function addKeysToPool(
     for (const cand of candidates) {
       const id = poolKeyIdForValue(cand.value, clean);
       if (ids.has(id) || existingValues.has(cand.value)) {
-        blockedNow.push({ hint: `${cand.hint}…`, reason: undecryptableIds.has(id)
+        blockedNow.push({ index: cand.index, hint: `${cand.hint}…`, reason: undecryptableIds.has(id)
           ? 'A stored copy of this key cannot be decrypted — delete it first, then re-add.'
           : 'This key is already in the pool.' });
         continue;
       }
       if (nextKeys.length >= MAX_KEYS_PER_PROVIDER) {
-        blockedNow.push({ hint: `${cand.hint}…`, reason: `Pool cap of ${String(MAX_KEYS_PER_PROVIDER)} keys reached.` });
+        blockedNow.push({ index: cand.index, hint: `${cand.hint}…`, reason: `Pool cap of ${String(MAX_KEYS_PER_PROVIDER)} keys reached.` });
         continue;
       }
       const entry: UserPoolKeyEntry = {
@@ -994,13 +1024,18 @@ export async function addKeysToPool(
       ids.add(id);
       existingValues.set(cand.value, entry);
       landedNow.push(toMasked(entry, provider));
+      landedNowResults.push({ index: cand.index, id, hint: `${cand.hint}…` });
     }
     landed = landedNow;
     blocked = blockedNow;
+    landedResults = landedNowResults;
     if (landedNow.length === 0) return null;
     return { ...existing, keys: nextKeys };
   });
-  return { added: landed, rejected: [...rejected, ...blocked] };
+  const allRejected = [...rejected, ...blocked];
+  return { added: landed, rejected: allRejected,
+    results: [...landedResults, ...allRejected.map((r) => ({ index: r.index, hint: r.hint, reason: r.reason }))]
+      .sort((a, b) => a.index - b.index) };
 }
 
 /** Delete one key from this user's pool. False when the pool/key does
@@ -1017,26 +1052,75 @@ export async function deletePoolKey(
 ): Promise<boolean> {
   const clean = cleanUid(uid);
   if (!clean || !isUserKeyProvider(provider)) return false;
-  // Slice-05 M3: delete inside the transaction, so a concurrent add
-  // cannot be dropped by a stale-read wholesale write.
+  // C02-L6: a tampered/legacy doc may hold the same value twice
+  // under different ids — deleting one must not leave a copy.
+  let duplicateIds = new Set<string>([keyId]);
+  try {
+    const detailed = await readPoolDetailed(clean, provider);
+    const target = detailed.masked.find((m) => m.id === keyId);
+    if (target?.valueHash) {
+      duplicateIds = new Set(detailed.masked.filter((m) => m.valueHash === target.valueHash).map((m) => m.id));
+    }
+  } catch { /* coded read errors surface from mutatePool below */ }
   return mutatePool(clean, provider, (doc) => {
     if (!doc) return null;
-    const next = doc.keys.filter((k) => k.id !== keyId);
+    const next = doc.keys.filter((k) => !duplicateIds.has(k.id));
     if (next.length === doc.keys.length) return null;
     return { ...doc, keys: next };
   });
 }
 
-/** Masked rows for the Keys tab — never a value, never ciphertext. */
-export async function listMaskedPool(uid: string | null | undefined, provider: UserKeyProvider): Promise<MaskedPoolKey[]> {
+/** C02-L1: ONE decrypt pass returning masked rows + usable keys
+ * together (status used to decrypt twice). Masked rows carry a
+ * value hash + last-4 for dedupe; never a value/ciphertext. */
+export async function readPoolDetailed(uid: string | null | undefined, provider: UserKeyProvider): Promise<{ masked: MaskedPoolKey[]; usable: PoolKeyForCall[] }> {
   const doc = await readPool(uid, provider);
-  if (!doc) return [];
+  if (!doc) return { masked: [], usable: [] };
   const clean = cleanUid(uid) || '';
   const keys = await getDecryptionKeys();
-  return doc.keys.map((k) => ({
-    ...toMasked(k, provider),
-    undecryptable: tryDecrypt(k.encrypted, keys, poolKeyAad(clean, provider, k.id)) === null,
-  }));
+  const masked: MaskedPoolKey[] = [];
+  const usable: PoolKeyForCall[] = [];
+  const seenValues = new Set<string>();
+  const legacyIds: string[] = [];
+  for (const k of doc.keys) {
+    const info = tryDecryptInfo(k.encrypted, keys, poolKeyAad(clean, provider, k.id));
+    if (info?.legacy) legacyIds.push(k.id);
+    masked.push({
+      ...toMasked(k, provider),
+      undecryptable: info === null,
+      ...(info ? { valueHash: poolValueHash(info.value), hintLast4: info.value.slice(-4) } : {}),
+    });
+    // C02-L6: duplicate values in a tampered doc serve once.
+    if (info && !k.disabled && !seenValues.has(info.value)) {
+      seenValues.add(info.value);
+      usable.push({ id: k.id, provider, apiKey: info.value, name: k.name,
+        ...(k.projectId ? { projectId: k.projectId } : {}),
+        ...(k.group ? { group: k.group } : {}) });
+    }
+  }
+  if (legacyIds.length) void reencryptLegacyRows(clean, provider, legacyIds).catch(() => undefined);
+  return { masked, usable };
+}
+async function reencryptLegacyRows(uid: string, provider: UserKeyProvider, ids: string[]): Promise<void> {
+  const encKey = await getPrimaryEncryptionKey().catch(() => null);
+  if (!encKey) return;
+  const keys = await getDecryptionKeys();
+  await mutatePool(uid, provider, (doc) => {
+    if (!doc) return null;
+    let changed = false;
+    const next = doc.keys.map((row) => {
+      if (!ids.includes(row.id)) return row;
+      const info = tryDecryptInfo(row.encrypted, keys, poolKeyAad(uid, provider, row.id));
+      if (!info?.legacy) return row;
+      changed = true;
+      return { ...row, encrypted: encryptValue(encKey, info.value, poolKeyAad(uid, provider, row.id)) };
+    });
+    return changed ? { ...doc, keys: next } : null;
+  });
+}
+/** Masked rows for the Keys tab — never a value, never ciphertext. */
+export async function listMaskedPool(uid: string | null | undefined, provider: UserKeyProvider): Promise<MaskedPoolKey[]> {
+  return (await readPoolDetailed(uid, provider)).masked;
 }
 
 export async function listMaskedPools(uid: string | null | undefined): Promise<MaskedPoolKey[]> {
@@ -1166,7 +1250,7 @@ export async function setPoolKeyDisabled(
 // Preferences (per-user model prefs)
 // ---------------------------------------------------------------------------
 
-export async function readPreferences(uid: string | null | undefined): Promise<UserKeyPreferences | null> {
+async function readPreferencesStrict(uid: string | null | undefined): Promise<UserKeyPreferences | null> {
   const clean = cleanUid(uid);
   if (!clean) return null;
   const handle = getCloudHandle(clean);
@@ -1197,8 +1281,11 @@ export async function readPreferences(uid: string | null | undefined): Promise<U
     };
   } catch (err) {
     console.error('[user-key-pools] Failed to read preferences:', err);
-    return null;
+    throw err; // C02-L5: write path must not treat failure as empty
   }
+}
+export async function readPreferences(uid: string | null | undefined): Promise<UserKeyPreferences | null> {
+  return readPreferencesStrict(uid).catch(() => null);
 }
 
 export async function writePreferences(
@@ -1212,10 +1299,9 @@ export async function writePreferences(
   // Slice-05 L3: the write races the same 2500 ms rejecting timeout
   // as the reads (Fix 3) — a hung Firestore write must fail bounded
   // instead of hanging the API request indefinitely.
-  const existing = await readPreferences(clean);
+  const existing = await readPreferencesStrict(clean);
   const boundedModel = typeof prefs.defaultModel === 'string' ? prefs.defaultModel.slice(0, 200) : prefs.defaultModel;
-  // Full-doc set (no deep merge): removed chainOverrides stay removed.
-  await getWithReadTimeout(prefsDocRef(handle.db, handle.uid).set({
+  const nextDoc = {
     ownerUid: clean,
     schemaVersion: 1,
     updatedAtMs: Date.now(),
@@ -1226,7 +1312,26 @@ export async function writePreferences(
           Object.entries((prefs.chainOverrides ?? existing?.chainOverrides) as Record<string, string>).slice(0, 32)
             .filter(([k, v]) => k.length <= 64 && typeof v === 'string' && v.length <= 200),
         ) } : {}),
-  }));
+  };
+  // C02-L5: transactional read-modify-write when supported so
+  // concurrent partial updates cannot drop each other's field;
+  // full-doc set inside (removed chainOverrides stay removed).
+  const ref = prefsDocRef(handle.db, handle.uid);
+  if (typeof handle.db.runTransaction === 'function') {
+    await getWithReadTimeout(handle.db.runTransaction(async (tx: Transaction) => {
+      const snap = await tx.get(ref);
+      const cur = snap.exists ? snap.data() as Record<string, unknown> : null;
+      const merged = { ...nextDoc,
+        ...(prefs.defaultModel === undefined && typeof cur?.defaultModel === 'string' ? { defaultModel: cur.defaultModel } : {}),
+        ...(prefs.chainOverrides === undefined && cur?.chainOverrides && typeof cur.chainOverrides === 'object' ? { chainOverrides: cur.chainOverrides } : {}),
+      };
+      if (prefs.defaultModel === null) delete (merged as Record<string, unknown>).defaultModel;
+      if (prefs.chainOverrides === null) delete (merged as Record<string, unknown>).chainOverrides;
+      tx.set(ref, merged);
+    }), firestoreTransactionTimeoutMsOverride ?? FIRESTORE_TRANSACTION_TIMEOUT_MS);
+    return;
+  }
+  await getWithReadTimeout(ref.set(nextDoc));
 }
 
 // ---------------------------------------------------------------------------
