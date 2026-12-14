@@ -44,7 +44,7 @@ export const KEY_MATERIAL_RE = new RegExp([
   String.raw`(?<![A-Za-z0-9_-])Bearer\s+[^\s\\"',;]{8,}`,
   String.raw`(?<![A-Za-z0-9_-])Basic\s+(?=[A-Za-z0-9+/=]*[0-9+/=])[A-Za-z0-9+/=]{8,}`,
   // URL userinfo password + sensitive query params.
-  String.raw`[a-z][a-z0-9+.-]*://[^\s/'"<>@:]+:[^\s/'"<>@]+@`,
+  String.raw`(?<![A-Za-z0-9+.-])[a-z][a-z0-9+.-]*://[^\s/'"<>@:]+:[^\s/'"<>@]+@`,
   String.raw`[?&](?:key|api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password|client[_-]?secret)=[^\s&"'<>]+`,
   // Provider shapes (anchored prefixes — M5).
   String.raw`(?<![A-Za-z0-9_-])(?:AIza[0-9A-Za-z_-]{10,}|sk-[A-Za-z0-9_-]{8,}|[sr]k_(?:live|test)_[A-Za-z0-9]{8,}|whsec_[A-Za-z0-9]{8,}|sbp_[A-Za-z0-9_-]{10,}|sntrys_[A-Za-z0-9_-]{8,}|sntryu_[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{20,}|(?:gho_|ghu_|ghs_|ghr_)[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{8,}|AQ\.[A-Za-z0-9_-]{10,}|freellmapi-[A-Za-z0-9_-]{8,}|ci_live_[A-Za-z0-9_-]{8,}|sk_[A-Za-z0-9_-]{8,}|sk-bl-[A-Za-z0-9_-]{8,}|xai-[A-Za-z0-9_-]{8,}|csk-[A-Za-z0-9_-]{8,}|GOCSPX-[A-Za-z0-9_-]{8,}|rnd_[A-Za-z0-9_-]{8,}|sb_secret_[A-Za-z0-9_-]{8,}|hf_[A-Za-z0-9_-]{8,}|ya29\.[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}|pplx-[A-Za-z0-9_-]{8,}|r8_[A-Za-z0-9_-]{8,}|npm_[A-Za-z0-9_-]{8,}|pypi-[A-Za-z0-9_-]{8,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,})`,

@@ -56,6 +56,7 @@ let checks = 0;
 
 async function check(name: string, fn: () => void | Promise<void>): Promise<void> {
   checks += 1;
+  console.log(`  .. ${name}`);
   try {
     await fn();
   } catch (err) {

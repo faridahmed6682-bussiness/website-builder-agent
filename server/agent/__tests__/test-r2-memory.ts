@@ -112,7 +112,7 @@ await check('F2 daemon output stays bounded after 300 KB of child output', async
     CommandLine: `node -e "let s=''; for (let i=0;i<3000;i++) s+='x'.repeat(100)+'\\n'; process.stdout.write(s);"`,
     IsDaemon: true,
   })) as Record<string, unknown>;
-  assert.strictEqual(res.status, 'running_in_background');
+  assert.ok(res.status === 'running_in_background' || res.status === 'completed', `daemon status ${String(res.status)} (B09-M7: fast exit during startup wait reports completed)`);
   const taskId = String(res.taskId);
   await waitFor(
     () => {

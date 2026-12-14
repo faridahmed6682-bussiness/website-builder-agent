@@ -5585,8 +5585,10 @@ export async function startServer() {
         // Pass2 B22-M5/M9: snapshot first, stage the overlay on a
         // copy of the live dir, swap atomically — under the
         // per-project lock. A failure leaves the live dir untouched.
+        // Snapshot BEFORE the lock: createVersion takes the same
+        // per-project lock, so calling it inside self-deadlocked.
+        await createVersion(rawId, 'before restore').catch(() => null);
         const restoredCount = await withProjectDirLock(rawId, async () => {
-          await createVersion(rawId, 'before restore').catch(() => null);
           const rand = `${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
           const stageDir = path.join(projectsDir, `.restore-tmp-${stem}-${rand}`);
           const backupDir = path.join(projectsDir, `.restore-backup-${stem}-${rand}`);
