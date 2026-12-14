@@ -250,7 +250,13 @@ export interface FreeTierUsageState {
    * the tier stays self-disabled until the token changes. Never
    * the token itself. */
   upstreamDisabledFingerprint?: string;
+  breakerSetAtMs?: number;
+  breakerClearedAtMs?: number;
+  upstreamDisabledAtMs?: number;
+  upstreamEnabledAtMs?: number;
   updatedAtMs: number;
+  awakeSegmentStartedMs?: number;
+  awakeSegmentDay?: string;
 }
 
 function emptyDay(): DayUsage {
@@ -274,14 +280,17 @@ function nonNeg(v: unknown): number {
  * mirror; the file loader fails closed instead — see loadState). */
 export function validateFreeTierUsageState(value: unknown): FreeTierUsageState | null {
   if (!isRecord(value) || value.version !== 1 || !isRecord(value.days)) return null;
+  if (Object.keys(value.days).length > 40) return null;
+  const maxDay = dhakaDayKey(Date.now() + 2 * 86_400_000);
   const days: Record<string, DayUsage> = {};
   if (Object.keys(value.days).length > 40) return null;
   for (const [day, raw] of Object.entries(value.days)) {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !isRecord(raw) || !isRecord(raw.identities)) return null;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || day > maxDay || !isRecord(raw) || !isRecord(raw.identities)) return null;
+    if (Object.keys(raw.identities).length > 10_000) return null;
     const identities: Record<string, IdentityUsage> = {};
     if (Object.keys(raw.identities).length > 2_000) return null;
     for (const [key, entry] of Object.entries(raw.identities)) {
-      if (key.length > 80 || !isRecord(entry)) return null;
+      if (!isRecord(entry) || key.length > 64 || /\s/.test(key)) return null;
       identities[key] = { turns: nonNeg(entry.turns), builds: nonNeg(entry.builds) };
     }
     days[day] = {
@@ -299,8 +308,17 @@ export function validateFreeTierUsageState(value: unknown): FreeTierUsageState |
     breakerUntilMs: nonNeg(value.breakerUntilMs),
     updatedAtMs: nonNeg(value.updatedAtMs),
   };
-  if (typeof value.upstreamDisabledFingerprint === 'string' && value.upstreamDisabledFingerprint) {
+  if (typeof value.upstreamDisabledFingerprint === 'string' && value.upstreamDisabledFingerprint
+    && value.upstreamDisabledFingerprint.length <= 128) {
     state.upstreamDisabledFingerprint = value.upstreamDisabledFingerprint;
+  }
+  for (const k of ['breakerSetAtMs','breakerClearedAtMs','upstreamDisabledAtMs','upstreamEnabledAtMs'] as const) {
+    if (typeof value[k] === 'number' && Number.isFinite(value[k]) && (value[k] as number) > 0) state[k] = value[k] as number;
+  }
+  if (typeof value.awakeSegmentStartedMs === 'number' && Number.isFinite(value.awakeSegmentStartedMs)
+    && typeof value.awakeSegmentDay === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value.awakeSegmentDay)) {
+    state.awakeSegmentStartedMs = value.awakeSegmentStartedMs;
+    state.awakeSegmentDay = value.awakeSegmentDay;
   }
   return state;
 }
@@ -313,12 +331,27 @@ export function mergeFreeTierUsageStates(
   b: FreeTierUsageState,
 ): FreeTierUsageState {
   const out = emptyState();
-  out.breakerUntilMs = Math.max(a.breakerUntilMs, b.breakerUntilMs);
+  // A20-M10: cleared breaker/fingerprint in the NEWER state wins;
+  // max/fallback merge resurrected cleared values from stale copies.
+  const newer = a.updatedAtMs >= b.updatedAtMs ? a : b;
   out.updatedAtMs = Math.max(a.updatedAtMs, b.updatedAtMs);
-  out.upstreamDisabledFingerprint =
-    a.updatedAtMs >= b.updatedAtMs
-      ? a.upstreamDisabledFingerprint ?? b.upstreamDisabledFingerprint
-      : b.upstreamDisabledFingerprint ?? a.upstreamDisabledFingerprint;
+  // Breaker/fingerprint: latest explicit set/clear event wins
+  // (A20-M10); legacy states without event stamps keep max-merge.
+  const bSet = Math.max(a.breakerSetAtMs ?? 0, b.breakerSetAtMs ?? 0);
+  const bClear = Math.max(a.breakerClearedAtMs ?? 0, b.breakerClearedAtMs ?? 0);
+  if (bSet || bClear) {
+    out.breakerSetAtMs = bSet || undefined; out.breakerClearedAtMs = bClear || undefined;
+    out.breakerUntilMs = bClear >= bSet ? 0 : Math.max(a.breakerUntilMs, b.breakerUntilMs);
+  } else out.breakerUntilMs = Math.max(a.breakerUntilMs, b.breakerUntilMs);
+  const fSet = Math.max(a.upstreamDisabledAtMs ?? 0, b.upstreamDisabledAtMs ?? 0);
+  const fClear = Math.max(a.upstreamEnabledAtMs ?? 0, b.upstreamEnabledAtMs ?? 0);
+  if (fSet || fClear) {
+    out.upstreamDisabledAtMs = fSet || undefined; out.upstreamEnabledAtMs = fClear || undefined;
+    out.upstreamDisabledFingerprint = fClear >= fSet ? undefined
+      : (a.upstreamDisabledAtMs ?? 0) >= (b.upstreamDisabledAtMs ?? 0) ? a.upstreamDisabledFingerprint : b.upstreamDisabledFingerprint;
+  } else out.upstreamDisabledFingerprint = a.upstreamDisabledFingerprint ?? b.upstreamDisabledFingerprint;
+  out.awakeSegmentStartedMs = newer.awakeSegmentStartedMs;
+  out.awakeSegmentDay = newer.awakeSegmentDay;
   for (const src of [a, b]) {
     for (const [day, usage] of Object.entries(src.days)) {
       const target = out.days[day] ?? (out.days[day] = emptyDay());
@@ -352,9 +385,26 @@ function usageFilePath(): string {
 }
 
 function pruneOldDays(s: FreeTierUsageState, nowMs: number): void {
-  // Keep 35 days (R04 §2): covers the monthly awake sum + audit.
-  const cutoff = dhakaDayKey(nowMs - 14 * 86_400_000);
+  const cutoff = dhakaDayKey(nowMs - 35 * 86_400_000);
+  const identityCutoff = dhakaDayKey(nowMs - 86_400_000);
   s.days = Object.fromEntries(Object.entries(s.days).filter(([day]) => day >= cutoff));
+  // A14-M4/A20-H8: identities only today+yesterday; older days keep
+  // aggregate totals only. Bounds heap + mirror doc size.
+  for (const [day, usage] of Object.entries(s.days)) {
+    if (day < identityCutoff) usage.identities = {};
+  }
+}
+export const FREE_TIER_STATE_MAX_BYTES = 800_000;
+function compactState(s: FreeTierUsageState): string {
+  let json = JSON.stringify(s);
+  if (json.length <= FREE_TIER_STATE_MAX_BYTES) return json;
+  const daysAsc = Object.keys(s.days).sort();
+  for (const day of daysAsc) {
+    s.days[day].identities = {};
+    json = JSON.stringify(s);
+    if (json.length <= FREE_TIER_STATE_MAX_BYTES) return json;
+  }
+  return json;
 }
 
 function loadState(nowMs: number): FreeTierUsageState {
@@ -379,6 +429,10 @@ function loadState(nowMs: number): FreeTierUsageState {
     }
   }
   pruneOldDays(state, nowMs);
+  if (state.awakeSegmentStartedMs && awakeSegmentStartedMs === null) {
+    awakeSegmentStartedMs = state.awakeSegmentStartedMs;
+    awakeSegmentDay = state.awakeSegmentDay ?? null;
+  }
   return state;
 }
 
@@ -421,8 +475,9 @@ function persist(nowMs: number): void {
     if (!stateFileError) {
       const file = usageFilePath();
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      const tmp = `${file}.tmp-${String(process.pid)}`;
-      fs.writeFileSync(tmp, JSON.stringify(s));
+      const tmp = `${file}.tmp-${String(process.pid)}-${crypto.randomBytes(4).toString('hex')}`;
+      const fd = fs.openSync(tmp, 'w');
+      try { fs.writeFileSync(fd, compactState(s)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
       fs.renameSync(tmp, file);
     }
   } catch {
@@ -453,8 +508,16 @@ export function flushFreeTierPersist(): void {
  * route awaits this before admission; admitFreeTurn itself is
  * synchronous and fails closed while a configured mirror is
  * unhydrated after a failed attempt. */
+let hydrateGeneration = 0;
 export async function ensureFreeTierCapsReady(nowMs: number = Date.now()): Promise<boolean> {
   loadState(nowMs);
+  if (stateFileError) {
+    // A20-M10: a repaired file is picked up without restart.
+    try {
+      const parsed = validateFreeTierUsageState(JSON.parse(fs.readFileSync(usageFilePath(), 'utf-8')) as unknown);
+      if (parsed) { state = parsed; stateFileError = false; }
+    } catch { /* still corrupt/unreadable */ }
+  }
   if (mirrorHydrated) return true;
   if (mirrorHydratePromise) return mirrorHydratePromise;
   if (mirrorFailed && nowMs - mirrorLastFailureMs < 60_000) return true; // metrics-only: best-effort
@@ -462,6 +525,7 @@ export async function ensureFreeTierCapsReady(nowMs: number = Date.now()): Promi
   // so admission during the dynamic import fails closed instead of
   // judging against unhydrated counters.
   mirrorConfigured = true;
+  const generation = ++hydrateGeneration;
   mirrorHydratePromise = (async (): Promise<boolean> => {
     try {
       const { firestoreMirror, saveGatedMirror } = await import('./durableRegistries.ts');
@@ -482,6 +546,11 @@ export async function ensureFreeTierCapsReady(nowMs: number = Date.now()): Promi
           setTimeout(() => { reject(new Error('free-tier mirror hydrate timeout')); }, 10_000);
         }),
       ]);
+      if (generation !== hydrateGeneration) return false;
+      // A20-H1: corrupt/unreadable cloud doc (unknown) is not empty.
+      if (!loaded && rawMirror.lastLoadOutcome?.() === 'unknown') {
+        throw new Error('free-tier mirror cloud record unreadable');
+      }
       if (loaded) {
         state = mergeFreeTierUsageStates(loadState(nowMs), loaded.data);
         stateFileError = false;
@@ -494,6 +563,7 @@ export async function ensureFreeTierCapsReady(nowMs: number = Date.now()): Promi
       if (!stateFileError) persist(nowMs);
       return true;
     } catch {
+      if (generation === hydrateGeneration) { mirror = null; }
       mirrorFailed = true;
       mirrorLastFailureMs = Date.now();
       console.error('[free-tier] Usage mirror hydrate failed — metrics degrade to file/in-memory; free admission continues.');
@@ -507,6 +577,7 @@ export async function ensureFreeTierCapsReady(nowMs: number = Date.now()): Promi
 
 /** Flush pending mirror save (tests / graceful shutdown). */
 export async function flushFreeTierCaps(): Promise<void> {
+  flushFreeTierPersist();
   if (pendingMirrorSave) await pendingMirrorSave;
 }
 
@@ -514,20 +585,29 @@ export async function flushFreeTierCaps(): Promise<void> {
 // Identity hashing
 // ---------------------------------------------------------------------------
 
-const processSalt = crypto.randomBytes(32).toString('hex');
+let processSalt: string | null = null;
 function hashSalt(): string {
   // Stable operator salt preferred; otherwise derive from any
   // configured lane secret so keyless-only deployments with a
   // keyed lane still get a non-public salt. Set
   // FREE_TIER_IDENTITY_SALT so key rotation does not reset the
   // day's identity buckets.
-  return process.env.FREE_TIER_IDENTITY_SALT
+  const configured = process.env.FREE_TIER_IDENTITY_SALT
     || process.env.FREEAI_API_TOKEN
     || process.env.ZAI_API_KEY
     || process.env.AGNES_API_KEY
     || process.env.REQUESTY_API_KEY
     || process.env.CLOUDFLARE_WORKERS_AI_TOKEN
-    || processSalt;
+    || process.env.WORKER_SHARED_SECRET
+    || process.env.SERVER_AUTH_TOKEN;
+  if (configured) return configured;
+  // A20-M10: never a public constant salt (dictionary-reversible).
+  // Per-process random salt; metrics buckets reset on restart.
+  if (!processSalt) {
+    processSalt = crypto.randomBytes(32).toString('hex');
+    console.warn('[free-tier] No identity salt/token configured — using a per-process random salt; set FREE_TIER_IDENTITY_SALT for stable buckets.');
+  }
+  return processSalt;
 }
 
 function hashIdentity(kind: 'p' | 'i' | 'u', value: string): string {
@@ -597,6 +677,13 @@ function refuse(reason: FreeTierReason, retryAfterSeconds?: number): FreeAdmissi
 function dayUsage(s: FreeTierUsageState, day: string): DayUsage {
   return s.days[day] ?? (s.days[day] = emptyDay());
 }
+const identityCounts = new WeakMap<DayUsage, number>();
+function identityCount(day: DayUsage): number {
+  let n = identityCounts.get(day);
+  if (n === undefined) { n = Object.keys(day.identities).length; identityCounts.set(day, n); }
+  return n;
+}
+function noteIdentityAdded(day: DayUsage): void { identityCounts.set(day, identityCount(day) + 1); }
 
 function monthAwakeMs(s: FreeTierUsageState, day: string): number {
   const month = day.slice(0, 7);
@@ -614,6 +701,7 @@ function closeAwakeSegment(nowMs: number, chargeTail: boolean, cfg: FreeTierCaps
   day.awakeApiMs += Math.max(0, nowMs - awakeSegmentStartedMs) + (chargeTail ? cfg.awakeTailMs : 0);
   awakeSegmentStartedMs = null;
   awakeSegmentDay = null;
+  s.awakeSegmentStartedMs = undefined; s.awakeSegmentDay = undefined;
   persist(nowMs);
 }
 
@@ -720,6 +808,8 @@ function takeSlot(hashed: HashedIdentity, isBuild: boolean, nowMs: number, cfg: 
   ) {
     awakeSegmentStartedMs = nowMs;
     awakeSegmentDay = dhakaDayKey(nowMs);
+    const s = loadState(nowMs);
+    s.awakeSegmentStartedMs = nowMs; s.awakeSegmentDay = awakeSegmentDay;
   }
   return slotId;
 }
@@ -820,8 +910,8 @@ export function admitFreeTurn(
     if (existing) {
       existing.turns += 1;
       if (isBuild) existing.builds += 1;
-    } else if (Object.keys(day.identities).length < cfg.maxIdentitiesPerDay) {
-      day.identities[key] = { turns: 1, builds: isBuild ? 1 : 0 };
+    } else if (identityCount(day) < cfg.maxIdentitiesPerDay) {
+      day.identities[key] = { turns: 1, builds: isBuild ? 1 : 0 }; noteIdentityAdded(day);
     }
   }
   const slotId = takeSlot(hashed, isBuild, nowMs, cfg);
@@ -850,8 +940,8 @@ export function recordFreeBuildEscalation(
   for (const key of [hashed.pairing as string, hashed.ip, ...(hashed.uid ? [hashed.uid] : [])]) {
     const existing = day.identities[key];
     if (existing) existing.builds += 1;
-    else if (Object.keys(day.identities).length < cfg.maxIdentitiesPerDay) {
-      day.identities[key] = { turns: 0, builds: 1 };
+    else if (identityCount(day) < cfg.maxIdentitiesPerDay) {
+      day.identities[key] = { turns: 0, builds: 1 }; noteIdentityAdded(day);
     }
   }
   persist(nowMs);
@@ -883,11 +973,11 @@ export function recordFreeTurnUsage(
     day.tokens += Math.floor(input.tokens);
     changed = true;
   }
-  if (!input.slotId && typeof input.durationMs === 'number' && input.durationMs > 0) {
+  if (!input.slotId && typeof input.durationMs === 'number' && Number.isFinite(input.durationMs) && input.durationMs > 0) {
     day.awakeApiMs += Math.floor(input.durationMs);
     changed = true;
   }
-  if (typeof input.workerDurationMs === 'number' && input.workerDurationMs > 0) {
+  if (typeof input.workerDurationMs === 'number' && Number.isFinite(input.workerDurationMs) && input.workerDurationMs > 0) {
     const isolatedWake = nowMs - lastWorkerEndedMs > cfg.awakeTailMs;
     day.awakeWorkerMs += Math.floor(input.workerDurationMs) + (isolatedWake ? cfg.awakeTailMs : 0);
     lastWorkerEndedMs = nowMs;
@@ -905,7 +995,7 @@ export function freeTierWorkerBudgetAvailable(opts?: { nowMs?: number }): boolea
   const nowMs = opts?.nowMs ?? Date.now();
   const cfg = freeTierCapsConfig();
   const s = loadState(nowMs);
-  const day = dayUsage(s, dhakaDayKey(nowMs));
+  const day = s.days[dhakaDayKey(nowMs)] ?? emptyDay();
   return day.awakeWorkerMs + cfg.awakeTailMs <= cfg.awakeWorkerMsPerDay;
 }
 
@@ -926,16 +1016,16 @@ export function noteFreeTierUpstreamFailure(
   // availability (admission/status) reflects this failure.
   noteFreeProviderFailure('freeai', input, process.env, nowMs);
   const s = loadState(nowMs);
-  if (input.status === 401) {
-    s.upstreamDisabledFingerprint = tokenFingerprint();
+  if (input.status === 401 || input.status === 403) {
+    s.upstreamDisabledFingerprint = tokenFingerprint(); s.upstreamDisabledAtMs = nowMs;
     console.error('[free-tier] Upstream rejected the server token — free tier self-disabled until the token is rotated. Owner path unaffected.');
     persist(nowMs);
     return;
   }
   if (input.status === 429) {
-    const retryMs = (input.retryAfterSeconds ?? 0) * 1000;
-    const cooldownMs = Math.min(Math.max(retryMs, 60_000), 60 * 60_000);
-    s.breakerUntilMs = Math.max(s.breakerUntilMs, nowMs + cooldownMs);
+    const retryMs = (typeof input.retryAfterSeconds === 'number' && Number.isFinite(input.retryAfterSeconds) ? Math.max(0, input.retryAfterSeconds) : 0) * 1000;
+    const cooldownMs = Math.min(Math.max(retryMs, 5 * 60_000), 60 * 60_000);
+    s.breakerUntilMs = Math.max(s.breakerUntilMs, nowMs + cooldownMs); s.breakerSetAtMs = nowMs;
     persist(nowMs);
   }
 }
@@ -945,7 +1035,7 @@ export function noteFreeTierUpstreamSuccess(opts?: { nowMs?: number }): void {
   noteFreeProviderSuccess('freeai');
   const s = loadState(nowMs);
   if (s.breakerUntilMs > 0 && s.breakerUntilMs <= nowMs) {
-    s.breakerUntilMs = 0;
+    s.breakerUntilMs = 0; s.breakerClearedAtMs = nowMs;
     persist(nowMs);
   }
 }

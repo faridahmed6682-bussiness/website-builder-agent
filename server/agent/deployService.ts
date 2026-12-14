@@ -153,7 +153,7 @@ function optionalStringField(value: Record<string, unknown>, key: string): boole
 function isDeployJobRecord(value: unknown): value is DeployJob {
   if (!isRecord(value)) return false;
   return (
-    typeof value.id === 'string' &&
+    typeof value.id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value.id) && value.message !== undefined && typeof value.message === 'string' && value.message.length <= 4000 &&
     typeof value.stage === 'string' &&
     ['building', 'pushing', 'deploying', 'live', 'triggered', 'setup-needed', 'error'].includes(value.stage) &&
     typeof value.message === 'string' &&
@@ -184,8 +184,15 @@ function isDeployJobRecord(value: unknown): value is DeployJob {
 
 async function readDeployJobsFile(): Promise<Record<string, DeployJob>> {
   try {
+    if ((await fs.stat(DEPLOY_JOBS_FILE)).size > 2 * 1024 * 1024) return {};
     const raw = await fs.readFile(DEPLOY_JOBS_FILE, 'utf-8');
-    const parsed: unknown = JSON.parse(raw);
+    let parsed: unknown;
+    try { parsed = JSON.parse(raw); } catch {
+      const backup = `${DEPLOY_JOBS_FILE}.corrupt-${String(Date.now())}`;
+      await fs.rename(DEPLOY_JOBS_FILE, backup).catch(() => undefined);
+      console.error(`[deploy] deploy-jobs.json corrupt — preserved as ${backup}`);
+      return {};
+    }
     if (!isRecord(parsed)) return {};
     const out: Record<string, DeployJob> = {};
     for (const [k, v] of Object.entries(parsed)) {
@@ -263,13 +270,19 @@ export function persistDeployJob(job: DeployJob): Promise<void> {
 }
 
 async function persistDeployJobNow(snapshot: DeployJob): Promise<void> {
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(snapshot.id)) { console.error('[deploy] refusing invalid deploy job id'); return; }
+  snapshot = { ...snapshot, message: String(snapshot.message ?? '').slice(0, 4000),
+    liveUrl: snapshot.liveUrl?.slice(0, 2048), dashboardUrl: snapshot.dashboardUrl?.slice(0, 2048),
+    setupNeeded: snapshot.setupNeeded?.slice(0, 50).map((x) => x.slice(0, 500)) };
   const handle = getDeployServicesCloudHandle();
   if (handle) {
     try {
-      await handle.db.collection('nexus_users').doc(handle.uid).collection(DEPLOY_JOBS_COLLECTION).doc(snapshot.id).set(cleanForFirestore({ ...snapshot }));
-      return;
+      await Promise.race([
+        handle.db.collection('nexus_users').doc(handle.uid).collection(DEPLOY_JOBS_COLLECTION).doc(snapshot.id).set(cleanForFirestore({ ...snapshot })),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('deploy persist timeout')), 10_000)),
+      ]);
     } catch (err) {
-      console.error('[deploy] Failed to persist deploy job to Firestore; falling back to local file:', err);
+      console.error('[deploy] Failed to persist deploy job to Firestore (file copy still written):', err);
     }
   }
   try {
@@ -353,6 +366,7 @@ export async function restoreDeployJobs(): Promise<void> {
         .collection('nexus_users')
         .doc(handle.uid)
         .collection(DEPLOY_JOBS_COLLECTION) as unknown as FirestoreQueryLike;
+      const pruneDeletes: Array<Promise<unknown>> = [];
       const pruneBeforeMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
       const pruneBeforeIso = new Date(pruneBeforeMs).toISOString();
       const consider = (doc: FirestoreDocLike): void => {
@@ -366,7 +380,7 @@ export async function restoreDeployJobs(): Promise<void> {
         ) {
           // Prune stale terminal/expired docs — best-effort, never
           // blocks the restore.
-          void doc.ref.delete().catch(() => undefined);
+          pruneDeletes.push(doc.ref.delete().catch((e: unknown) => { console.error('[deploy] prune delete failed:', e); }));
           return;
         }
         take(data);
@@ -387,6 +401,7 @@ export async function restoreDeployJobs(): Promise<void> {
         for (const doc of activeDocs) consider(doc);
         const recent = await collection.orderBy('updatedAt', 'desc').limit(200).get();
         for (const doc of recent.docs) consider(doc);
+        for (let i = 0; i < pruneDeletes.length; i += 20) await Promise.allSettled(pruneDeletes.slice(i, i + 20));
       } else {
         const snap = await collection.get();
         for (const doc of snap.docs) consider(doc);

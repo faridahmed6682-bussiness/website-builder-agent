@@ -283,6 +283,9 @@ export function parseFallbackSessions(raw: string | null): ChatSession[] {
       typeof (row as ChatSession).updatedAt === 'number' &&
       Array.isArray((row as ChatSession).messages));
   } catch {
+    // A20-M8: preserve corrupt fallback instead of clearing it.
+    try { if (raw) localStorage.setItem(`${FALLBACK_KEY}_corrupt_${String(Date.now())}`, raw); } catch { /* full */ }
+    console.warn('[db] corrupt localStorage fallback preserved under a _corrupt_ key');
     return [];
   }
 }
@@ -471,7 +474,7 @@ export async function getAllSessions(): Promise<ChatSession[]> {
         const request = store.getAll() as IDBRequest<ChatSession[]>;
         let rows: ChatSession[] = [];
         request.onsuccess = () => {
-          rows = request.result;
+          rows = (request.result as unknown[]).filter((r): r is ChatSession => typeof r === 'object' && r !== null && typeof (r as ChatSession).id === 'string' && Array.isArray((r as ChatSession).messages));
           // Sort descending by updatedAt
           rows.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
         };
@@ -594,6 +597,11 @@ export async function getSession(id: string): Promise<ChatSession | null> {
 }
 
 export async function saveSession(session: ChatSession): Promise<void> {
+  // A20-M8: stale save cannot roll back a newer local copy.
+  try {
+    const existing = await getSession(session.id).catch(() => null);
+    if (existing && (existing.updatedAt || 0) > (session.updatedAt || 0)) return;
+  } catch { /* proceed */ }
   try {
     const db = await openDB();
     try {
@@ -623,9 +631,9 @@ export async function saveSession(session: ChatSession): Promise<void> {
         FALLBACK_DELETED_KEY,
         JSON.stringify(fallback.deletedIds.filter((deletedId) => deletedId !== session.id)),
       );
-    } catch {
-      // Fallback write failed (e.g. storage full or unavailable);
-      // the session change is dropped silently.
+    } catch (fallbackErr) {
+      console.error('[db] session save failed in IndexedDB AND localStorage fallback (quota?) — change not persisted:', fallbackErr);
+      throw fallbackErr;
     }
   }
 }
@@ -724,7 +732,13 @@ const lastCheckpointKeyMs = new Map<string, number>();
 export function checkpointHistoryKey(sessionId: string, savedAt: number): string {
   const last = lastCheckpointKeyMs.get(sessionId) ?? 0;
   const ms = Math.max(savedAt, last + 1);
+  lastCheckpointKeyMs.delete(sessionId);
   lastCheckpointKeyMs.set(sessionId, ms);
+  while (lastCheckpointKeyMs.size > 100) {
+    const oldest = lastCheckpointKeyMs.keys().next().value;
+    if (oldest === undefined) break;
+    lastCheckpointKeyMs.delete(oldest);
+  }
   return `${sessionId}::${String(ms)}`;
 }
 

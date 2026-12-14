@@ -75,6 +75,7 @@ export {
   mcpToOpenAITools,
   executeMcpTool,
   getMcpStatusSnapshot,
+  getMcpStatusMode,
   checkMcpCallRateLimit,
   resetMcpCallRateLimitsForTests,
   mcpRateLimitMapSizeForTests,

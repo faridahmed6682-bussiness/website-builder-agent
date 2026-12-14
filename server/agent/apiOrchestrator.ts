@@ -714,6 +714,36 @@ function detachedTurnSnapshot(job: DetachedTurnJob): DetachedTurnStatusSnapshot 
  * clients poll, but a superseded turn stays queryable by id until
  * the cap prunes the oldest SETTLED entries (running jobs are never pruned). */
 export const DETACHED_TURN_JOBS_MAX_ENTRIES = 100;
+/** A14-M1: global turn semaphore — at most N turns run at once
+ * (own-key/owner included); excess queue (bounded), free-tier
+ * turns yield to non-free. Env override for larger hosts. */
+export function maxConcurrentTurns(): number {
+  const n = Number(process.env.TURN_MAX_CONCURRENT);
+  return Number.isFinite(n) && n >= 1 ? Math.min(16, Math.floor(n)) : 3;
+}
+let runningTurnSlots = 0;
+const turnSlotWaiters: Array<{ free: boolean; resolve: (ok: boolean) => void }> = [];
+export function turnSemaphoreStatsForTests(): { running: number; queued: number } {
+  return { running: runningTurnSlots, queued: turnSlotWaiters.length };
+}
+async function acquireTurnSlot(free: boolean): Promise<boolean> {
+  if (runningTurnSlots < maxConcurrentTurns() && turnSlotWaiters.length === 0) { runningTurnSlots += 1; return true; }
+  if (turnSlotWaiters.length >= 20) return false;
+  return await new Promise<boolean>((resolve) => {
+    const waiter = { free, resolve };
+    // Non-free ahead of queued free turns (owner priority lane).
+    if (!free) {
+      const i = turnSlotWaiters.findIndex((w) => w.free);
+      if (i >= 0) { turnSlotWaiters.splice(i, 0, waiter); return; }
+    }
+    turnSlotWaiters.push(waiter);
+  });
+}
+function releaseTurnSlot(): void {
+  const next = turnSlotWaiters.shift();
+  if (next) next.resolve(true); // slot transfers
+  else runningTurnSlots = Math.max(0, runningTurnSlots - 1);
+}
 
 const detachedTurnJobsById = new Map<string, DetachedTurnJob>();
 const detachedTurnJobsBySession = new Map<string, DetachedTurnJob>();
@@ -973,7 +1003,13 @@ export function startDetachedChatTurn(req: OrchestratedChatRequest): DetachedTur
         }
       }, 30_000);
       watchdog.unref();
-      void handleOrchestratedChat({ ...req, turnId }, headlessRes).then(
+      void (async (): Promise<void> => {
+        const acquired = await acquireTurnSlot((req as { freeTier?: boolean }).freeTier === true);
+        if (!acquired) throw new Error('Server busy: too many concurrent turns. Try again shortly.');
+        try {
+          await handleOrchestratedChat({ ...req, turnId }, headlessRes);
+        } finally { releaseTurnSlot(); }
+      })().then(
     async () => {
       // Prefer the checkpoint's own terminal status (it distinguishes
       // 'exhausted'/'cancelled' from a bare SSE 'error' event). The
@@ -1163,6 +1199,7 @@ export function clearSystemLogs(): void {
 }
 
 import fsSync from "fs";
+import { atomicWriteFile } from './atomicFile.ts';
 
 // Track last successful responding key persistently so Nexus remembers and prioritizes it across turns & restarts
 const STICKY_KEY_FILE = path.resolve(process.cwd(), '.nexus_sticky_key.json');
@@ -1171,7 +1208,7 @@ try{const parsed:unknown=JSON.parse(fsSync.readFileSync(STICKY_KEY_FILE,'utf-8')
 export function getLastSuccessfulKeyId(namespace: string = 'legacy'): string | null { return stickyByNamespace.get(namespace) ?? null; }
 function persistStickyKeyId(keyId: string | null, namespace: string = 'legacy') {
   if(keyId)stickyByNamespace.set(namespace,keyId);else stickyByNamespace.delete(namespace);
-  fs.writeFile(STICKY_KEY_FILE, JSON.stringify({ byNamespace: Object.fromEntries(stickyByNamespace), updatedAt: Date.now() }), 'utf-8').catch(() => {});
+  atomicWriteFile(STICKY_KEY_FILE, JSON.stringify({ byNamespace: Object.fromEntries(stickyByNamespace), updatedAt: Date.now() })).catch(() => {});
 }
 const SECRETS_FILE = path.resolve(process.cwd(), '.secrets.json');
 

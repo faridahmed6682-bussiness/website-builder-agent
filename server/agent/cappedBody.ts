@@ -62,3 +62,36 @@ export async function readCappedBodyTextOrThrow(res: Response, capBytes: number,
   }
   return text;
 }
+
+/** Cancel (never drain) an error/ignored body so a hostile provider
+ * cannot force buffering it (A14-H1). */
+export async function cancelResponseBody(res: Response): Promise<void> {
+  try { await res.body?.cancel(); } catch { /* already closed */ }
+}
+
+/** Capped JSON read: 1 MiB default, null on parse/cap failure. */
+export async function readCappedJson(res: Response, capBytes = 1024 * 1024): Promise<unknown> {
+  try {
+    const text = await readCappedBodyTextOrThrow(res, capBytes, 'Response body');
+    return JSON.parse(text) as unknown;
+  } catch { return null; }
+}
+
+/** Streaming byte cap for binary bodies (images). Throws past cap. */
+export async function readCappedBytes(res: Response, capBytes: number, label = 'Response body'): Promise<Buffer> {
+  const reader = res.body?.getReader();
+  if (!reader) {
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length > capBytes) throw new Error(`${label} exceeds size cap`);
+    return buf;
+  }
+  const chunks: Uint8Array[] = []; let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > capBytes) { await reader.cancel().catch(() => {}); throw new Error(`${label} exceeds size cap`); }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks);
+}

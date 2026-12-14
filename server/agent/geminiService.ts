@@ -37,7 +37,7 @@ import { wrapUntrustedWebContent } from "./untrustedContent.ts";
 import { spendWebToolBudget, WEB_TOOL_TURN_CAPS, type WebToolBudget } from "./webToolBudget.ts";
 export { spendWebToolBudget, WEB_TOOL_TURN_CAPS, type WebToolBudget };
 import { saveGeneratedImage, readCappedImageBody, IMAGE_EXT_BY_CONTENT_TYPE, MAX_GENERATED_IMAGE_BYTES } from "./generatedImages.ts";
-import { readCappedBodyText, readCappedBodyTextOrThrow } from "./cappedBody.ts";
+import { cancelResponseBody, readCappedBodyText, readCappedBodyTextOrThrow, readCappedBytes, readCappedJson } from "./cappedBody.ts";
 import { generatedImageExtension, sessionScopedImageName } from "./auditPass1Guards.ts";
 import { recordLesson } from "./lessons.ts";
 import { createJob } from "./jobs.ts";
@@ -533,6 +533,8 @@ interface BackgroundTask {
   finishedAt?: number;
   exitCode?: number | null;
   output: string;
+  outputChunks?: string[];
+  outputChars?: number;
   /** True once older output was dropped by the F2 cap. */
   outputTruncated?: boolean;
   process?: ChildProcess;
@@ -628,13 +630,23 @@ function backgroundTaskVisibleTo(task: BackgroundTask, ownerKey: string): boolea
  * keeps each append O(cap) instead of O(total output ever). */
 function appendTaskOutput(task: BackgroundTask, chunk: string): void {
   if (!chunk) return;
-  const next = task.output + chunk;
-  if (next.length <= BACKGROUND_TASK_MAX_OUTPUT_CHARS) {
-    task.output = next;
-    return;
+  // A14-L5: chunk array + join-on-read (no O(cap) copy per chunk).
+  if (!task.outputChunks) { task.outputChunks = task.output ? [task.output] : []; task.outputChars = task.output.length; task.output = ''; }
+  let c = chunk;
+  if (c.length > BACKGROUND_TASK_MAX_OUTPUT_CHARS) { c = c.slice(-BACKGROUND_TASK_MAX_OUTPUT_CHARS); task.outputTruncated = true; }
+  task.outputChunks.push(c); task.outputChars = (task.outputChars ?? 0) + c.length;
+  while ((task.outputChars ?? 0) > BACKGROUND_TASK_MAX_OUTPUT_CHARS && task.outputChunks.length > 0) {
+    const excess: number = (task.outputChars ?? 0) - BACKGROUND_TASK_MAX_OUTPUT_CHARS;
+    const first = task.outputChunks[0];
+    task.outputTruncated = true;
+    if (first.length <= excess) { task.outputChunks.shift(); task.outputChars = (task.outputChars ?? 0) - first.length; }
+    else { task.outputChunks[0] = first.slice(excess); task.outputChars = (task.outputChars ?? 0) - excess; }
   }
-  task.output = next.slice(-BACKGROUND_TASK_MAX_OUTPUT_CHARS);
-  task.outputTruncated = true;
+}
+function taskOutput(task: BackgroundTask): string {
+  if (!task.outputChunks) return task.output;
+  task.output = task.outputChunks.join(''); task.outputChunks = undefined; task.outputChars = task.output.length;
+  return task.output;
 }
 
 /** Delete finished tasks older than the TTL. Called on every insert
@@ -677,7 +689,7 @@ export function listBackgroundTasks(ownerKey?: string) {
       // R2 MEMORY F2: the full retained output is no longer returned —
       // a chatty daemon's 128 KB per task × N tasks used to come back
       // in one response object. Callers get the tail only.
-      outputTail: task.output.slice(-2000),
+      outputTail: taskOutput(task).slice(-2000),
       outputTruncated: task.outputTruncated === true,
     }));
 }
@@ -701,7 +713,7 @@ export function manageBackgroundTask(action: 'list' | 'status' | 'kill' | 'send_
       startedAt: task.startedAt,
       finishedAt: task.finishedAt,
       exitCode: task.exitCode,
-      output: task.output.slice(-4000),
+      output: taskOutput(task).slice(-4000),
     };
   }
   if (action === 'kill') {
@@ -5553,7 +5565,7 @@ export async function checkPreviewPage(
         if (ctMismatch) brokenAssets.push({ url: assetRef, status: `content-type mismatch: ${ctMismatch}` });
         if (assetRef.split('?')[0].toLowerCase().endsWith('.js') || assetRef.split('?')[0].toLowerCase().endsWith('.mjs')) {
           try {
-            const jsCode = await aRes.text();
+            const cappedJs = await readCappedBodyText(aRes, 5 * 1024 * 1024); if (cappedJs.truncated) assetsWithUnknownBytes.push(assetRef); const jsCode = cappedJs.text;
             assetBytes = Buffer.byteLength(jsCode, 'utf-8');
             // M35: placeholders hiding in a fetched .js body (TODO,
             // lorem, $0.00, …) are shipped content too — rendered
@@ -5626,7 +5638,7 @@ export async function checkPreviewPage(
         const isJsTarget = /\.m?js$/i.test(t.spec.split('?')[0] || '');
         if (isJsTarget) {
           try {
-            const iCode = await iRes.text();
+            const cappedI = await readCappedBodyText(iRes, 5 * 1024 * 1024); if (cappedI.truncated) assetsWithUnknownBytes.push(t.spec); const iCode = cappedI.text;
             iBytes = Buffer.byteLength(iCode, 'utf-8');
             const esbuild = await import('esbuild');
             await esbuild.transform(iCode, { loader: 'js', format: 'esm' });
@@ -7843,7 +7855,8 @@ export async function runProjectScript(
     timedOut = remote.timedOut === true;
     exitCode = remote.exitCode < 0 ? 1 : remote.exitCode;
     commandLabel = remote.command ?? `npm run ${kind} --`;
-    viaLabel = 'worker service';
+    viaLabel = remote.advisory?.length ? `worker service (advisory, fidelity drops: ${remote.advisory.join(', ')} — not a deterministic pass)` : 'worker service';
+    if (remote.advisory?.length) combined += `\n[advisory verify: fidelity drops ${remote.advisory.join(', ')}; verdict is non-deterministic]`;
     if (remote.advisory?.length) remoteAdvisory = remote.advisory;
   } else {
     const hasLocalNodeModules = await fs.stat(path.join(projectDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
@@ -9338,7 +9351,7 @@ export async function executeServerTool(
             status: 'running_in_background',
             taskId,
             message: `Started daemon task ${taskId}. Use manage_task to inspect or kill it.`,
-            output: task.output.slice(-1500),
+            output: taskOutput(task).slice(-1500),
           });
         }
 
@@ -10280,6 +10293,7 @@ export async function executeServerTool(
                 return await save(buf, IMAGE_EXT_BY_CONTENT_TYPE[contentType] as string);
               }
             } else {
+              await cancelResponseBody(imgRes);
               console.warn('FreeLLMAPI image generation failed, falling through:', imgRes.status);
               void imgRes.body?.cancel().catch(() => undefined);
             }

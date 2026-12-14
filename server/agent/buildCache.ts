@@ -23,6 +23,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { createHash } from 'crypto';
+import { atomicWriteFile } from './atomicFile.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const CACHE_FILE = path.join(DATA_DIR, 'build-cache.json');
@@ -689,9 +690,8 @@ async function persistCache(): Promise<void> {
     // same filesystem), so a SIGKILL / heap-OOM kill mid-write can
     // never leave a truncated build-cache.json. The previous
     // generation is kept as .bak for the load fallback.
-    await fs.writeFile(CACHE_FILE_TMP, payload, 'utf-8');
-    await fs.rename(CACHE_FILE, CACHE_FILE_BAK).catch(() => { /* first persist — no live file yet */ });
-    await fs.rename(CACHE_FILE_TMP, CACHE_FILE);
+    await fs.copyFile(CACHE_FILE, CACHE_FILE_BAK).catch(() => undefined);
+    await atomicWriteFile(CACHE_FILE, payload);
   });
   // Keep the chain alive past a failure so a later persist still runs.
   saveQueue = run.catch(() => undefined);

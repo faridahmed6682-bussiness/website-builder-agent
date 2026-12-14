@@ -70,6 +70,7 @@ import express from 'express';
 import type { Express, NextFunction, Request, RequestHandler, Response } from 'express';
 import { scrubKeyMaterial } from '../agent/keyScrub.ts';
 import { SlidingWindowBuckets } from '../agent/auditPass1Guards.ts';
+import { workerHealthProof } from './workerClient.ts';
 
 export type ServiceRole = 'api' | 'worker' | 'all';
 
@@ -297,6 +298,9 @@ export interface McpRequestBody {
   spawnArgs?: string[];
   tool?: string;
   args?: unknown;
+  /** A06-M5: API-side write gates passed for this call. Worker
+   * refuses write tools without it (defense in depth). */
+  writesAllowed?: boolean;
 }
 
 export type McpOperation = 'list' | 'call';
@@ -401,7 +405,7 @@ export function validateVerifyBody(value: unknown): Validation<VerifyRequestBody
   }
   if (value.timeoutMs !== undefined) {
     if (typeof value.timeoutMs !== 'number' || !Number.isFinite(value.timeoutMs)
-      || value.timeoutMs <= 0 || value.timeoutMs > 900_000) {
+      || value.timeoutMs <= 0 || value.timeoutMs > 300_000) { // A06-L6 aligned with executor clamp
       return { ok: false, error: 'Invalid timeoutMs.' };
     }
     body.timeoutMs = value.timeoutMs;
@@ -450,7 +454,7 @@ export function validateMcpBody(value: unknown, op: McpOperation): Validation<Mc
       // __proto__-style names and dangerous keys are refused outright
       // rather than dropped, so a misbehaving caller fails loudly.
       if (!/^[A-Z][A-Z0-9_]{1,63}$/.test(name) || isDangerousMcpEnvKey(name)
-        || typeof val !== 'string' || val.length > 16_384 || val.includes('\0')) {
+        || typeof val !== 'string' || val.length > MCP_MAX_ENV_VALUE_CHARS || val.includes('\0')) {
         return { ok: false, error: 'Invalid env.' };
       }
       env[name] = val;
@@ -470,11 +474,15 @@ export function validateMcpBody(value: unknown, op: McpOperation): Validation<Mc
     body.spawnArgs = value.spawnArgs as string[];
   }
   if (op === 'call') {
-    if (typeof value.tool !== 'string' || value.tool.length === 0 || value.tool.length > 256) {
+    if (typeof value.tool !== 'string' || value.tool.length === 0 || value.tool.length > MCP_MAX_TOOL_NAME_CHARS) {
       return { ok: false, error: 'Invalid tool.' };
     }
     body.tool = value.tool;
     if (value.args !== undefined) body.args = value.args;
+    if (value.writesAllowed !== undefined) {
+      if (typeof value.writesAllowed !== 'boolean') return { ok: false, error: 'Invalid writesAllowed.' };
+      body.writesAllowed = value.writesAllowed;
+    }
   }
   return { ok: true, body };
 }
@@ -541,6 +549,9 @@ export interface InternalRoutesOptions {
 // cannot reset the guessing budget. The bucket map is hard-bounded
 // with expiry + LRU eviction (no unauthenticated memory DoS).
 export const WORKER_RATE_MAX = 300;
+export const WORKER_HEALTH_RATE_MAX = 300;
+export const MCP_MAX_ENV_VALUE_CHARS = 16_384;
+export const MCP_MAX_TOOL_NAME_CHARS = 256;
 export const WORKER_FAILED_AUTH_MAX = 100;
 export const WORKER_RATE_MAX_BUCKETS = 1000;
 const RATE_WINDOW_MS = 60_000;
@@ -548,7 +559,11 @@ const RATE_WINDOW_MS = 60_000;
 function resolveTrustProxy(opts: InternalRoutesOptions): boolean {
   if (opts.trustProxy !== undefined) return opts.trustProxy;
   const raw = (process.env.WORKER_TRUST_PROXY ?? '').trim().toLowerCase();
-  return raw === '1' || raw === 'true' || raw === 'render' || raw === 'yes';
+  if (raw === '0' || raw === 'false' || raw === 'no') return false;
+  if (raw === '1' || raw === 'true' || raw === 'render' || raw === 'yes') return true;
+  // A06-L5: on Render the proxy is always in front; without trust
+  // every legitimate caller shares one socket bucket. Last-XFF only.
+  return Boolean(process.env.RENDER || process.env.RENDER_SERVICE_ID);
 }
 
 /** Rate-brake key: socket address by default; with explicit
@@ -793,13 +808,18 @@ export function registerInternalRoutes(app: Express, opts: InternalRoutesOptions
   };
 
   app.get('/internal/health', noStore, (req: Request, res: Response) => {
-    const verdict = healthBuckets.check([rateKey(req, trustProxy)], 600, RATE_WINDOW_MS);
+    // A06-L5: cheap per-key health throttle (wake lever); generous
+    // enough for platform checks + API wake pings.
+    const verdict = healthBuckets.check([rateKey(req, trustProxy)], WORKER_HEALTH_RATE_MAX, RATE_WINDOW_MS);
     if (!verdict.allowed) {
       res.setHeader('Retry-After', String(verdict.retryAfterSeconds));
       res.status(429).json({ error: 'rate limited' });
       return;
     }
-    res.status(200).json({ ok: true, role: 'worker' });
+    const challenge = typeof req.query.challenge === 'string' && /^[0-9a-f]{32}$/.test(req.query.challenge)
+      ? req.query.challenge : null;
+    res.status(200).json({ ok: true, role: 'worker',
+      ...(challenge && secret ? { proof: workerHealthProof(secret, challenge) } : {}) });
   });
 
   app.post(

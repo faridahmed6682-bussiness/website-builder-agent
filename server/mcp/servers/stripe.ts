@@ -511,6 +511,10 @@ export function readStripeEnvConfig(): StripeMcpConfig {
   const apiKey = (process.env.STRIPE_SECRET_KEY || '').trim();
   const readOnly = (process.env.STRIPE_MCP_ALLOW_WRITES || '').trim().toLowerCase() !== '1';
   if (!apiKey) return { enabled: false, readOnly, source: 'none' };
+  if (!validateStripeApiKey(apiKey).valid) {
+    console.warn('[mcp] STRIPE_SECRET_KEY env shape invalid — Stripe MCP disabled (fix env)');
+    return { enabled: false, readOnly: true, configError: true, source: 'none' };
+  }
   return { enabled: true, apiKey, readOnly, source: 'env' };
 }
 

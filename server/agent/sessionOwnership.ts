@@ -38,7 +38,8 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { isOwnerPairing } from './pairingRegistry.ts';
-import type { CloudMirror } from './cloudMirror.ts';
+import { CoalescingMirrorSaver, type CloudMirror, type MirrorFlushStatus } from './cloudMirror.ts';
+import { atomicWriteFileSync, preserveCorruptFile, readFileSyncCapped } from './atomicFile.ts';
 
 /** Owner key for browsers with no pairing cookie (pre-Feature-B pairings,
  * Bearer-only app clients). This is the owner's slot. */
@@ -255,7 +256,7 @@ export function setSessionOwnersMirrorForTests(mirror: CloudMirror<SessionOwners
 function readOwnersFileSnapshot(): { owners: SessionOwnersSnapshot; mtimeMs: number } | null {
   const file = ownersFilePath();
   try {
-    const raw = fs.readFileSync(file, 'utf-8');
+    const raw = readFileSyncCapped(file);
     const parsed: unknown = JSON.parse(raw);
     let mtimeMs = 0;
     try {
@@ -283,7 +284,8 @@ function readOwnersFileSnapshot(): { owners: SessionOwnersSnapshot; mtimeMs: num
       }
     }
     return { owners: out, mtimeMs };
-  } catch {
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') { preserveCorruptFile(file); console.error('[registry] corrupt registry file preserved:', err); }
     return null;
   }
 }
@@ -291,10 +293,7 @@ function readOwnersFileSnapshot(): { owners: SessionOwnersSnapshot; mtimeMs: num
 /** File write only (atomic tmp-file + rename). */
 function writeOwnersFile(snapshot: SessionOwnersSnapshot): void {
   const file = ownersFilePath();
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp-${String(process.pid)}`;
-  fs.writeFileSync(tmp, JSON.stringify(snapshot, null, 2), 'utf-8');
-  fs.renameSync(tmp, file);
+  atomicWriteFileSync(file, JSON.stringify(snapshot, null, 2));
 }
 
 /** Hydrate the registry from the cloud mirror (merge rule: the cloud
@@ -345,12 +344,14 @@ async function runSessionOwnersHydrate(): Promise<{ settled: boolean; fromCloud:
   const file = readOwnersFileSnapshot();
   let cloud: { updatedAtMs: number; data: SessionOwnersSnapshot } | null = null;
   let loadFailed = false;
+  let loadOutcome: string | null = null;
   try {
-    cloud = await mirror.load();
+    if (mirror.loadWithOutcome) { const r = await mirror.loadWithOutcome(); cloud = r.record; loadOutcome = r.outcome; }
+    else { cloud = await mirror.load(); loadOutcome = mirror.lastLoadOutcome?.() ?? null; }
   } catch {
     loadFailed = true; // R2-P3-S07-H2: failed load != empty registry
   }
-  if (loadFailed) return { settled: false, fromCloud: false };
+  if (loadFailed || loadOutcome === 'unknown') return { settled: false, fromCloud: false }; // A20-H1 unknown != empty
   const hasIntents = ownersWrittenBeforeHydrate.size > 0 || ownersDeletedBeforeHydrate.size > 0;
   if (ownersWriteSeq !== writeSeqAtStart || hasIntents) {
     // R2-P3-S07-H2 per-id merge: deleted/pruned in the window stays
@@ -478,7 +479,7 @@ export function countSessionsForOwner(ownerKey: string): number {
 /** Await the latest cloud write kicked off by a claim/prune (the file
  * already holds it synchronously). Races a 10 s timer so a hung
  * Firestore can never stall a request. */
-export async function flushSessionOwnersToCloud(): Promise<void> {
+export async function flushSessionOwnersToCloud(): Promise<MirrorFlushStatus> {
   // R2-P2-S07-H2: as flushPairingRegistryToCloud — wait (inside the
   // same 10 s bound) for an in-flight hydrate first, because the
   // durable copy of a write made in that window is the post-merge
@@ -494,8 +495,7 @@ export async function flushSessionOwnersToCloud(): Promise<void> {
     ]).finally(() => { if (timer !== undefined) clearTimeout(timer); });
   };
   if (ownersHydratePromise) await bounded(ownersHydratePromise);
-  const pending = pendingOwnersCloudSave;
-  if (pending) await bounded(pending);
+  return ownersSaver.flush(Math.max(0, deadline - Date.now()));
 }
 
 /** R3 MEMORY L4: the registry had no cap, no TTL, and the whole file
@@ -614,7 +614,7 @@ function saveOwners(writtenIds?: string | string[]): void {
       ownersWrittenBeforeHydrate.add(id);
     }
   }
-  writeOwnersFile(snapshot);
+  try { writeOwnersFile(snapshot); } catch (err) { console.error('[session-owners] file write failed; cloud save still queued:', err); }
   // S07-M1: saves are CHAINED through pendingOwnersCloudSave, so a
   // slow earlier save can never complete after a newer one and
   // overwrite it in Firestore (whole-document replace is
@@ -627,17 +627,11 @@ function saveOwners(writtenIds?: string | string[]): void {
 /** S07-M1: append one cloud save to the serial chain. The snapshot is
  * deep-copied at queue time (with its timestamp), so each save writes
  * exactly the state of its own call, in call order. */
+const ownersSaver = new CoalescingMirrorSaver<SessionOwnersSnapshot>();
 function queueOwnersCloudSave(snapshot: SessionOwnersSnapshot, updatedAtMs: number): void {
-  const mirror = ownersMirror;
-  if (!mirror) return;
-  const copy = JSON.parse(JSON.stringify(snapshot)) as SessionOwnersSnapshot;
-  const prev = pendingOwnersCloudSave ?? Promise.resolve();
-  pendingOwnersCloudSave = prev
-    .catch(() => undefined)
-    .then(() => mirror.save(copy, updatedAtMs))
-    .catch((err: unknown) => {
-      console.error('[session-owners] Registry cloud save failed:', err instanceof Error ? err.message : String(err));
-    });
+  const mirror = ownersMirror; if (!mirror) return;
+  ownersSaver.enqueue(mirror, snapshot, updatedAtMs);
+  pendingOwnersCloudSave = ownersSaver.promise();
 }
 
 /** Reset the in-memory registry (tests only — the file is untouched).

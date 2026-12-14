@@ -43,7 +43,8 @@ import { getGoogleIdentity, normalizePairingId, type GoogleIdentity } from '../a
 import { isOwnerPairing } from '../agent/pairingRegistry.ts';
 import { getMcpManager, MCP_MAX_TOOL_DESCRIPTION_CHARS, type McpClientManager, type McpServerSnapshot } from './client.ts';
 import { isMcpServerEnabledForUser } from './config.ts';
-import { callMcpToolWithWorkerFallback, listMcpToolsWithWorkerFallback } from './remoteTransport.ts';
+import { callMcpToolWithWorkerFallback, isMcpWorkerConfigured, listMcpToolsWithWorkerFallback } from './remoteTransport.ts';
+import { KNOWN_MCP_TOOLS, isKnownMcpTool } from './knownTools.ts';
 import { getServerDef, listServerDefs } from './registry.ts';
 import { GITHUB_MCP_TOOLS, isGitHubWriteTool, isGitHubWriteAllowed, resolveGitHubAllowedRepos } from './servers/github.ts';
 import { sanitizeRepoPath, containsKeyMaterial } from '../agent/githubPush.ts';
@@ -322,20 +323,7 @@ export function relevantMcpServerIds(userMessage: string | null | undefined): st
  * registered nor callable. Sentry's excluded-by-skill write tools
  * are known-but-never-registerable: if one ever appears in the
  * listing it is refused by the Sentry write gate, not registered. */
-const KNOWN_MCP_TOOLS: Record<string, readonly string[]> = {
-  github: GITHUB_MCP_TOOLS,
-  supabase: SUPABASE_MCP_TOOLS,
-  context7: CONTEXT7_MCP_TOOLS,
-  'sequential-thinking': SEQUENTIAL_THINKING_MCP_TOOLS,
-  stripe: STRIPE_MCP_TOOLS,
-  sentry: [...SENTRY_MCP_INSPECT_TOOLS, ...SENTRY_MCP_WRITE_TOOLS_EXCLUDED_BY_SKILL],
-  'search-console': SEARCH_CONSOLE_MCP_TOOLS,
-  railway: RAILWAY_MCP_TOOLS,
-};
-
-export function isKnownMcpTool(serverId: string, toolName: string): boolean {
-  return (KNOWN_MCP_TOOLS[serverId] ?? []).includes(toolName);
-}
+export { isKnownMcpTool };
 
 /** Registerable = known, minus Sentry's excluded-by-skill set (the
  * inspect listing must never surface those 25). */
@@ -830,9 +818,12 @@ export async function executeMcpTool(
   // Worker-first when configured (see getMcpTools note); every gate
   // above has already passed. Unknown-outcome calls are NOT retried
   // locally (double-execute risk) — remoteTransport decides.
-  const result = deps?.manager
+  // A06-M2: railway deploy's path was validated on THIS filesystem;
+  // executing it on the worker would tar the wrong tree. Local-only.
+  const forceLocal = parsed.serverId === 'railway' && realToolName === 'deploy';
+  const result = deps?.manager || forceLocal
     ? await manager.callTool(def, realToolName, toolArgs, uid, pairingId)
-    : await callMcpToolWithWorkerFallback(def, realToolName, toolArgs, uid, pairingId, manager);
+    : await callMcpToolWithWorkerFallback(def, realToolName, toolArgs, uid, pairingId, manager, undefined, { writesAllowed: true });
   logMcpCall(pairingId, parsed.serverId, realToolName, result.ok);
   if (!result.ok) return { error: result.error ?? `MCP tool "${name}" failed.` };
   const out: Record<string, unknown> = { content: result.text ?? '' };
@@ -847,4 +838,12 @@ export function getMcpStatusSnapshot(uid: string | null | undefined): McpServerS
   } catch {
     return [];
   }
+}
+/** A06-L3/L7: status must say when children live on the worker.
+ * Owner definition (documented): tool turns = owner pairing OR
+ * admin identity; config routes = admin identity only (config is
+ * stored under the admin uid); status = same gate as tools, and it
+ * snapshots the uid that gate authorised (server.ts passes it). */
+export function getMcpStatusMode(): 'worker' | 'local' {
+  try { return isMcpWorkerConfigured() ? 'worker' : 'local'; } catch { return 'local'; }
 }

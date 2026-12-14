@@ -35,6 +35,7 @@ import { chatFileStem, chatWriteLockKey, listChats, loadChat, serialiseChatWithi
 import { claimSession, getSessionOwner, isOwnerKey, ownerMatches } from './sessionOwnership.ts';
 import { isOwnerPairing } from './pairingRegistry.ts';
 import type { ChatMessage, StoredChat } from './memory.ts';
+import { atomicWriteFile } from './atomicFile.ts';
 
 // ---------------------------------------------------------------------------
 // Cloud shapes (verbatim app shapes)
@@ -274,9 +275,7 @@ async function writeLocalChat(chat: StoredChat): Promise<void> {
 async function writeLocalChatLocked(chat: StoredChat): Promise<void> {
   await fs.mkdir(CHATS_DIR, { recursive: true });
   const file = chatPath(chat.id);
-  const tmp = `${file}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
-  await fs.writeFile(tmp, serialiseChatWithinBudget(chat).serialised, 'utf-8');
-  await fs.rename(tmp, file);
+  await atomicWriteFile(file, serialiseChatWithinBudget(chat).serialised);
   // MEM-L2 follow-up: the first hash-file write retires the pre-hash
   // legacy file (see memory.ts saveChatTurn) — best-effort, never throws.
   if (chat.id === safeSessionId(chat.id)) await fs.unlink(path.join(CHATS_DIR, `${safeSessionId(chat.id)}.json`)).catch(() => {});

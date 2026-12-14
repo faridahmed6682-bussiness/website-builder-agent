@@ -26,6 +26,7 @@
 // This module imports nothing (node builtins only via globals), so
 // neither client gains a cycle or a heavier graph from it.
 
+import crypto from 'node:crypto';
 export const WORKER_CIRCUIT_FAILURE_THRESHOLD = 3;
 export const WORKER_CIRCUIT_COOLDOWN_MS = 5 * 60_000;
 
@@ -69,6 +70,11 @@ export function validateWorkerUrl(raw: string): ValidatedWorkerUrl | null {
     // x.onrender.com.evil.example) do not match the suffix test.
     if (!hostname.endsWith('.onrender.com') || hostname.length <= '.onrender.com'.length) return null;
     if (parsed.port !== '' && parsed.port !== '443') return null;
+    // A06-M3 pin: when WORKER_EXPECTED_HOST is set, only that exact
+    // service may ever receive the secret (HMAC health below is the
+    // cryptographic half; the pin is the operator half).
+    const expectedHost = (process.env.WORKER_EXPECTED_HOST ?? '').trim().toLowerCase();
+    if (expectedHost && hostname !== expectedHost) return null;
   }
   return { base: parsed.origin, hostname, loopback };
 }
@@ -111,16 +117,26 @@ export type WorkerHealthOutcome = 'worker' | 'not-worker' | 'unreachable';
  * Never sends the secret. 'not-worker' = something answered but it
  * is not a worker (wrong service / old build): callers must NOT
  * POST the secret there and must not burn the wake budget. */
+/** A06-M3: HMAC proof a health responder holds the shared secret,
+ * without sending the secret. Challenge is a fresh nonce. */
+export function workerHealthProof(secret: string, challenge: string): string {
+  return crypto.createHmac('sha256', secret).update(`worker-health:${challenge}`).digest('hex');
+}
 export async function probeWorkerHealth(
   base: string,
-  opts?: { timeoutMs?: number; fetchFn?: typeof fetch; signal?: AbortSignal },
+  opts?: { timeoutMs?: number; fetchFn?: typeof fetch; signal?: AbortSignal; secret?: string },
 ): Promise<WorkerHealthOutcome> {
+  // Loopback workers (local dev/tests) need no HMAC proof — the
+  // A06-M3 risk is a foreign Render tenant, impossible on loopback.
+  let loopback = false;
+  try { const h = new URL(base).hostname; loopback = h === 'localhost' || h === '127.0.0.1' || h === '::1'; } catch { /* invalid base */ }
+  const challenge = opts?.secret && !loopback ? crypto.randomBytes(16).toString('hex') : null;
   const fetchFn = opts?.fetchFn ?? fetch;
   const timeout = AbortSignal.timeout(Math.max(250, opts?.timeoutMs ?? 10_000));
   const signal = opts?.signal ? AbortSignal.any([timeout, opts.signal]) : timeout;
   let res: Response;
   try {
-    res = await fetchFn(`${base}/internal/health`, {
+    res = await fetchFn(`${base}/internal/health${challenge ? `?challenge=${challenge}` : ''}`, {
       method: 'GET',
       redirect: 'error',
       signal,
@@ -163,6 +179,12 @@ export async function probeWorkerHealth(
     return 'not-worker';
   }
   if (!isWorkerHealthBody(body)) return 'not-worker';
+  if (challenge && opts?.secret) {
+    const proof = (body as Record<string, unknown>).proof;
+    const expected = workerHealthProof(opts.secret.trim(), challenge);
+    if (typeof proof !== 'string' || proof.length !== expected.length
+      || !crypto.timingSafeEqual(Buffer.from(proof), Buffer.from(expected))) return 'not-worker';
+  }
   markWorkerVerified(base);
   return 'worker';
 }

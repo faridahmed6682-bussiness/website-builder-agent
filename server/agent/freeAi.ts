@@ -24,6 +24,8 @@
 // This module imports nothing from the orchestrator (no cycles); the
 // synthetic key shape is structural and assignable to KeyConfig.
 
+import { cancelResponseBody, readCappedJson } from './cappedBody.ts';
+
 /** Default FreeAI OpenAI-compatible base (R01). The loop's endpoint
  * normalisation appends /chat/completions to a /v1 base. */
 export const FREEAI_DEFAULT_BASE_URL = 'https://www.freeai.com/api/v1';
@@ -409,7 +411,7 @@ export async function freeAiChatOnce(opts: {
         // Drain without reading into any log/error (body may echo
         // request material). 401/403 = token problem: every model
         // will fail the same way, so stop walking the chain.
-        await res.body?.cancel().catch(() => {});
+        await cancelResponseBody(res);
         if (res.status === 401 || res.status === 403) {
           const err = new Error(FREE_TIER_UNAVAILABLE_MESSAGE_BN) as Error & { code: string; status: number };
           err.code = FREEAI_UNAVAILABLE_CODE;
@@ -418,8 +420,7 @@ export async function freeAiChatOnce(opts: {
         }
         break; // next model
       }
-      let data: unknown = null;
-      try { data = JSON.parse(await readCappedBodyTextOrThrow(res, 1024 * 1024, 'FreeAI chat')); } catch { break; }
+      const data: unknown = await readCappedJson(res);
       const choice = (data as { choices?: Array<{ message?: { content?: unknown }; finish_reason?: unknown }> } | null)
         ?.choices?.[0];
       const text = contentToText(choice?.message?.content);

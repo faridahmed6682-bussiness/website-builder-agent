@@ -97,6 +97,8 @@ export function stripUndefinedDeep<T>(value: T): T {
     return value.map((v) => (v === undefined ? null : stripUndefinedDeep(v))) as T;
   }
   if (value !== null && typeof value === 'object') {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) return value; // Date/Map/Timestamp untouched
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       if (v === undefined) continue;
@@ -217,7 +219,9 @@ function validateCheckpoint(value: unknown): TurnCheckpointSnapshot | undefined 
   // does not name (e.g. geminiNextPayload — the disk sanitizer
   // preserves it by spread, and resume reads it). Keep them; the
   // validated fields above always win for the fields they name.
-  return { ...value, ...validated };
+  const extras: Record<string, unknown> = {};
+  if (value.geminiNextPayload !== undefined && JSON.stringify(value.geminiNextPayload)?.length <= 200_000) extras.geminiNextPayload = value.geminiNextPayload;
+  return { ...extras, ...validated };
 }
 
 /**
@@ -241,8 +245,8 @@ export function validatePersistedTurnRecord(value: unknown): PersistedTurnRecord
     mode: asString(value.mode, 'general'),
     prompt: asString(value.prompt),
     status: value.status as PersistedTurnRecord['status'],
-    startedAt: asNumber(value.startedAt),
-    updatedAt: asNumber(value.updatedAt),
+    startedAt: Math.min(asNumber(value.startedAt), Date.now() + 300_000),
+    updatedAt: Math.min(asNumber(value.updatedAt), Date.now() + 300_000),
     actionSteps: Array.isArray(value.actionSteps)
       ? (value.actionSteps as unknown[])
           .map(validateTurnActionStep)
@@ -349,9 +353,13 @@ export function createFirestoreTurnStore(): DurableTurnStore | null {
 
   return {
     async load(sessionId: string) {
-      const mirror = mirrorFor(sessionId);
-      if (!mirror) return null;
-      return mirror.load();
+      try {
+        const mirror = mirrorFor(sessionId);
+        if (!mirror) return null;
+        const loaded = await mirror.load();
+        if (loaded && loaded.data.sessionId !== sessionId && sanitizeCheckpointSessionId(loaded.data.sessionId) !== sanitizeCheckpointSessionId(sessionId)) return null;
+        return loaded;
+      } catch { return null; }
     },
     async save(sessionId: string, data: PersistedTurnRecord, updatedAtMs: number) {
       // Firestore rejects undefined values anywhere in the doc and
@@ -376,7 +384,12 @@ export function createFirestoreTurnStore(): DurableTurnStore | null {
     async delete(sessionId: string) {
       listCache = null;
       const mirror = mirrorFor(sessionId);
-      if (mirror) await mirror.delete?.();
+      if (!mirror) return false;
+      await mirror.delete?.();
+      return true;
+    },
+    async deleteByDocId(docId: string) {
+      try { await collectionRef.doc(docId).delete(); return true; } catch { return false; }
     },
     async list() {
       if (listCache && Date.now() - listCache.at < 30_000) return listCache.value;
@@ -388,7 +401,7 @@ export function createFirestoreTurnStore(): DurableTurnStore | null {
           .where('__name__', '<', `${TURN_CHECKPOINT_DOC_PREFIX}\uf8ff`)
           .limit(500)
           .get();
-        const out: Array<{ sessionId: string; updatedAtMs: number; data: PersistedTurnRecord }> = [];
+        const out: Array<{ sessionId: string; docId?: string; updatedAtMs: number; data: PersistedTurnRecord }> = [];
         for (const doc of snap.docs) {
           if (!doc.id.startsWith(TURN_CHECKPOINT_DOC_PREFIX)) continue;
           const raw: unknown = doc.data() ?? {};
@@ -397,7 +410,7 @@ export function createFirestoreTurnStore(): DurableTurnStore | null {
             typeof raw.updatedAtMs === 'number' && Number.isFinite(raw.updatedAtMs) ? raw.updatedAtMs : 0;
           const data = validatePersistedTurnRecord(raw.data);
           if (!data) continue;
-          out.push({ sessionId: data.sessionId, updatedAtMs, data });
+          out.push({ sessionId: data.sessionId, docId: doc.id, updatedAtMs: Math.min(updatedAtMs, Date.now() + 300_000), data });
         }
         listCache = { at: Date.now(), value: out };
         return out;
@@ -449,15 +462,18 @@ export async function pruneDurableTurnCheckpoints(
     for (const entry of all) {
       // A09-L2: running checkpoints older than the prune age are
       // retired too — otherwise stale running records accumulate and
-      // are re-listed every boot when resume keeps deferring.
+      // are re-listed every boot when resume keeps deferring. A
+      // running record younger than the 30-day cap is never pruned.
+      const runningCap = 30 * 24 * 60 * 60 * 1000;
+      if (entry.data.status === 'running' && now - (entry.updatedAtMs || entry.data.updatedAt || 0) <= runningCap) continue;
       const last =
         entry.updatedAtMs ||
         (typeof entry.data.updatedAt === 'number' ? entry.data.updatedAt : 0) ||
         (typeof entry.data.startedAt === 'number' ? entry.data.startedAt : 0);
       if (!Number.isFinite(last) || now - last <= maxAgeMs) continue;
       try {
-        await store.delete(entry.sessionId);
-        removed++;
+        const ok = entry.docId && store.deleteByDocId ? await store.deleteByDocId(entry.docId) : await store.delete(entry.sessionId);
+        if (ok !== false) removed++;
       } catch {
         // Best-effort per doc; the next boot retries it.
       }
@@ -507,13 +523,14 @@ export async function pruneDiskTurnCheckpoints(
     try {
       // A09-L2: capped read — a hand-grown file is not read whole.
       const stat = await fs.stat(target);
-      if (stat.size > 8 * 1024 * 1024) {
+      if (stat.size > 2 * 1024 * 1024) {
         if (now - stat.mtimeMs > maxAgeMs) { await fs.unlink(target); removed++; }
         continue;
       }
       const raw = await fs.readFile(target, 'utf-8');
       const parsed: unknown = JSON.parse(raw);
       if (!isRecord(parsed)) continue;
+      if (parsed.status === 'running' && now - (typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0) <= 30 * 24 * 60 * 60 * 1000) continue;
       // Running records retire by age like terminal ones (A09-L2).
       const updatedAt = typeof parsed.updatedAt === 'number' ? parsed.updatedAt : NaN;
       const startedAt = typeof parsed.startedAt === 'number' ? parsed.startedAt : NaN;

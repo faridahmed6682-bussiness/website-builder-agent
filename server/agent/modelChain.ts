@@ -50,6 +50,7 @@ import { isOwnerPairing } from './pairingRegistry.ts';
 import { envProviderKeys } from './envKeys.ts';
 import { isPoolStoreAvailable, isKeyPoolReadFailed, readPoolKeysForCall } from './userKeyPools.ts';
 import { readCappedBodyTextOrThrow } from './cappedBody.ts';
+import { atomicWriteFile, atomicWriteFileSync, preserveCorruptFile, readFileSyncCapped } from './atomicFile.ts';
 
 export type TaskKind = 'coding' | 'planning' | 'chat';
 export type ModelTier = 1 | 2 | 3;
@@ -627,17 +628,23 @@ function loadOpenRouterPoolDay(): void {
   if (openRouterPoolLoaded) return;
   openRouterPoolLoaded = true;
   try {
-    const parsed: unknown = JSON.parse(readFileSync(OPENROUTER_POOL_FILE, 'utf-8'));
-    if (isRecord(parsed) && typeof parsed.day === 'string' && typeof parsed.count === 'number') {
-      openRouterPoolDay = { dayKey: parsed.day, count: parsed.count };
+    const parsed: unknown = JSON.parse(readFileSyncCapped(OPENROUTER_POOL_FILE));
+    if (isRecord(parsed) && typeof parsed.day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.day)
+      && typeof parsed.count === 'number' && Number.isFinite(parsed.count) && parsed.count >= 0 && parsed.count <= 100000) {
+      openRouterPoolDay = { dayKey: parsed.day, count: Math.floor(parsed.count) };
+    } else {
+      console.error('[model-chain] OpenRouter pool file invalid — preserved, count NOT silently reset to a fresh pool without trace');
+      preserveCorruptFile(OPENROUTER_POOL_FILE);
     }
-  } catch { /* no pool file yet — start at 0 */ }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') { preserveCorruptFile(OPENROUTER_POOL_FILE); console.error('[model-chain] OpenRouter pool file corrupt — preserved:', err); }
+  }
 }
 
 function saveOpenRouterPoolDay(): void {
   try {
     mkdirSync(path.dirname(OPENROUTER_POOL_FILE), { recursive: true });
-    writeFileSync(OPENROUTER_POOL_FILE, JSON.stringify({ day: openRouterPoolDay.dayKey, count: openRouterPoolDay.count }), 'utf-8');
+    atomicWriteFileSync(OPENROUTER_POOL_FILE, JSON.stringify({ day: openRouterPoolDay.dayKey, count: openRouterPoolDay.count }));
   } catch (e: unknown) {
     console.error('[model-chain] Failed to persist OpenRouter pool day:', e);
   }
@@ -1431,9 +1438,7 @@ async function refreshCatalogInner(ownerKey?: string, googleSub?: string | null)
     catalogSources = sources;
     try {
       await fs.mkdir(DATA_DIR, { recursive: true });
-      const tmp = `${CATALOG_FILE}.tmp-${String(process.pid)}-${Date.now().toString(36)}`;
-      await fs.writeFile(tmp, JSON.stringify({ fetchedAt: catalogFetchedAt, sources, models: [...catalog.values()] }, null, 2), 'utf-8');
-      await fs.rename(tmp, CATALOG_FILE);
+      await atomicWriteFile(CATALOG_FILE, JSON.stringify({ fetchedAt: catalogFetchedAt, sources, models: [...catalog.values()] }));
     } catch { /* persistence is best-effort */ }
   } else {
     console.warn('[model-chain] WARNING: all live catalog sources failed and no provider models were seeded — serving the existing in-memory/persisted catalog unchanged (NOT wiped).');
@@ -1982,7 +1987,7 @@ function loadPreferencesSync(): void {
   if (preferencesLoaded) return;
   preferencesLoaded = true;
   try {
-    const raw = readFileSync(PREFERENCES_FILE, 'utf-8');
+    const raw = readFileSyncCapped(PREFERENCES_FILE);
     const parsed: unknown = JSON.parse(raw);
     if (!isRecord(parsed)) return;
     const next: ModelPreferences = {};

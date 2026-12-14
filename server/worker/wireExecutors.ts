@@ -18,7 +18,7 @@ import {
   VerifyBusyError,
   VerifyValidationError,
 } from './verifyExecutor.ts';
-import { handleMcpClose, mcpRpcHandler } from './mcpExecutor.ts';
+import { clearVerifyRamMode, evictIdleMcpForVerify, handleMcpClose, mcpRpcHandler, setVerifyRunningForRamBudget } from './mcpExecutor.ts';
 
 /** Error carrying an HTTP status + machine code internalRoutes
  * honours (duck-typed there so internalRoutes never imports the
@@ -47,6 +47,10 @@ export interface WireExecutorsDeps {
 export function wireWorkerExecutors(deps: WireExecutorsDeps = {}): () => void {
   const runVerify = deps.executeVerifyJob ?? executeVerifyJob;
   const verifyHandler: VerifyHandler = async (body, signal) => {
+    // A06-H2/A14-M3: evict idle MCP children + cap MCP to 1 while
+    // verify runs (joint RAM budget on the 512MB worker).
+    setVerifyRunningForRamBudget(true);
+    await evictIdleMcpForVerify().catch(() => undefined);
     try {
       return await runVerify(body, { signal });
     } catch (err) {
@@ -61,6 +65,8 @@ export function wireWorkerExecutors(deps: WireExecutorsDeps = {}): () => void {
       if (err instanceof VerifyBusyError) throw httpError(503, err.message, 'BUSY');
       if (err instanceof VerifyAbortedError) throw httpError(499, err.message, 'ABORTED');
       throw err;
+    } finally {
+      clearVerifyRamMode();
     }
   };
   registerVerifyHandler(verifyHandler);

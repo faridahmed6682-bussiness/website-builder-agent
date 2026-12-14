@@ -759,12 +759,15 @@ export async function deployFirebaseHosting(sessionId?: string): Promise<
     // execute arbitrary shell. As an argv value it can never become code.
     // Pass1 A05-M1: scrubbed env; the token rides in the env
     // (firebase-tools reads FIREBASE_TOKEN itself), never in argv
-    // where /proc/<pid>/cmdline exposes it.
-    const { stdout, stderr } = await execFileAsync(
+    // where /proc/<pid>/cmdline exposes it. A14-M2: heavy-child
+    // slot + capped heap env (dynamic import avoids a static cycle
+    // with geminiService).
+    const { withHeavyChildSlot, projectScriptChildEnv } = await import('./geminiService.ts');
+    const { stdout, stderr } = await withHeavyChildSlot('firebase deploy', () => execFileAsync(
       'npx',
       ['-y', 'firebase-tools@latest', 'deploy', '--only', 'hosting', '--non-interactive'],
-      { cwd: dir, timeout: 300000, maxBuffer: 1024 * 1024, env: { ...scrubbedChildEnv(), FIREBASE_TOKEN: token } },
-    );
+      { cwd: dir, timeout: 300000, maxBuffer: 1024 * 1024, env: { ...projectScriptChildEnv(), FIREBASE_TOKEN: token } },
+    ));
     const out = `${stdout}\n${stderr}`.slice(-3000);
     const urlMatch = out.match(/https:\/\/[a-z0-9-]+\.web\.app/g);
     const url = urlMatch?.[0] || `https://${config.projectId}.web.app`;

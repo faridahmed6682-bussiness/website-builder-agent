@@ -23,6 +23,7 @@ import crypto from 'node:crypto';
 import { claimSession, filterOwnedSessionIds, getSessionOwner, isOwnerKey, ownerKeyForPairing, ownerMatches, pairingFileStem, sessionOwnersForIds, projectDirStem } from './sessionOwnership.ts';
 import { isArchiveExcludedBasename, isSecretBasename } from './secretDenyList.ts';
 import { SkippedList, StreamingZipWriter, ZIP_ENTRY_MAX_BYTES, ZIP_MAX_ENTRIES } from './streamZip.ts';
+import { atomicWriteFile } from './atomicFile.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 export const MEMORY_FILE = path.join(DATA_DIR, 'memory.md');
@@ -295,9 +296,13 @@ export async function readUserMemory(ownerKey?: string): Promise<string> {
   let base: string;
   try {
     base = await fs.readFile(file, 'utf-8');
-  } catch {
-    await ensureDataDir();
-    await fs.writeFile(file, seed, 'utf-8').catch(() => {});
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      await ensureDataDir();
+      await atomicWriteFile(file, seed).catch(() => {});
+    } else {
+      console.error('[memory] memory file unreadable (not overwritten):', err);
+    }
     base = seed;
   }
   // R2-P2-S16-L8 fallback: merge fact lines from an owner pairing's
@@ -373,7 +378,7 @@ export function factLineSet(text: string): Set<string> {
 }
 
 export async function appendUserMemory(line: string, ownerKey?: string): Promise<void> {
-  const clean = (line || '').trim().slice(0, USER_MEMORY_MAX_LINE_CHARS);
+  const clean = (line || '').replace(/[\r\n]+/g, ' ').trim().slice(0, USER_MEMORY_MAX_LINE_CHARS);
   if (!clean) return;
   const owner = ownerKeyForPairing(ownerKey ?? null);
   const file = memoryFileFor(owner);
@@ -391,7 +396,7 @@ export async function appendUserMemory(line: string, ownerKey?: string): Promise
     // file can never exceed USER_MEMORY_MAX_BYTES — oldest facts trim out.
     const next = trimUserMemoryToBudget(`${current.endsWith('\n') ? current : `${current}\n`}- ${clean}\n`);
     await ensureDataDir();
-    await fs.writeFile(file, next, 'utf-8');
+    await atomicWriteFile(file, next);
     // Durable-memory write-through (chat-agent SITE phase): the same fact is
     // also upserted to Firestore when cloud is enabled. Best-effort — a
     // cloud failure never breaks the local save. The fact is stamped with
@@ -450,7 +455,14 @@ export async function setUserMemory(content: string, ownerKey?: string): Promise
           // the cloud read succeeded, so a failed read cannot strand a
           // local delete the cloud never saw.
           const keep = factLineSet(trimmed);
-          await fs.writeFile(memoryFileFor(owner), trimmed, 'utf-8');
+          await atomicWriteFile(memoryFileFor(owner), trimmed);
+          const cloudTexts = new Set(cloudFacts.map((f) => (f.text || '').trim()));
+          for (const text of keep) {
+            if (!cloudTexts.has(text)) {
+              const now = Date.now();
+              if (!(await dm.upsertFact({ id: dm.factIdForText(text), text, createdAtMs: now, updatedAtMs: now, pairing: lockOwner }))) cloudDeleteFailed = true;
+            }
+          }
           for (const fact of cloudFacts) {
             const text = (fact.text || '').trim();
             // R2-P2-S16-M5: a failed cloud delete must not report
@@ -464,14 +476,14 @@ export async function setUserMemory(content: string, ownerKey?: string): Promise
           if (!cloudDeleteFailed) return;
         }
       }
-    } catch { /* cloud unavailable — local save stands */ }
+    } catch (err) { console.error('[memory] cloud memory check failed:', err); cloudDegraded = true; }
     if (cloudDegraded) {
       throw new Error('Cloud memory is unavailable — the edit was not saved, so a deleted fact cannot be silently restored from the cloud on the next read.');
     }
     if (cloudDeleteFailed) {
       throw new Error('A deleted fact could not be removed from cloud memory — please save the edit again so it is not silently restored on the next read.');
     }
-    await fs.writeFile(memoryFileFor(owner), trimmed, 'utf-8');
+    await atomicWriteFile(memoryFileFor(owner), trimmed);
   });
 }
 
@@ -684,6 +696,7 @@ export async function saveChatTurn(sessionId: string, userText: string, assistan
   // and the second write overwrote the first's turn.
   return withMemoryWriteLock(chatWriteLockKey(sessionId), async () => {
     await fs.mkdir(CHATS_DIR, { recursive: true });
+    const droppedImages: ChatMessage[] = [];
     const now = Date.now();
     const existing = await loadChat(sessionId);
     const chat: StoredChat = existing || {
@@ -725,14 +738,14 @@ export async function saveChatTurn(sessionId: string, userText: string, assistan
       if (chat.summaryUpTo !== undefined) {
         chat.summaryUpTo = Math.max(0, chat.summaryUpTo - dropped.length);
       }
-      for (const m of dropped) await deleteChatImage(m.image);
+      droppedImages.push(...dropped);
     }
     chat.updatedAt = now;
     // Whole-file byte budget: drop oldest messages until the serialised
     // file fits (always keep at least the last 2) — and delete their
     // image files too (R3 MEMORY L3).
     const { serialised, dropped } = trimChatToBudget(chat);
-    for (const m of dropped) await deleteChatImage(m.image);
+    droppedImages.push(...dropped);
     // MEM-L2 follow-up: the first hash-file write retires the pre-hash
     // legacy file — otherwise one chat lives in two files and listChats
     // returns it twice. Best-effort: a leftover legacy file is stale
@@ -740,11 +753,9 @@ export async function saveChatTurn(sessionId: string, userText: string, assistan
     // F1: the unlink is gated on the hash-file write having succeeded —
     // the legacy file is the only copy of a pre-hash chat, and unlinking
     // it after a failed write would delete that only copy.
-    const hashWritten = await fs.writeFile(chatPath(sessionId), serialised, 'utf-8').then(
-      () => true,
-      () => false,
-    );
-    if (hashWritten && sessionId === safeSessionId(sessionId)) await fs.unlink(legacyChatPath(sessionId)).catch(() => {});
+    await atomicWriteFile(chatPath(sessionId), serialised); // throws on failure (A20-H7)
+    for (const m of droppedImages) await deleteChatImage(m.image);
+    if (sessionId === safeSessionId(sessionId)) await fs.unlink(legacyChatPath(sessionId)).catch(() => {});
     });
 }
 
@@ -848,11 +859,8 @@ export async function updateChatSummary(sessionId: string, summary: string, upTo
     for (const m of dropped) await deleteChatImage(m.image);
     // MEM-L2 follow-up: retire the legacy file on first hash-file write (see saveChatTurn).
     // F1: gated on the hash-file write succeeding — see saveChatTurn.
-    const hashWritten = await fs.writeFile(chatPath(sessionId), serialised, 'utf-8').then(
-      () => true,
-      () => false,
-    );
-    if (hashWritten && sessionId === safeSessionId(sessionId)) await fs.unlink(legacyChatPath(sessionId)).catch(() => {});
+    await atomicWriteFile(chatPath(sessionId), serialised);
+    if (sessionId === safeSessionId(sessionId)) await fs.unlink(legacyChatPath(sessionId)).catch(() => {});
   });
 }
 
@@ -882,9 +890,13 @@ export async function listChats(ownerKey?: string): Promise<Array<{ id: string; 
       // never make the whole listing fail).
       if (f.endsWith('.memory.json')) continue;
       try {
-        const chat = JSON.parse(await fs.readFile(path.join(CHATS_DIR, f), 'utf-8')) as StoredChat;
-        if (typeof chat.id !== 'string' || !chat.id) continue;
-        if (!Array.isArray(chat.messages)) continue;
+        const st = await fs.stat(path.join(CHATS_DIR, f));
+        if (st.size > 2 * 1024 * 1024) { console.warn(`[memory] skipping oversized chat file ${f}`); continue; }
+        const rawChat: unknown = JSON.parse(await fs.readFile(path.join(CHATS_DIR, f), 'utf-8'));
+        const storedId = rawChat && typeof rawChat === 'object' ? (rawChat as Record<string, unknown>).id : null;
+        if (typeof storedId !== 'string' || !storedId) continue;
+        const chat = parseStoredChat(rawChat, storedId);
+        if (!chat) continue;
         const prev = byId.get(chat.id);
         // R2-P2-S16-L10: prefer the exact hash stem for the stored
         // id, then any hash-shaped name, then the legacy name — a
@@ -1046,7 +1058,7 @@ export async function cloneProject(sourceId: string, ownerKey?: string): Promise
   // sessions that already have stored data (they belong to legacy), so
   // claiming after the copy would leave the clone legacy-owned.
   if (ownerKey !== undefined) {
-    claimSession(newId, ownerKey);
+    if (!claimSession(newId, ownerKey)) return null; // A20-M6 honour refused claim
   }
   let files = 0;
   if (hasDir) {
@@ -1084,7 +1096,7 @@ export async function cloneProject(sourceId: string, ownerKey?: string): Promise
       messages,
     };
     await fs.mkdir(CHATS_DIR, { recursive: true });
-    await fs.writeFile(chatPath(newId), serialiseChatWithinBudget(clone).serialised, 'utf-8');
+    await atomicWriteFile(chatPath(newId), serialiseChatWithinBudget(clone).serialised);
     // R2-P2-S16-L9: copy the per-chat memory too, re-stamped to the
     // clone id (and the clone's owner pool) — the clone used to open
     // with no summary/decisions/work memory at all.
@@ -1116,10 +1128,9 @@ export async function cloneProject(sourceId: string, ownerKey?: string): Promise
           if (!ownerMatches(stamp, caller) && !(isOwnerKey(stamp) && isOwnerKey(caller))) continue;
           capped.pairing = ownerKey === undefined || isOwnerKey(ownerKey) ? 'legacy' : ownerKey;
           capped.updatedAtMs = now;
-          await fs.writeFile(
+          await atomicWriteFile(
             path.join(CHATS_DIR, `${chatFileStem(newId)}.memory.json`),
             JSON.stringify(capped, null, 2),
-            'utf-8',
           );
           break;
         } catch { /* try the next candidate */ }

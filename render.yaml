@@ -214,6 +214,11 @@ services:
         sync: false
       - key: WORKER_SHARED_SECRET
         sync: false
+      # A06-M3 optional exact worker hostname pin (defence in depth
+      # beside the HMAC health proof); set to the worker's onrender
+      # hostname in the dashboard to enable.
+      - key: WORKER_EXPECTED_HOST
+        sync: false
       # FreeAI keyless free tier: server-held token + identity
       # salt, API service ONLY — never on the worker (generated
       # code executes there; the token must not be reachable from

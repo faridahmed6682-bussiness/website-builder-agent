@@ -535,7 +535,26 @@ async function listFilesRecursive(
  * Download the whole sandbox snapshot as a tar and extract it.
  * Best-effort callers catch the throw and fall back to an empty file list.
  */
-async function downloadSnapshot(opts: {
+let snapshotDiskActive = 0;
+const snapshotDiskWaiters: Array<() => void> = [];
+export function snapshotDiskStatsForTests(): { active: number; queued: number } {
+  return { active: snapshotDiskActive, queued: snapshotDiskWaiters.length };
+}
+async function withSnapshotDiskSlot<T>(fn: () => Promise<T>): Promise<T> {
+  // A14-L2: one snapshot download/extract at a time across coders.
+  if (snapshotDiskActive >= 1) {
+    if (snapshotDiskWaiters.length >= 4) throw new Error('Antigravity snapshot disk budget busy');
+    await new Promise<void>((resolve) => snapshotDiskWaiters.push(resolve));
+  } else snapshotDiskActive += 1;
+  try { return await fn(); } finally {
+    const next = snapshotDiskWaiters.shift();
+    if (next) next(); else snapshotDiskActive -= 1;
+  }
+}
+async function downloadSnapshot(opts: Parameters<typeof downloadSnapshotInner>[0]): Promise<AntigravitySnapshotFile[]> {
+  return withSnapshotDiskSlot(() => downloadSnapshotInner(opts));
+}
+async function downloadSnapshotInner(opts: {
   apiKey: string;
   environmentId: string;
   snapshotDir: string;

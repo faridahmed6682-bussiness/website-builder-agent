@@ -32,6 +32,9 @@
 // and DISCARDED (never logged — a server could echo its env); error
 // messages name servers/tools/env-var NAMES only, never values, never
 // call arguments.
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotocol/sdk/client/stdio.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
@@ -154,6 +157,7 @@ interface ServerRuntime {
    * a refusal would otherwise permanently hide servers 5-8 (never
    * cached, never declared, never called). */
   capRefused: boolean;
+  tmpDir?: string;
 }
 
 function runtimeKey(uid: string, serverId: string, pairingId?: string | null): string {
@@ -233,6 +237,24 @@ export class McpClientManager {
    * still never exceed the cap. */
   private coldListActive = 0;
   private readonly coldListWaiters: Array<() => void> = [];
+  private globalInFlightCalls = 0;
+  private verifyRamMode = false;
+  /** A06-H2: while a verify job runs on this worker, MCP cap drops
+   * to 1 live child (joint 512MB budget). */
+  setVerifyRamMode(on: boolean): void { this.verifyRamMode = on; }
+  private effectiveCap(): number { return this.verifyRamMode ? Math.min(1, this.maxLiveRuntimes) : this.maxLiveRuntimes; }
+  /** Evict every idle (non-busy, non-starting) child; declarations
+   * stay cached. Used before verify admission. */
+  async evictIdleForVerify(): Promise<void> {
+    this.setVerifyRamMode(true);
+    const toClose: ServerRuntime[] = [];
+    for (const [key, rt] of [...this.runtimes.entries()]) {
+      if (rt.status === 'starting' || rt.startPromise || rt.inFlight > 0) continue;
+      if (!rt.client) continue;
+      this.runtimes.delete(key); toClose.push(rt);
+    }
+    for (const rt of toClose) { await this.closeRuntime(rt).catch(() => undefined); rt.status = 'down'; }
+  }
 
   constructor(opts: McpClientManagerOptions = {}) {
     const defs = opts.defs ?? listServerDefs();
@@ -285,14 +307,21 @@ export class McpClientManager {
     return [...entry.tools];
   }
 
-  private async acquireColdListSlot(): Promise<void> {
-    const limit = Math.max(1, this.maxLiveRuntimes);
-    if (this.coldListActive < limit) {
-      this.coldListActive += 1;
-      return;
-    }
-    // Slot is transferred by releaseColdListSlot (active unchanged).
-    await new Promise<void>((resolve) => { this.coldListWaiters.push(resolve); });
+  private async acquireColdListSlot(): Promise<boolean> {
+    const limit = Math.max(1, this.effectiveCap());
+    if (this.coldListActive < limit) { this.coldListActive += 1; return true; }
+    // A06-M7: bounded queue + timeout -> [] (declare next turn).
+    if (this.coldListWaiters.length >= 16) return false;
+    return await new Promise<boolean>((resolve) => {
+      const waiter = (): void => { clearTimeout(timer); resolve(true); };
+      const timer = setTimeout(() => {
+        const i = this.coldListWaiters.indexOf(waiter);
+        if (i >= 0) this.coldListWaiters.splice(i, 1);
+        resolve(false);
+      }, 30_000);
+      timer.unref();
+      this.coldListWaiters.push(waiter);
+    });
   }
 
   private releaseColdListSlot(): void {
@@ -430,7 +459,7 @@ export class McpClientManager {
   private async enforceRuntimeCap(except: ServerRuntime): Promise<void> {
     for (;;) {
       const live = [...this.runtimes.entries()].filter(([, r]) => r.client || r.startPromise);
-      if (live.length <= this.maxLiveRuntimes) return;
+      if (live.length <= this.effectiveCap()) return;
       const victim = live
         .filter(([, r]) => r !== except && !r.startPromise && r.status !== 'starting' && r.inFlight === 0)
         .sort((a, b) => a[1].lastUsedMs - b[1].lastUsedMs)[0];
@@ -455,19 +484,19 @@ export class McpClientManager {
   private reserveStartSlot(rt: ServerRuntime): ServerRuntime[] | null {
     const live = [...this.runtimes.entries()]
       .filter(([, r]) => r !== rt && (r.client || r.startPromise));
-    if (live.length < this.maxLiveRuntimes) return [];
+    if (live.length < this.effectiveCap()) return [];
     const victims: ServerRuntime[] = [];
     const candidates = live
       .filter(([, r]) => !r.startPromise && r.status !== 'starting' && r.inFlight === 0)
       .sort((a, b) => a[1].lastUsedMs - b[1].lastUsedMs);
     let count = live.length;
     for (const [key, victim] of candidates) {
-      if (count < this.maxLiveRuntimes) break;
+      if (count < this.effectiveCap()) break;
       this.runtimes.delete(key);
       victims.push(victim);
       count -= 1;
     }
-    if (count >= this.maxLiveRuntimes) {
+    if (count >= this.effectiveCap()) {
       // No slot could be freed — put the victims back untouched and
       // refuse this start rather than spawning past the cap.
       for (const victim of victims) {
@@ -495,6 +524,7 @@ export class McpClientManager {
 
   private async closeRuntime(rt: ServerRuntime): Promise<void> {
     rt.closing = true;
+    const tmpDir = rt.tmpDir; rt.tmpDir = undefined;
     const client = rt.client;
     rt.client = null;
     rt.transport = null;
@@ -506,6 +536,7 @@ export class McpClientManager {
         // Already dead — nothing to do.
       }
     }
+    if (tmpDir) await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
     rt.closing = false;
   }
 
@@ -652,8 +683,20 @@ export class McpClientManager {
       }
     }
     // 3. Transport + client (stderr piped and discarded — never logged).
-    const env: Record<string, string> = { ...getDefaultEnvironment(), ...spawnEnv };
-    const transport = await this.buildTransport(def, env, entry, extraArgs);
+    // A06-M1: per-runtime tmp HOME/cwd/XDG — no shared HOME config,
+    // CLI caches or relative-file state across users/pairings, and
+    // no SHELL/USER/LOGNAME inheritance.
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nexus-mcp-'));
+    rt.tmpDir = tmpDir;
+    const baseEnv = getDefaultEnvironment();
+    delete baseEnv.SHELL; delete baseEnv.USER; delete baseEnv.LOGNAME;
+    const env: Record<string, string> = { ...baseEnv, ...spawnEnv,
+      HOME: tmpDir, TMPDIR: tmpDir,
+      XDG_CACHE_HOME: path.join(tmpDir, '.cache'),
+      XDG_CONFIG_HOME: path.join(tmpDir, '.config'),
+      XDG_DATA_HOME: path.join(tmpDir, '.local', 'share'),
+      XDG_STATE_HOME: path.join(tmpDir, '.local', 'state') };
+    const transport = await this.buildTransport(def, env, entry, extraArgs, tmpDir);
     if (token.abandoned) {
       // Built after the timeout fired: close it here — nobody else
       // holds a reference (R2-P2-S21-M3).
@@ -701,6 +744,7 @@ export class McpClientManager {
     env: Record<string, string>,
     entry: string,
     extraArgs: string[],
+    cwd?: string,
   ): Promise<Transport> {
     if (this.transportFactory) return this.transportFactory(def, env, entry, extraArgs);
     // stdio only (low d): no http def exists, and the HTTP path was
@@ -719,6 +763,8 @@ export class McpClientManager {
       args: [`--max-old-space-size=${MCP_CHILD_MAX_OLD_SPACE_MB}`, entry, ...(def.args ?? []), ...extraArgs],
       env,
       stderr: 'pipe',
+      ...(cwd ? { cwd } : {}),
+      maxBufferSize: 2 * 1024 * 1024,
     });
   }
 
@@ -754,7 +800,7 @@ export class McpClientManager {
     // coldListActive) so parallel first listings beyond the cap
     // wait for an evictable slot instead of being refused and
     // never declaring. Cache hits above never queue.
-    await this.acquireColdListSlot();
+    if (!(await this.acquireColdListSlot())) return [];
     try {
       return await this.listToolsLive(def, cleanUid, pairingId, key, rt);
     } finally {
@@ -845,8 +891,12 @@ export class McpClientManager {
       // start failure): the tool never ran (S07/P12).
       return { ok: false, error: rt.lastError ?? `MCP server ${def.id} is unavailable.`, notExecuted: true };
     }
+    // A06-M7: per-runtime + global in-flight call caps, honest refusal.
+    if (rt.inFlight >= 4 || this.globalInFlightCalls >= 8) {
+      return { ok: false, error: `MCP server ${def.id} is busy (too many concurrent calls) — try again shortly.`, notExecuted: true };
+    }
     rt.lastUsedMs = this.nowFn();
-    rt.inFlight += 1;
+    rt.inFlight += 1; this.globalInFlightCalls += 1;
     try {
       const res = await withTimeout(
         rt.client.callTool(
@@ -878,7 +928,7 @@ export class McpClientManager {
       }
       return { ok: false, error: `MCP tool ${def.id}/${toolName} failed: ${err instanceof Error ? err.message : 'unknown error'}` };
     } finally {
-      rt.inFlight -= 1;
+      rt.inFlight -= 1; this.globalInFlightCalls -= 1;
       rt.lastUsedMs = this.nowFn();
     }
   }

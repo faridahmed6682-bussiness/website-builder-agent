@@ -91,10 +91,10 @@ export const NEXUS_MAX_WATCHES = 100;
  * single enforcement point they call right after a push — same shape
  * as enforceVectorStoreCap. Also enforced on load and save. */
 export function enforceNexusStoreCaps(store: NexusStoreShape): void {
-  // Per-owner (R2-P3-S19-M2) — see capPerOwner above.
-  store.goals = capPerOwner(store.goals, NEXUS_MAX_GOALS);
-  store.reminders = capPerOwner(store.reminders, NEXUS_MAX_REMINDERS);
-  store.watches = capPerOwner(store.watches, NEXUS_MAX_WATCHES);
+  store.goals = capPerOwner(store.goals, NEXUS_MAX_GOALS).slice(-2000);
+  store.reminders = capPerOwner(store.reminders, NEXUS_MAX_REMINDERS).slice(-1000);
+  store.watches = capPerOwner(store.watches, NEXUS_MAX_WATCHES).slice(-500);
+  store.vectorStore = capPerOwner(store.vectorStore, MAX_VECTOR_ENTRIES).slice(-1000);
 }
 
 /** D13: drop expired Desh API cache entries. Returns true when anything
@@ -196,7 +196,7 @@ async function loadStoreOnce(): Promise<NexusStoreShape> {
   } catch {
     parsed = null; // no store file yet — start empty
   }
-  cache = { ...EMPTY, ...(parsed || {}) };
+  cache = { goals: parsed?.goals ?? [], reminders: parsed?.reminders ?? [], watches: parsed?.watches ?? [], vectorStore: parsed?.vectorStore ?? [], deshCache: parsed?.deshCache ?? {} }; // unknown top-level dropped
   // S19 F7: the spread above accepted any parsed shape — a store file
   // that parses but has e.g. goals: "x" or vectorStore: 42 was kept,
   // and the first real operation then threw (store.goals.push is not a
@@ -254,7 +254,7 @@ async function loadStoreOnce(): Promise<NexusStoreShape> {
     typeof e === 'object' && e !== null &&
     typeof (e as VectorEntry).id === 'string' && (e as VectorEntry).id.length <= 1000 &&
     typeof (e as VectorEntry).text === 'string' &&
-    Array.isArray((e as VectorEntry).embedding) &&
+    Array.isArray((e as VectorEntry).embedding) && (e as VectorEntry).embedding.length <= 4096 &&
     (e as VectorEntry).embedding.every((n) => typeof n === 'number' && Number.isFinite(n));
   cache.goals = dropBad(cache.goals, isGoalEntry, 'goals');
   cache.reminders = dropBad(cache.reminders, isReminderEntry, 'reminders');
@@ -386,15 +386,13 @@ export function startNexusScheduler(): void {
       try {
         const store = await loadStore();
         const now = new Date();
-        let changed = false;
-        for (const r of store.reminders) {
-          if (!r.fired && new Date(r.dueAt) <= now) {
-            r.fired = true;
-            changed = true;
-            for (const h of reminderHandlers) { try { h(r); } catch { /* ignore */ } }
-          }
+        const due = store.reminders.filter((r) => !r.fired && new Date(r.dueAt) <= now);
+        if (due.length) {
+          // A20-M13 at-most-once: persist fired BEFORE handlers run.
+          for (const r of due) r.fired = true;
+          await saveStore();
+          for (const r of due) for (const h of reminderHandlers) { try { h(r); } catch { /* ignore */ } }
         }
-        if (changed) saveStoreSoon();
       } catch { /* scheduler must never crash the server */ }
     })();
   }, 60000);
@@ -404,13 +402,14 @@ export function startNexusScheduler(): void {
       try {
         const store = await loadStore();
         const now = Date.now();
+        let watchChanged = false;
         for (const w of store.watches) {
           const lastRun = typeof w._lastRun === 'number' && Number.isFinite(w._lastRun) ? w._lastRun : 0;
           if (now - lastRun < Math.max(15, w.intervalMinutes) * 60 * 1000) continue;
-          w._lastRun = now;
+          w._lastRun = now; watchChanged = true;
           for (const h of watchHandlers) { try { h(w, ''); } catch { /* ignore */ } }
         }
-        saveStoreSoon();
+        if (watchChanged) saveStoreSoon();
       } catch { /* ignore */ }
     })();
   }, 5 * 60 * 1000);

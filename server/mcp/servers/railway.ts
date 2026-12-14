@@ -866,6 +866,7 @@ export function railwayMcpEnabledByEnv(): boolean {
 export function readRailwayEnvConfig(): RailwayMcpConfig {
   const raw = (process.env.RAILWAY_API_TOKEN || '').trim();
   const token = isValidRailwayApiToken(raw) ? raw : undefined;
+  if (raw && !token) console.warn('[mcp] RAILWAY_API_TOKEN env shape invalid — Railway MCP env token ignored (fix env)');
   const readOnly = (process.env.RAILWAY_MCP_ALLOW_WRITES || '').trim().toLowerCase() !== '1';
   if (!token) {
     return { enabled: railwayMcpEnabledByEnv(), readOnly, source: 'none' };

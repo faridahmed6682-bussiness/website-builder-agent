@@ -337,7 +337,7 @@ async function wakeWorkerInner(cfg: WorkerConfig, deps?: McpRemoteDeps): Promise
     // retrying cannot fix it and the secret must not be sent.
     const health = await probeWorkerHealth(cfg.baseUrl, {
       timeoutMs: Math.min(HEALTH_ATTEMPT_TIMEOUT_MS, remaining),
-      fetchFn,
+      fetchFn, secret: cfg.secret,
     });
     if (health === 'worker') {
       stampWorkerAwake(cfg.baseUrl, now());
@@ -966,6 +966,7 @@ export async function callMcpToolWithWorkerFallback(
   pairingId: string,
   localManager: McpClientManager,
   deps?: McpRemoteDeps,
+  opts?: { writesAllowed?: boolean },
 ): Promise<McpCallResult> {
   const prepared = await prepareRpc(def, uid, pairingId, 'call', deps);
   if (prepared === 'local') return localManager.callTool(def, toolName, args, uid, pairingId);
@@ -984,7 +985,7 @@ export async function callMcpToolWithWorkerFallback(
     rpcScopeKeys(prepared.cfg.baseUrl, uid, pairingId), deps,
   );
   try {
-    return await callViaWorker(prepared, def, toolName, args, uid, pairingId, localManager, deps);
+    return await callViaWorker(prepared, def, toolName, args, uid, pairingId, localManager, deps, opts);
   } finally {
     releaseRpc();
   }
@@ -999,6 +1000,7 @@ async function callViaWorker(
   pairingId: string,
   localManager: McpClientManager,
   deps?: McpRemoteDeps,
+  opts?: { writesAllowed?: boolean },
 ): Promise<McpCallResult> {
   const wake = await wakeWorker(prepared.cfg, deps);
   if (wake !== 'awake') {
@@ -1008,7 +1010,7 @@ async function callViaWorker(
   const outcome = await postMcpRpc(
     prepared.cfg,
     '/internal/mcp/call',
-    { ...prepared.request, tool: toolName, args },
+    { ...prepared.request, tool: toolName, args, ...(opts?.writesAllowed ? { writesAllowed: true } : {}) },
     rpcTimeoutMs(def),
     deps,
   );

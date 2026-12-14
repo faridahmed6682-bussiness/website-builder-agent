@@ -29,7 +29,7 @@
 // consumes diagnostics only; preview serves from API-side disk.
 
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import os from 'node:os';
@@ -499,6 +499,17 @@ function capOutput(text: string): string {
   return `${head}\n...[output truncated at ${String(VERIFY_OUTPUT_CAP_BYTES)} bytes]...\n${tail}`;
 }
 
+/** A06-H1: live verify process groups, for worker shutdown. */
+const activeVerifyPgids = new Set<number>();
+export function killActiveVerifyTrees(): void {
+  for (const pid of activeVerifyPgids) {
+    try { process.kill(-pid, 'SIGTERM'); } catch { /* gone */ }
+    const t = setTimeout(() => { try { process.kill(-pid, 'SIGKILL'); } catch { /* gone */ } }, 1000);
+    t.unref();
+  }
+}
+export function activeVerifyTreeCount(): number { return activeVerifyPgids.size; }
+
 /** Spawn detached (own process group) so a timeout kills the whole tree
  * — npm -> sh -> vite/vitest workers included (R04: local execFile
  * timeout orphans grandchildren). */
@@ -511,8 +522,9 @@ function runCommand(
   signal?: AbortSignal,
 ): Promise<RunOutcome> {
   return new Promise((resolve) => {
-    let stdout = '';
-    let stderr = '';
+    let stdoutChunks: string[] = []; let stdoutChars = 0;
+    let stderrChunks: string[] = []; let stderrChars = 0;
+    const joinOut = (chunks: string[]): string => chunks.join('');
     let timedOut = false;
     let aborted = false;
     let settled = false;
@@ -522,18 +534,22 @@ function runCommand(
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    const append = (current: string, chunk: Buffer): string => {
-      const next = current + chunk.toString('utf8');
-      // Trim the middle incrementally so a spewing child cannot grow
-      // worker memory past ~2x the cap before we cap at the end.
-      if (next.length > VERIFY_OUTPUT_CAP_BYTES * 2) {
+    // A14-L5: chunk arrays, materialise+trim only past 2x cap.
+    const append = (which: 'out' | 'err', chunk: Buffer): void => {
+      const text = chunk.toString('utf8');
+      if (which === 'out') { stdoutChunks.push(text); stdoutChars += text.length; } else { stderrChunks.push(text); stderrChars += text.length; }
+      const chars = which === 'out' ? stdoutChars : stderrChars;
+      if (chars > VERIFY_OUTPUT_CAP_BYTES * 2) {
+        const joined = joinOut(which === 'out' ? stdoutChunks : stderrChunks);
         const half = Math.floor(VERIFY_OUTPUT_CAP_BYTES / 2);
-        return next.slice(0, half) + next.slice(-half);
+        const trimmed = joined.slice(0, half) + joined.slice(-half);
+        if (which === 'out') { stdoutChunks = [trimmed]; stdoutChars = trimmed.length; }
+        else { stderrChunks = [trimmed]; stderrChars = trimmed.length; }
       }
-      return next;
     };
-    child.stdout?.on('data', (c: Buffer) => { stdout = append(stdout, c); });
-    child.stderr?.on('data', (c: Buffer) => { stderr = append(stderr, c); });
+    child.stdout?.on('data', (c: Buffer) => append('out', c));
+    child.stderr?.on('data', (c: Buffer) => append('err', c));
+    if (child.pid) activeVerifyPgids.add(child.pid);
     // AUDIT3 H1: mirror the API-side spawnHeavyChild settle
     // discipline. Settling only on `close` wedges the single verify
     // slot forever when a setsid'd grandchild inherits stdout/stderr
@@ -562,12 +578,13 @@ function runCommand(
     const finish = (outcome: RunOutcome): void => {
       if (settled) return;
       settled = true;
+      if (child.pid) activeVerifyPgids.delete(child.pid);
       for (const t of timers) clearTimeout(t);
       signal?.removeEventListener('abort', onAbort);
       resolve({ ...outcome, stdout: capOutput(outcome.stdout), stderr: capOutput(outcome.stderr) });
     };
     const finishFromExit = (): void => {
-      finish({ exitCode: timedOut || aborted ? -1 : (exitCode ?? -1), stdout, stderr, timedOut, aborted });
+      finish({ exitCode: timedOut || aborted ? -1 : (exitCode ?? -1), stdout: joinOut(stdoutChunks), stderr: joinOut(stderrChunks), timedOut, aborted });
     };
     // Single-armed kill sequence shared by timeout + abort:
     // SIGTERM -> 3s -> SIGKILL -> 2s -> force-settle.
@@ -599,28 +616,39 @@ function runCommand(
       else signal.addEventListener('abort', onAbort, { once: true });
     }
     child.on('error', (err) => {
-      finish({ exitCode: -1, stdout, stderr: stderr || err.message, timedOut, aborted, spawnError: err.message });
+      finish({ exitCode: -1, stdout: joinOut(stdoutChunks), stderr: joinOut(stderrChunks) || err.message, timedOut, aborted, spawnError: err.message });
     });
+    // A06-H1: reap leftover group members BEFORE settling:
+    // SIGTERM -> grace -> SIGKILL, timers not cleared by settle
+    // (settle happens only after the kill sequence). A setsid
+    // escape remains a sandbox residual, documented.
+    let reaping = false;
+    const reapThenFinish = (): void => {
+      if (settled || reaping) return;
+      if (!child.pid) { finishFromExit(); return; }
+      let alive = false;
+      try { process.kill(-child.pid, 0); alive = true; } catch { alive = false; }
+      if (!alive) { finishFromExit(); return; }
+      reaping = true;
+      killGroup('SIGTERM');
+      later(1_000, () => {
+        killGroup('SIGKILL');
+        later(300, () => { child.stdout?.destroy(); child.stderr?.destroy(); finishFromExit(); });
+      });
+    };
     child.on('exit', (code) => {
       exited = true;
       exitCode = code;
-      // `close` additionally waits for stdio drain; a daemonised
-      // grandchild holding the pipes would block it forever. Give
-      // buffered output a short drain window, then settle from the
-      // leader's exit state (normal close wins the race).
       later(2_000, () => {
         if (settled) return;
         child.stdout?.destroy();
         child.stderr?.destroy();
-        finishFromExit();
+        reapThenFinish();
       });
     });
     child.on('close', (code) => {
       if (!exited) exitCode = code;
-      // Reap any group members the main child left behind (M1 partial:
-      // a setsid/daemon escape still needs a sandbox to close fully).
-      killGroup('SIGTERM');
-      finishFromExit();
+      reapThenFinish();
     });
   });
 }
@@ -723,12 +751,26 @@ function readPkg(files: VerifyFilePayload[]): PkgInfo | null {
     }
     const declared: string[] = [];
     const ranges: Record<string, string> = {};
-    for (const section of ['dependencies', 'devDependencies']) {
-      if (!isRecord(parsed[section])) continue;
-      for (const [name, spec] of Object.entries(parsed[section])) {
-        declared.push(name);
-        if (typeof spec === 'string') ranges[name] = spec;
+    // A06-M6: optional/peer + nested/workspace manifests count for
+    // coverage — any uncovered declared dep forces install path
+    // instead of a false copy-path verdict.
+    const collect = (manifest: Record<string, unknown>): void => {
+      for (const section of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']) {
+        if (!isRecord(manifest[section])) continue;
+        for (const [name, spec] of Object.entries(manifest[section])) {
+          if (!declared.includes(name)) declared.push(name);
+          if (typeof spec === 'string' && !(name in ranges)) ranges[name] = spec;
+        }
       }
+      if (manifest.workspaces !== undefined) declared.push('__workspace_manifest__');
+    };
+    collect(parsed);
+    for (const f of files) {
+      if (f.path === 'package.json' || !f.path.endsWith('/package.json')) continue;
+      try {
+        const nested = JSON.parse(Buffer.from(f.contentB64, 'base64').toString('utf8')) as unknown;
+        if (isRecord(nested)) collect(nested);
+      } catch { declared.push('__unparseable_nested_manifest__'); }
     }
     return {
       scripts,
@@ -1271,6 +1313,7 @@ function estimatePayloadBytes(rawJob: unknown): number {
 export const VERIFY_DEDUPE_MAX_ENTRIES = 32;
 export const VERIFY_DEDUPE_MAX_BYTES = 4 * 1024 * 1024;
 interface DedupeEntry {
+  payloadHash: string;
   promise: Promise<VerifyResult>;
   expiresAt: number;
   /** Retained result bytes (stdout+stderr), 0 while in flight. */
@@ -1321,9 +1364,15 @@ export function executeVerifyJob(
 ): Promise<VerifyResult> {
   pruneDedupe();
   const rawJobId = isRecord(rawJob) && typeof rawJob.jobId === 'string' ? rawJob.jobId : null;
+  const payloadHash = createHash('sha256').update(JSON.stringify(rawJob) ?? '').digest('hex');
   if (rawJobId && /^[A-Za-z0-9-]{8,64}$/.test(rawJobId)) {
     const hit = dedupe.get(rawJobId);
-    if (hit) return hit.promise;
+    if (hit) {
+      if (hit.payloadHash !== payloadHash) {
+        return Promise.reject(new VerifyValidationError('jobId reused with a different payload'));
+      }
+      return hit.promise;
+    }
   }
   // BUSY before heavy validation (H3).
   const payloadBytes = estimatePayloadBytes(rawJob);
@@ -1359,7 +1408,7 @@ export function executeVerifyJob(
     }
   })();
   if (job.jobId) {
-    const entry: DedupeEntry = { promise, expiresAt: 0, bytes: 0 };
+    const entry: DedupeEntry = { payloadHash, promise, expiresAt: 0, bytes: 0 };
     dedupe.set(job.jobId, entry);
     ensureDedupePruneTimer();
     promise.then(
@@ -1819,7 +1868,7 @@ export async function pingWorkerHealth(
   if (workerCircuitOpenMs(cfg.base) > 0) return false;
   const outcome = await probeWorkerHealth(cfg.base, {
     timeoutMs: opts?.timeoutMs ?? 10_000,
-    signal: opts?.signal,
+    signal: opts?.signal, secret: cfg.secret,
   });
   return outcome === 'worker';
 }
@@ -1991,7 +2040,7 @@ export async function remoteVerify(
       // secret-bearing POST below is ever sent to this base.
       const health = await probeWorkerHealth(cfg.base, {
         timeoutMs: Math.min(10_000, Math.max(250, wakeBudgetMs - elapsed()), Math.max(250, remainingMs())),
-        signal: opts?.signal,
+        signal: opts?.signal, secret: cfg.secret,
       });
       if (health === 'worker') break;
       if (health === 'not-worker') {
@@ -2111,8 +2160,10 @@ export async function remoteVerify(
               log(`[worker-fallback] [verify-rpc] advisory failure (${advisory.join(',')}) — local fallback (${job.kind})`);
               return null;
             }
-            // A19-M2: advisory success returns flagged; callers must
-            // surface it and must not record a clean verdict.
+            // A19-M2/A06-M4: advisory success returns flagged;
+            // callers must surface it and must not record a clean
+            // verdict (geminiService runTscNoEmit falls back local,
+            // runProjectScript labels it advisory).
             log(`[verify-rpc] advisory success (${advisory.join(',')}) (${job.kind})`);
           }
           return result;

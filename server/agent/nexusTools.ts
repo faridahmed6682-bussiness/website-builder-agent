@@ -39,6 +39,7 @@ import { recordBrowseJob, getBrowseJob } from './browseJobRegistry.ts';
 import { parseBoltActions, BoltActionRunner, normalizeBoltAction } from './boltActions.ts';
 import { importedRepoIdsInUse } from './importUseRegistry.ts';
 import { isValidGitBranchName } from './repoWork.ts';
+import { readFileSyncCapped } from './atomicFile.ts';
 
 // ---------------------------------------------------------------------------
 // Types for tool arguments/results + small narrowing helpers.
@@ -129,7 +130,7 @@ const DATA_DIR = path.resolve(process.cwd(), 'server/agent/nexusData');
  * when the file is missing, unparsable, or the wrong shape. */
 function loadJson<T>(file: string, fallback: T, validate: (v: unknown) => v is T): T {
   try {
-    const parsed: unknown = JSON.parse(readFileSync(path.join(DATA_DIR, file), 'utf-8'));
+    const parsed: unknown = JSON.parse(readFileSyncCapped(path.join(DATA_DIR, file)));
     return validate(parsed) ? parsed : fallback;
   } catch {
     return fallback;

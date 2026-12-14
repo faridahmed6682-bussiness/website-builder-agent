@@ -84,6 +84,11 @@ export function scrubbedChildEnv(): Record<string, string | undefined> {
     const prefix = CHILD_ENV_ALLOW_PREFIXES.find((p) => k.startsWith(p));
     if (prefix && !CHILD_ENV_SECRET_SHAPE.test(k.slice(prefix.length))) out[k] = v;
   }
+  // A14-M2: daemon/run_command Node children get an explicit small
+  // heap cap instead of the default multi-GB bound. The operator's
+  // NODE_OPTIONS never passes (A05-L3); this fixed bound replaces it.
+  // projectScriptChildEnv/installChildEnv raise it to 192 MB.
+  out.NODE_OPTIONS = '--max-old-space-size=128';
   return out;
 }
 
@@ -114,6 +119,8 @@ export function gitHardenedEnv(
 export function installChildEnv(): Record<string, string | undefined> {
   return {
     ...gitHardenedEnv(),
+    // A14-M2: npm arborist gets the 192 MB heavy-child bound.
+    NODE_OPTIONS: '--max-old-space-size=192',
     npm_config_userconfig: '/dev/null',
     // Distinct path: npm refuses the same file for user+global
     // ("double-loading config"); a nonexistent globalconfig is empty.

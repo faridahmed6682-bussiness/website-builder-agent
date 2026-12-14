@@ -46,6 +46,7 @@ import {
   type McpServerDef,
   type McpSpawnCredentials,
 } from '../mcp/types.ts';
+import { isKnownMcpTool, isMcpWriteTool } from '../mcp/knownTools.ts';
 
 /** One RPC request body (POST /internal/mcp/list | /internal/mcp/call).
  * `env`/`spawnArgs` are the per-call spawn credentials the API side
@@ -58,6 +59,7 @@ export interface McpRpcRequest {
   spawnArgs?: string[];
   tool?: string;
   args?: Record<string, unknown>;
+  writesAllowed?: boolean;
 }
 
 export type McpRpcListBody =
@@ -91,8 +93,8 @@ export interface McpExecutorDeps {
 const RUNTIME_KEY_SEGMENT = /^[A-Za-z0-9._-]{1,128}$/;
 const CRED_HASH_SEGMENT = /^[0-9a-f]{16,64}$/;
 const SUPABASE_PROJECT_REF = /^[a-z0-9][a-z0-9-]{0,63}$/;
-const MAX_ENV_VALUE_CHARS = 8_192;
-const MAX_TOOL_NAME_CHARS = 128;
+const MAX_ENV_VALUE_CHARS = 16_384; // A06-L6 aligned with internalRoutes
+const MAX_TOOL_NAME_CHARS = 256;
 
 /** Parse + validate `uid::pairing::credHash`. Both uid and pairing
  * are mandatory: a key without them could share a credential-holding
@@ -365,6 +367,19 @@ export async function handleMcpCall(
   if (argsJson.length > MCP_MAX_ARGS_JSON_CHARS) {
     return refuse('args are too large');
   }
+  // A06-M5/M2 worker-side re-checks (defense in depth): known-tool
+  // allowlist, sentry always-refuse, github create/fork always,
+  // railway deploy local-only (path validated on API filesystem),
+  // supabase writes refused under --read-only, other writes need
+  // the API gates' writesAllowed flag.
+  if (!isKnownMcpTool(req.def.id, tool)) return refuse('unknown MCP tool');
+  if (req.def.id === 'sentry' && isMcpWriteTool('sentry', tool)) return refuse('sentry is read-only');
+  if (req.def.id === 'github' && (tool === 'create_repository' || tool === 'fork_repository')) return refuse('github create/fork refused');
+  if (req.def.id === 'railway' && tool === 'deploy') return refuse('railway deploy is local-only');
+  if (isMcpWriteTool(req.def.id, tool)) {
+    if (req.def.id === 'supabase' && req.spawnArgs.includes('--read-only')) return refuse('supabase is read-only');
+    if ((raw as Record<string, unknown>).writesAllowed !== true) return refuse('write tool refused without API write gate');
+  }
   try {
     const result = await manager.callTool(
       defWithRequestCredentials(req),
@@ -456,4 +471,24 @@ export async function closeMcpExecutor(): Promise<void> {
   defaultManager = null;
   defaultBaseDefs = null;
   await manager.closeAll().catch(() => undefined);
+}
+
+/** A06-H2/A14-M3 joint RAM budget: before a verify job, evict idle
+ * MCP children so verify tree + MCP children never share 512MB.
+ * Busy children (in-flight call) are left; verify queue is serial
+ * and MCP spawns during verify are refused in handleMcp* via
+ * setVerifyRunningForRamBudget. */
+let verifyRamRefCount = 0;
+export function setVerifyRunningForRamBudget(running: boolean): void {
+  verifyRamRefCount = running ? verifyRamRefCount + 1 : Math.max(0, verifyRamRefCount - 1);
+}
+export function isVerifyRunningForRamBudget(): boolean { return verifyRamRefCount > 0; }
+export async function evictIdleMcpForVerify(): Promise<void> {
+  if (!defaultManager) return;
+  await defaultManager.evictIdleForVerify().catch(() => undefined);
+}
+
+export function clearVerifyRamMode(): void {
+  verifyRamRefCount = Math.max(0, verifyRamRefCount - 1);
+  if (verifyRamRefCount === 0) defaultManager?.setVerifyRamMode(false);
 }

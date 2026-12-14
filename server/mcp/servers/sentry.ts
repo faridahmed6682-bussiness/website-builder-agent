@@ -457,6 +457,11 @@ export function readSentryEnvConfig(): SentryMcpConfig {
   const token = (process.env.SENTRY_AUTH_TOKEN || '').trim();
   const host = (process.env.SENTRY_HOST || '').trim();
   if (!token) return { enabled: false, source: 'none' };
+  // A06-L4: env shapes validated like stored ones, fail closed.
+  if (!isValidSentryAuthToken(token) || !isValidSentryHost(host)) {
+    console.warn('[mcp] SENTRY_AUTH_TOKEN/SENTRY_HOST env shape invalid — Sentry MCP disabled (fix env)');
+    return { enabled: false, configError: true, source: 'none' };
+  }
   return {
     enabled: true,
     accessToken: token,

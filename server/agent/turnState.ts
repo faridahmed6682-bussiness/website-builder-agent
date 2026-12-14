@@ -333,11 +333,12 @@ export interface DurableTurnStore {
   /** Persist a session's record with its write time. Never throws. */
   save(sessionId: string, data: PersistedTurnRecord, updatedAtMs: number): Promise<void>;
   /** Delete a session's cloud record. Never throws. */
-  delete(sessionId: string): Promise<void>;
+  delete(sessionId: string): Promise<void | boolean>;
+  deleteByDocId?(docId: string): Promise<boolean>;
   /** Every stored turn record (used by boot resume to find
    * interrupted turns after a redeploy wiped the disk). Never throws;
    * an empty list on failure. */
-  list(): Promise<Array<{ sessionId: string; updatedAtMs: number; data: PersistedTurnRecord }>>;
+  list(): Promise<Array<{ sessionId: string; docId?: string; updatedAtMs: number; data: PersistedTurnRecord }>>;
 }
 
 let durableTurnStore: DurableTurnStore | null = null;
@@ -1433,6 +1434,7 @@ export async function markInterruptedCheckpoint(
 ): Promise<void> {
   await saveTurnCheckpoint({
     ...record,
+    updatedAt: now,
     status: 'error',
     finalError: note,
     finishedAt: now,
