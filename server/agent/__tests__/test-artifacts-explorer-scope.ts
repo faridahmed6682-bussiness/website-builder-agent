@@ -368,7 +368,7 @@ await check('client: artifact file-write carries the explorer flag', () => {
 
 await check('client: artifact paths stay projects/-rooted', () => {
   assert.ok(
-    coderViewText.includes("currentSessionId ? `projects/${currentSessionId}/index.html` : 'projects/index.html'"),
+    coderViewText.includes("currentSessionId ? `projects/${currentSessionId}/index.html` : ''"),
     'selectedArtifact must still default to projects/<session>/index.html',
   );
   assert.ok(

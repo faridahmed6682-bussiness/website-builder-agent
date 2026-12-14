@@ -472,7 +472,7 @@ function docStub(elements: Map<string, FakeEl>, meta: Map<string, string>): Reco
     assert.ok(fs.existsSync(iconPath), `R2 M1: manifest icon ${icon.src} exists in the session dir`);
   }
   const sw3 = fs.readFileSync(path.join(sessionDir3, 'sw.js'), 'utf-8');
-  assert.ok(sw3.includes("'./pwa-192x192.png'"), 'R2 M1: the SW precaches the icons');
+  assert.ok(sw3.includes('"./pwa-192x192.png"'), 'R2 M1: the SW precaches the icons');
   // The copied icon bytes match the repo's public/ icons.
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
   for (const name of PWA_ICON_FILES) {
@@ -505,7 +505,7 @@ function docStub(elements: Map<string, FakeEl>, meta: Map<string, string>): Reco
     await deployHtmlFile(`<!DOCTYPE html><html><head><title>Page ${String(i)}</title></head><body>PAGE ${String(i)}</body></html>`, sessionId4, name, { baseUrl });
   }
   const sw4 = fs.readFileSync(path.join(sessionDir4, 'sw.js'), 'utf-8');
-  assert.ok(sw4.includes("'./page-21.html'"), 'L71(c): page 21 is precached (cap raised past 20)');
+  assert.ok(sw4.includes('"./page-21.html"'), 'L71(c): page 21 is precached (cap raised past 20)');
   fs.utimesSync(path.join(sessionDir4, 'page-02.html'), new Date('2020-01-02T00:00:00Z'), new Date('2020-01-02T00:00:00Z'));
   await generateSiteSeoFiles(sessionDir4, baseUrl);
   const sitemap4 = fs.readFileSync(path.join(sessionDir4, 'sitemap.xml'), 'utf-8');

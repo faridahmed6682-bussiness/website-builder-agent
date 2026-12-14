@@ -54,7 +54,7 @@ has('LiveBrowserPanel.tsx', 'showNotice(LIVE_WAKING_MESSAGE)', 'L1 copy/download
 has('LiveBrowserPanel.tsx', 'setReaderError(LIVE_WAKING_MESSAGE)', 'L1 reader waking');
 
 // L2 CoderView auto-select must not switch files under a dirty editor.
-has('GoogleAIStudioCoderView.tsx', 'isEditingArtifact && editedArtifactContent !== (artifactContent ?? \'\')', 'L2 dirty guard');
+has('GoogleAIStudioCoderView.tsx', 'const isArtifactDirty = isEditingArtifact && editedArtifactContent !== artifactBaseRef.current;', 'L2 dirty guard');
 
 // L3 CoderView restore: JSON success confirmation + session-guarded catch.
 has('GoogleAIStudioCoderView.tsx', 'const raw: unknown = await parseJsonSafe(res);', 'L3 files parse');

@@ -108,7 +108,7 @@ has('GoogleAIStudioCoderView.tsx', 'modelPrefChainRef', 'L18 serialize');
 has('GoogleAIStudioCoderView.tsx', 'rollbackTask', 'L18 rollback');
 // L19 dirty edits + cache not loaded
 has('GoogleAIStudioCoderView.tsx', 'foundMemContent === null', 'L19 empty file');
-has('GoogleAIStudioCoderView.tsx', 'cache-seeded content is display-only', 'L19 cache');
+has('GoogleAIStudioCoderView.tsx', 'otherwise display-only until the disk read confirms', 'L19 cache');
 // L20 checkpoint busy/confirm/delete catch
 has('GoogleAIStudioCoderView.tsx', 'checkpointBusyRef', 'L20 busy');
 // L21 code collapsible, share abort, voice single, boundary, sign-in

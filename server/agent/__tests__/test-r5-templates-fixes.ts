@@ -522,7 +522,7 @@ await check('L5: checkpointExtraFiles finds files added after the checkpoint', (
 
 await check('L5: App.tsx wires extraFiles into the restore result and the toast', () => {
   const appSrc = fs.readFileSync(path.join(repoRoot, 'src/App.tsx'), 'utf-8');
-  assert.ok(appSrc.includes('checkpointExtraFiles(liveFiles, cp)'), 'restore must compute extra files from the live list');
+  assert.ok(appSrc.includes('checkpointExtraFiles(liveFiles, { ...cp, modifiedFiles: cpModifiedFiles })'), 'restore must compute extra files from the live list');
   assert.ok(appSrc.includes('return { written: true, restoredFiles, skippedFiles, extraFiles }'), 'restore result must carry extraFiles');
   assert.ok(appSrc.includes('modifiedFilesRef.current = mergedModifiedFiles'), 'restore must keep the extra files tracked in the ref too');
   assert.ok(!appSrc.includes('setModifiedFiles(cp.modifiedFiles);'), 'restore must not replace tracking with the checkpoint list alone');

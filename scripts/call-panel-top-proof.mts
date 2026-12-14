@@ -64,7 +64,7 @@ check('dark card + slate border + rounded + shadow kept', activeBar.includes('bg
 check('green speaking waveform kept', activeBar.includes("bg-emerald-400 animate-pulse"));
 check('dark Mute button kept', activeBar.includes('bg-slate-800 hover:bg-slate-700'));
 check('red End button kept', activeBar.includes('bg-rose-600 hover:bg-rose-500'));
-check('Speaking label kept', voiceCall.includes("if (state === 'speaking') return 'Speaking…'"));
+check('Speaking label kept', voiceCall.includes("if (state === 'speaking') return 'বলছি…'"));
 // (d) behaviour untouched.
 for (const token of [
   'const startCall = (): void => {',

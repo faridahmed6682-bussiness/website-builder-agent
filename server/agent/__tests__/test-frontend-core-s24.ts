@@ -408,7 +408,7 @@ check('P3-L5 hydration helper + kick not dead after settle', () => {
 });
 check('P3-L6 image attach guards wired', () => {
   assert.match(app, /imageAttachSizeError\(file\.size\)/);
-  assert.match(app, /scaledImageDimensions\(img\.width, img\.height\)/);
+  assert.match(app, /scaledImageDimensions\((w, h|headerDims\.width, headerDims\.height)\)/);
   assert.match(app, /base64FromDataUrl\(dataUrl\)/);
 });
 check('P3-L7 mode persistence no-session + updatedAt + cloud sync', () => {

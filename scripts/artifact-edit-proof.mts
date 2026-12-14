@@ -66,7 +66,7 @@ assert.ok(COMPONENT.includes('setPreviewKey((k) => k + 1)'), 'Save bumps preview
 // is notified with the SNAPSHOT, never whatever is selected by then.
 assert.ok(COMPONENT.includes('const saveArtifactPath = selectedArtifact;'), 'Save snapshots the artifact path');
 assert.ok(COMPONENT.includes('const saveContent = editedArtifactContent;'), 'Save snapshots the edited content');
-assert.ok(COMPONENT.includes('if (selectedArtifactRef.current !== saveArtifactPath || currentSessionIdRef.current !== saveSessionId) return;'), 'stale save completion applies nowhere');
+assert.ok(COMPONENT.includes('if (selectedArtifactRef.current !== saveArtifactPath || currentSessionIdRef.current !== saveSessionId) {'), 'stale save completion applies nowhere');
 assert.ok(COMPONENT.includes('onArtifactSaved?.(saveArtifactPath, saveContent)'), 'Save notifies parent');
 // Save status shown to the user — now via the artifactSaveStatus state
 // ('saved'/'error', passed to the artifact panel) rather than the old

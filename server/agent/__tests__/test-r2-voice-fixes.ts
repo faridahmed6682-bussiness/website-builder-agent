@@ -152,7 +152,7 @@ check('N1: SidebarDrawer disables session switching while live', () => {
   // the click handler itself.
   assertPresent(DRAWER, 'if (sessionSwitchDisabled || actionBusyId) return;', 'SidebarDrawer session row guard');
   assertPresent(DRAWER, 'disabled={continuingId === row.id || sessionSwitchDisabled || actionBusyId !== null}', 'SidebarDrawer cloud Continue disabled while live');
-  assertPresent(DRAWER, "title={sessionSwitchDisabled ? 'End the live call to switch chats' : undefined}", 'SidebarDrawer disabled title');
+  assertPresent(DRAWER, "title={sessionSwitchDisabled ? 'চ্যাট বদলাতে লাইভ কল শেষ করুন' : undefined}", 'SidebarDrawer disabled title');
 });
 
 check('N1: Dashboard disables session switching while live', () => {

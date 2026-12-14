@@ -222,7 +222,7 @@ await check('F7 (R3 N5): icon-only buttons with titles carry matching aria-label
   );
   assert.ok(readSrc('src/components/SidebarDrawer.tsx').includes('aria-label="Delete session"'), 'SidebarDrawer Delete session unnamed');
   assert.ok(
-    readSrc('src/components/SidebarDrawer.tsx').includes("aria-label={sessionSwitchDisabled ? 'End the live call to switch chats' : 'Clone / remix this project'}"),
+    readSrc('src/components/SidebarDrawer.tsx').includes("aria-label={sessionSwitchDisabled ? 'চ্যাট বদলাতে লাইভ কল শেষ করুন' : 'এই প্রজেক্টের কপি বানান'}"),
     'SidebarDrawer Clone session unnamed',
   );
 });

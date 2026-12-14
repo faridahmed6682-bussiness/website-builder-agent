@@ -381,7 +381,7 @@ try {
     // loaded, and title="Waiting for file to load…" before that — same
     // button, same position either way. The proof never sends a message,
     // so no file ever loads; match either title, never wait for load.
-    const edit = document.querySelector('[title="Edit file"]') || document.querySelector('[title="Waiting for file to load…"]');
+    const edit = document.querySelector('[aria-label="Edit file"]') || document.querySelector('[aria-label="Waiting for file to load…"]');
     const copy = document.querySelector('[aria-label="Copy file contents"]');
     return { header: r(header), zip: r(zip), edit: r(edit), copy: r(copy) };
   })()`), 'artifacts');
