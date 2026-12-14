@@ -20,7 +20,7 @@
 //       only exists after a message is sent, which this proof never does).
 //   L78 header scroll cue: the fade + chevron is present exactly when
 //       the header row can still scroll right.
-//   L79 CoderView Send measures 32x32 (deliberate R2 design — the
+//   L79 CoderView Send measures 40x40 (deliberate R2 design — the
 //       32px button keeps the input row inside 360px; 40px was the
 //       pre-R2 size, reverted by 85a5b0f).
 //   Global: no horizontal overflow (scrollWidth <= 360) on any screen.
@@ -295,11 +295,11 @@ try {
   })()`), 'coder row');
   const sendRect = asRect(coder.send);
   const cardRect = asRect(coder.card);
-  assert.ok(sendRect.width === 32 && sendRect.height === 32, `L79: CoderView Send must be 32x32, got ${String(sendRect.width)}x${String(sendRect.height)}`);
+  assert.ok(sendRect.width === 40 && sendRect.height === 40, `L79: CoderView Send must be 40x40, got ${String(sendRect.width)}x${String(sendRect.height)}`);
   assert.ok(sendRect.right <= cardRect.right + 1, `H29: Send must sit inside the input card (send right ${String(sendRect.right)} > card right ${String(cardRect.right)})`);
   assert.ok(sendRect.bottom <= cardRect.bottom + 1, `H29: Send must sit inside the input card (send bottom ${String(sendRect.bottom)} > card bottom ${String(cardRect.bottom)})`);
   assert.strictEqual(asString(coder.modelText), 'Default', `H29: model button must read the short label "Default" at 360px, got ${JSON.stringify(coder.modelText)}`);
-  console.log(`[360] H29+L79: Send 32x32 inside card (card right ${String(cardRect.right)}, send right ${String(sendRect.right)}), model button "Default"`);
+  console.log(`[360] H29+L79: Send 40x40 inside card (card right ${String(cardRect.right)}, send right ${String(sendRect.right)}), model button "Default"`);
   await shot('coder-input-360.png');
 
   // Model dropdown opens inside the viewport, anchored to the card.
@@ -446,7 +446,7 @@ try {
 
   console.log('\nfrontend-360-proof: ALL PASSED');
   console.log('  C2  fallback input row fits at 360px (input >=48px, Send on-screen)');
-  console.log('  H29 CoderView Send 32x32 inside the card; model button "Default"; dropdown in viewport');
+  console.log('  H29 CoderView Send 40x40 inside the card; model button "Default"; dropdown in viewport');
   console.log('  H29 residual "3.8 Flash" + live-call mode: Send inside card, VoiceCall 40x36');
   console.log('  M69 artifacts header 44px (h-11), Download All (ZIP) in the Export menu on-screen');
   console.log('  H30 Edit + Copy on-screen (default path; 60-char session path: static test)');

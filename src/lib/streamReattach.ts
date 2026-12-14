@@ -45,6 +45,18 @@ export function isStreamBreakError(err: unknown): boolean {
     && /no done event|reply stream ended|stream stalled/i.test(err);
 }
 
+/** Pass3 C12-H1: coalesced chunk text may only be applied to (and
+ * chunk-saved from) the session that is still current. A switch/New
+ * Chat mid-stream detaches the turn; flushing its buffered text into
+ * the now-visible chat overwrote the old session's stored history
+ * with the new chat's messages. Pure — regression-tested. */
+export function shouldApplyPendingText(
+  pendingSessionId: string | null | undefined,
+  currentSessionId: string | null | undefined,
+): boolean {
+  return Boolean(pendingSessionId) && pendingSessionId === currentSessionId;
+}
+
 /** True for a header/body timeout (distinct from user Stop). */
 export function isTimeoutError(err: unknown): boolean {
   return typeof err === 'object' && err !== null

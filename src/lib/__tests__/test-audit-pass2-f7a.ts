@@ -189,8 +189,11 @@ check('App wires onCancelled/onStreamGap and drops dead regex (B12-M2/M3)', () =
   assert.ok(src.includes('onStreamGap: callbacks.onStreamGap'));
   assert.ok(!src.includes('Server error (401|403|404'));
 });
-check('free-status poll is not a 60s interval (B12-M5)', () => {
+check('free-status poll is 10min + visibility-gated (B12-M5/C12-L8)', () => {
   const src = read('src/App.tsx');
+  // Pass3 C12-L8: pin the real gate, not a string that never existed.
+  assert.ok(src.includes('600_000 + Math.floor(Math.random() * 60_000)'));
+  assert.ok(src.includes("if (document.visibilityState === 'visible') refreshFreeTierStatus();"));
   assert.ok(!src.includes('setInterval(loadFreeStatus'));
 });
 
