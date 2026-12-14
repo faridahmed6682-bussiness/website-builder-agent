@@ -46,7 +46,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getGitHubToken, normalizePairingId } from '../../agent/githubAuth.ts';
+import { getGitHubTokenWithTransientFlag, normalizePairingId } from '../../agent/githubAuth.ts';
+import { McpConfigTransientError } from '../types.ts';
 import type { GitHubTokenSource } from '../../agent/githubAuth.ts';
 import { getFirestoreDb } from '../../agent/durableMemory.ts';
 import { readMcpConfigDocStrict } from '../configRoutes.ts';
@@ -304,13 +305,12 @@ export function buildGitHubMcpEnv(token: string): Record<string, string> {
  */
 export async function resolveGitHubMcpToken(pairingId?: string | null): Promise<GitHubMcpToken | null> {
   if (normalizePairingId(pairingId ?? null) === null) return null;
-  try {
-    const got = await getGitHubToken(pairingId ?? null);
-    if (!got) return null;
-    return { token: got.token, source: got.source };
-  } catch {
-    return null;
-  }
+  // C06-M4: transient token-store failure throws McpConfigTransientError
+  // (resolver-error / stale-serve) instead of reading as revocation.
+  const { token: got, transientError } = await getGitHubTokenWithTransientFlag(pairingId ?? null);
+  if (!got && transientError) throw new McpConfigTransientError('GitHub token store temporarily unreachable');
+  if (!got) return null;
+  return { token: got.token, source: got.source };
 }
 
 /** Honest user-facing state when the GitHub MCP server cannot run

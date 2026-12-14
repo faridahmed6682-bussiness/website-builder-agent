@@ -1050,6 +1050,27 @@ export async function getGitHubToken(pairingId?: string | null): Promise<{ token
   return null;
 }
 
+/** C06-M4: like getGitHubToken but distinguishes a transient
+ * token-store read failure from "not connected" — folding the two
+ * made a Firestore blip read as revocation on the MCP path. */
+export async function getGitHubTokenWithTransientFlag(pairingId?: string | null): Promise<{ token: { token: string; source: GitHubTokenSource } | null; transientError: boolean }> {
+  const access = githubTokenAccess(pairingId ?? null);
+  if (!access) return { token: null, transientError: false };
+  const slots: Array<string | null> = access.mayUseLegacy ? [access.pairing, null] : [access.pairing];
+  for (const slot of slots) {
+    const stored = await readStoredGitHubTokenWithError(slot);
+    if (stored.error) return { token: null, transientError: true };
+    if (stored.token && stored.meta && !isProvenDead(stored.token)) {
+      return { token: { token: stored.token, source: stored.meta.source }, transientError: false };
+    }
+  }
+  if (access.mayUseLegacy) {
+    const envToken = process.env.GITHUB_TOKEN?.trim();
+    if (envToken && !isProvenDead(envToken)) return { token: { token: envToken, source: 'env' }, transientError: false };
+  }
+  return { token: null, transientError: false };
+}
+
 export async function getGitHubConnection(pairingId?: string | null): Promise<
   | { connected: true; source: GitHubTokenSource; login: string; avatarUrl?: string; createdAt?: string }
   | { connected: false; error?: string; storedToken?: boolean }
@@ -1226,12 +1247,7 @@ async function persistOAuthStates(): Promise<void> {
       for (const [s, rec] of oauthStates) {
         if (rec.expiry > now) obj[s] = rec;
       }
-      const tmp = `${STATES_FILE}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
-      // SEC-L4: OAuth states bind a pairing to a one-time flow — write
-      // them 0600 like the other secret stores, not the default umask.
-      await fs.writeFile(tmp, JSON.stringify(obj), { encoding: 'utf-8', mode: 0o600 });
-      await fs.rename(tmp, STATES_FILE);
-      await fs.chmod(STATES_FILE, 0o600).catch(() => {});
+      await atomicWriteFile(STATES_FILE, JSON.stringify(obj), { mode: 0o600 }); // C20-M12
     } catch (e) {
       console.error('[github-auth] Failed to persist OAuth states:', e);
     }

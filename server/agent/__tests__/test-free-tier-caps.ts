@@ -13,6 +13,7 @@ import {
   dhakaDayKey,
   freeTierCapsConfig,
   freeTierEnabled,
+  flushFreeTierPersist,
   freeTierUsageSnapshot,
   freeTierWorkerBudgetAvailable,
   mergeFreeTierUsageStates,
@@ -209,6 +210,7 @@ function main(): void {
   check('persistence across restart + hashed identities only', () => {
     const file = setup();
     releaseFreeSlot(admitOk({ pairingId: PAIR_A, ip: '5.5.5.5', uid: 'uid-secret-ish' }), { nowMs: T0 });
+    flushFreeTierPersist(); // C14-M3: persistence is coalesced/async now
     const raw = fs.readFileSync(file, 'utf-8');
     assert.ok(!raw.includes(PAIR_A), 'raw pairing id must not be stored');
     assert.ok(!raw.includes('5.5.5.5'), 'raw IP must not be stored');

@@ -4,6 +4,7 @@
 // a redeploy may reset it; the tools always degrade gracefully to empty.
 // No secrets are ever stored here (tokens live in githubAuth's encrypted store).
 import fs from 'fs/promises';
+import { atomicWriteFile } from './atomicFile.ts';
 import path from 'path';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -330,9 +331,7 @@ async function writeStoreNow(): Promise<void> {
   // D6: atomic tmp+rename (jobs.ts saveJobs pattern) — a crash mid-write
   // used to corrupt the file, and the next load then discarded it.
   // R4 F-11: unique tmp name (pid + timestamp + random), like usage.ts.
-  const tmp = `${STORE_FILE}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
-  await fs.writeFile(tmp, JSON.stringify(cache, null, 2), 'utf-8');
-  await fs.rename(tmp, STORE_FILE);
+  await atomicWriteFile(STORE_FILE, JSON.stringify(cache, null, 2)); // C20-M12
 }
 
 /** Flush any debounced save immediately (used by the SIGTERM/SIGINT

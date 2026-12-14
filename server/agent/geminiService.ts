@@ -370,7 +370,7 @@ const SCAN_CHILD_MAX_WAITERS = 16;
 const SCAN_CHILD_WAIT_TIMEOUT_MS = 30_000;
 let scanChildActive = 0;
 const scanChildWaiters: Array<() => void> = [];
-async function withScanChildSlot<T>(fn: () => Promise<T>): Promise<T> {
+export async function withScanChildSlot<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   // Union B05-L2/B14: dynamic cap beside heavy child, slot transfer
   // (woken waiter owns the slot), bounded queue + wait timeout.
   const cap = Math.min(SCAN_CHILD_MAX_CONCURRENT, scanChildCapForBudget());
@@ -379,7 +379,15 @@ async function withScanChildSlot<T>(fn: () => Promise<T>): Promise<T> {
       throw new Error('Too many file scans are already queued — retry in a moment.');
     }
     await new Promise<void>((resolve, reject) => {
-      const waiter = (): void => { clearTimeout(timer); resolve(); };
+      if (signal?.aborted) { reject(new Error('File scan cancelled.')); return; }
+      const onAbort = (): void => {
+        const at = scanChildWaiters.indexOf(waiter);
+        if (at >= 0) scanChildWaiters.splice(at, 1);
+        clearTimeout(timer);
+        reject(new Error('File scan cancelled.'));
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      const waiter = (): void => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); resolve(); };
       const timer = setTimeout(() => {
         const at = scanChildWaiters.indexOf(waiter);
         if (at >= 0) scanChildWaiters.splice(at, 1);
@@ -6528,7 +6536,10 @@ export async function withHeavyChildSlot<T>(
     // Owner-shell labels (and explicit priority) jump queued
     // non-priority waiters; the queue itself is bounded.
     const priority = opts?.priority === true || /owner/i.test(label);
-    if (heavyChildWaiters.length >= MAX_HEAVY_CHILD_WAITERS && !priority) {
+    // C14-L5: priority waiters capped separately (was unbounded).
+    const priorityCount = heavyChildWaiters.filter((w) => w.priority).length;
+    if ((heavyChildWaiters.length >= MAX_HEAVY_CHILD_WAITERS && !priority)
+      || (priority && priorityCount >= 4)) {
       throw heavyChildBusyError(label, 0);
     }
     await new Promise<void>((resolve, reject) => {

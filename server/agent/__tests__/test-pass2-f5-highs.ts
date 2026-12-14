@@ -40,8 +40,8 @@ await check('B14-H1 heavy mode caps scan/daemon and notifies listeners', async (
   assert.equal(notified, 1);
   assert.equal(budget.isHeavyChildModeActive(), true);
   assert.equal(budget.scanChildCapForBudget(), 1);
-  assert.equal(budget.daemonCapForBudget(8), 4);
-  assert.equal(budget.daemonCapForBudget(3), 2); // floor of 2
+  assert.equal(budget.daemonCapForBudget(8), 1); // C14-M1: heavy cap 1
+  assert.equal(budget.daemonCapForBudget(3), 1);
   budget.exitHeavyChildMode();
   assert.equal(budget.isHeavyChildModeActive(), false);
   assert.equal(budget.scanChildCapForBudget(), 2);
@@ -110,8 +110,12 @@ await check('B20-H4 cloud session LWW rejects stale snapshot', async () => {
     const newer = await cloudSessions.saveCloudSession('uid_f5', { ...base, title: 'NEW', updatedAt: 6000 });
     assert.equal(newer.success, true);
     assert.equal(newer.version, 2);
+    // C20-M1: equal timestamp + differing content is stale now.
     const equal = await cloudSessions.saveCloudSession('uid_f5', { ...base, title: 'EQ', updatedAt: 6000 });
-    assert.equal(equal.success, true);
+    assert.equal(equal.success, false);
+    assert.equal(equal.stale, true);
+    const idempotent = await cloudSessions.saveCloudSession('uid_f5', { ...base, title: 'NEW', updatedAt: 6000 });
+    assert.equal(idempotent.success, true);
   } finally {
     cloudSessions.setCloudSessionsHandleForTests(null);
   }

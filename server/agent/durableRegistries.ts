@@ -73,6 +73,7 @@ export const BROWSE_JOBS_DOC = 'browse-jobs';
 export function validateBackgroundJobs(value: unknown): Job[] | null {
   if (!Array.isArray(value)) return null;
   const out: Job[] = [];
+  if (value.length > 200) console.error(`[durable-registries] background-jobs payload has ${String(value.length)} rows — only the first 200 load; the rest are NOT silently cemented (prune jobs).`);
   for (const row of value.slice(0, 200)) {
     if (!isRecord(row) || typeof row.id !== 'string' || typeof row.prompt !== 'string'
       || typeof row.sessionId !== 'string' || typeof row.status !== 'string') continue;
@@ -84,7 +85,9 @@ export function validateBackgroundJobs(value: unknown): Job[] | null {
 export function validateBrowseJobs(value: unknown): Record<string, BrowseJobRecord> | null {
   if (!isRecord(value)) return null;
   const out: Record<string, BrowseJobRecord> = {};
-  for (const [id, rec] of Object.entries(value).slice(0, 200)) {
+  const entries = Object.entries(value);
+  if (entries.length > 200) console.error(`[durable-registries] browse-jobs payload has ${String(entries.length)} rows — only the first 200 load (prune browse jobs).`);
+  for (const [id, rec] of entries.slice(0, 200)) {
     if (!isRecord(rec) || typeof rec.workerUrl !== 'string' || typeof rec.createdAtMs !== 'number') continue;
     out[id] = rec as unknown as BrowseJobRecord;
   }
@@ -92,6 +95,29 @@ export function validateBrowseJobs(value: unknown): Record<string, BrowseJobReco
 }
 
 const SCHEMA_VERSION = 1;
+
+/** C20-H1: list serverState doc ids with a prefix (bounded, ids only)
+ * so per-pairing file mirrors can be discovered from the CLOUD after a
+ * redeploy wiped local data/ — scanning the wiped disk found nothing
+ * and orphaned every lessons-/persona-/memory- cloud doc. Returns []
+ * when cloud is unconfigured/unreachable (disk scan still applies). */
+export async function listServerStateDocIds(prefix: string, max: number): Promise<string[]> {
+  const db = getFirestoreDb(); const uid = getCloudUid();
+  if (!db || !uid || !/^[A-Za-z0-9_-]+$/.test(prefix)) return [];
+  try {
+    const coll = db.collection('nexus_users').doc(uid).collection(SERVER_STATE_COLLECTION);
+    const snap = await Promise.race([
+      coll.orderBy('__name__').startAt(prefix).endAt(`${prefix}\uf8ff`).limit(max + 1).select().get(),
+      new Promise<never>((_r, reject) => setTimeout(() => reject(new Error('list timeout')), 10_000)),
+    ]);
+    const ids = snap.docs.map((d) => d.id).filter((id) => id.startsWith(prefix));
+    if (ids.length > max) console.error(`[durable-registries] serverState prefix ${prefix} has more than ${String(max)} docs — listing capped, oldest beyond the cap are not restored this boot.`);
+    return ids.slice(0, max);
+  } catch (err) {
+    console.error('[durable-registries] serverState listing failed (disk scan only):', err instanceof Error ? err.message : 'unknown');
+    return [];
+  }
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -255,6 +281,11 @@ export function firestoreMirror<T>(
           const snap = await tx.get(ref);
           const current = snap.exists && isRecord(snap.data()) && typeof (snap.data() as Record<string, unknown>).version === 'number'
             ? (snap.data() as Record<string, number>).version : 0;
+          if (expectedVersion !== null && expectedVersion > 0 && !snap.exists) {
+            // C20-M10: the doc was deleted after our load — a queued
+            // save must not resurrect it.
+            throw new Error('version conflict (doc deleted since load)');
+          }
           if (expectedVersion !== null && snap.exists && current !== expectedVersion) {
             throw new Error(`version conflict (expected ${String(expectedVersion)}, found ${String(current)})`);
           }
@@ -276,6 +307,10 @@ export function firestoreMirror<T>(
           // record stands and the next local save carries forward.
           try {
             const reloaded = await loadWithOutcome();
+            if (reloaded.outcome !== 'unknown' && !reloaded.record && msg.includes('doc deleted')) {
+              console.error(`[durable-registries] Cloud save for ${docId} dropped — the record was deleted; not resurrecting it.`);
+              return false;
+            }
             if (reloaded.outcome !== 'unknown' && (!reloaded.record || updatedAtMs >= reloaded.record.updatedAtMs)) {
               return await attempt();
             }
@@ -287,20 +322,49 @@ export function firestoreMirror<T>(
         return false;
       }
   };
+  // C20-M10: coalesce queued saves — while one save is in flight only
+  // the LATEST queued snapshot is kept (older queued snapshots are
+  // superseded whole-document writes); their callers resolve with the
+  // coalesced result. Delete joins the same chain so a queued save can
+  // never land after a delete and resurrect the doc.
+  let pendingSave: { data: T; updatedAtMs: number; resolvers: Array<(v: boolean) => void> } | null = null;
+  let saveDraining = false;
+  const drainSaves = async (): Promise<void> => {
+    if (saveDraining) return;
+    saveDraining = true;
+    try {
+      while (pendingSave) {
+        const job = pendingSave; pendingSave = null;
+        const run = saveChain.then(() => saveOnce(job.data, job.updatedAtMs));
+        saveChain = run.catch(() => false);
+        const ok = await run.catch(() => false);
+        for (const r of job.resolvers) r(ok);
+      }
+    } finally { saveDraining = false; }
+  };
   return {
     lastLoadOutcome: () => loadOutcome,
     loadWithOutcome,
     async load(): Promise<{ updatedAtMs: number; data: T } | null> {
       return (await loadWithOutcome()).record;
     },
-    async save(data: T, updatedAtMs: number): Promise<boolean> {
-      const run = saveChain.then(() => saveOnce(data, updatedAtMs));
-      saveChain = run.catch(() => false);
-      return run;
+    save(data: T, updatedAtMs: number): Promise<boolean> {
+      return new Promise<boolean>((resolve) => {
+        if (pendingSave) { pendingSave.data = data; pendingSave.updatedAtMs = updatedAtMs; pendingSave.resolvers.push(resolve); }
+        else pendingSave = { data, updatedAtMs, resolvers: [resolve] };
+        void drainSaves();
+      });
     },
     async delete(): Promise<boolean> {
-      try { await withTimeout(() => ref.delete(), 'cloud delete'); expectedVersion = 0; return true; }
-      catch (err) { console.error(`[durable-registries] Cloud delete failed for ${docId}:`, err instanceof Error ? err.message : 'unknown'); return false; }
+      // Drop any not-yet-started queued save first (its callers learn
+      // it did not persist), then delete behind the in-flight save.
+      if (pendingSave) { const p = pendingSave; pendingSave = null; for (const r of p.resolvers) r(false); }
+      const run = saveChain.then(async () => {
+        try { await withTimeout(() => ref.delete(), 'cloud delete'); expectedVersion = 0; return true; }
+        catch (err) { console.error(`[durable-registries] Cloud delete failed for ${docId}:`, err instanceof Error ? err.message : 'unknown'); return false; }
+      });
+      saveChain = run.catch(() => false);
+      return run;
     },
   };
 }

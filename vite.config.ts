@@ -10,13 +10,15 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // B15-M5: loud bundle-size budget. Any emitted JS chunk over the
 // precache cap fails the build instead of being silently dropped
 // from the service-worker precache by workbox.
-const MAX_CHUNK_BYTES = 2.6 * 1024 * 1024;
+const MAX_CHUNK_BYTES = 1.2 * 1024 * 1024; // C14-L2 tightened (was 2.6MB)
+const MAX_ENTRY_BYTES = 900 * 1024;
 function chunkSizeGuard() {
   return {
     name: 'chunk-size-guard',
     generateBundle(_options: unknown, bundle: Record<string, { type: string; code?: string; fileName: string }>) {
       for (const chunk of Object.values(bundle)) {
-        if (chunk.type === 'chunk' && chunk.code && chunk.code.length > MAX_CHUNK_BYTES) {
+        const cap = /assets\/index-/.test(chunk.fileName) ? MAX_ENTRY_BYTES : MAX_CHUNK_BYTES;
+        if (chunk.type === 'chunk' && chunk.code && chunk.code.length > cap) {
           throw new Error(
             `chunk ${chunk.fileName} is ${(chunk.code.length / 1024 / 1024).toFixed(2)} MB, over the ${(MAX_CHUNK_BYTES / 1024 / 1024).toFixed(1)} MB precache budget — split it (manualChunks/lazy) instead of raising the cap silently`,
           );
@@ -100,7 +102,7 @@ export default defineConfig(() => {
           // offline/installability with no failure. Cap just above
           // the current largest chunk; the bundle-size guard below
           // turns growth past it into a loud build failure.
-          maximumFileSizeToCacheInBytes: 2.6 * 1024 * 1024,
+          maximumFileSizeToCacheInBytes: 1.2 * 1024 * 1024,
         },
         // A15-M4: no precaching SW in dev (stale shell across HMR
         // sessions); opt in with PWA_DEV=1 when testing the PWA.
@@ -111,6 +113,12 @@ export default defineConfig(() => {
       }),
     ],
     build: {
+      // C14-L2: don't preload motion/firebase vendor chunks on first
+      // paint for a plain chat — they load on first use.
+      modulePreload: {
+        resolveDependencies: (_filename: string, deps: string[]) =>
+          deps.filter((d) => !/vendor-(motion|firebase)/.test(d)),
+      },
       rollupOptions: {
         output: {
           // B15-M5: split stable vendor code out of the app chunk so

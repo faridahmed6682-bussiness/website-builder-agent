@@ -297,7 +297,7 @@ await check('rpc: list + call run on worker, secret header sent, creds reach spa
   assert.strictEqual(spawn?.env.GITHUB_PERSONAL_ACCESS_TOKEN, DUMMY_TOKEN);
   assert.strictEqual(localSpawns.filter((s) => s.serverId === 'github').length, 0, 'local must not spawn');
   const result = await callMcpToolWithWorkerFallback(
-    githubDef, 'create_issue', { title: 'x' }, UID, PAIRING, localManager, { env: workerEnv }, { writesAllowed: true },
+    githubDef, 'create_issue', { title: 'x' }, UID, PAIRING, localManager, { env: workerEnv }, { writesAllowed: true, gateProof: { repoAllowlistChecked: true, keyMaterialScanDone: true } },
   );
   assert.strictEqual(result.ok, true);
   assert.strictEqual(result.text, 'worker-github:create_issue');
@@ -374,7 +374,7 @@ await check('rpc: call 500 (unknown outcome) -> honest error, NO local retry', a
   stub.forceCallStatus = 500;
   const localSpawnsBefore = localSpawns.length;
   const result = await callMcpToolWithWorkerFallback(
-    githubDef, 'create_issue', { title: 'x' }, UID, PAIRING, localManager, { env: workerEnv }, { writesAllowed: true },
+    githubDef, 'create_issue', { title: 'x' }, UID, PAIRING, localManager, { env: workerEnv }, { writesAllowed: true, gateProof: { repoAllowlistChecked: true, keyMaterialScanDone: true } },
   );
   stub.forceCallStatus = null;
   assert.strictEqual(result.ok, false);

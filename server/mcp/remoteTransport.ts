@@ -968,7 +968,7 @@ export async function callMcpToolWithWorkerFallback(
   pairingId: string,
   localManager: McpClientManager,
   deps?: McpRemoteDeps,
-  opts?: { writesAllowed?: boolean },
+  opts?: { writesAllowed?: boolean; gateProof?: { repoAllowlistChecked: boolean; keyMaterialScanDone: boolean } },
 ): Promise<McpCallResult> {
   const prepared = await prepareRpc(def, uid, pairingId, 'call', deps);
   if (prepared === 'local') return localManager.callTool(def, toolName, args, uid, pairingId);
@@ -1002,7 +1002,7 @@ async function callViaWorker(
   pairingId: string,
   localManager: McpClientManager,
   deps?: McpRemoteDeps,
-  opts?: { writesAllowed?: boolean },
+  opts?: { writesAllowed?: boolean; gateProof?: { repoAllowlistChecked: boolean; keyMaterialScanDone: boolean } },
 ): Promise<McpCallResult> {
   const wake = await wakeWorker(prepared.cfg, deps);
   if (wake !== 'awake') {
@@ -1012,7 +1012,7 @@ async function callViaWorker(
   const outcome = await postMcpRpc(
     prepared.cfg,
     '/internal/mcp/call',
-    { ...prepared.request, tool: toolName, args, ...(opts?.writesAllowed ? { writesAllowed: true } : {}) },
+    { ...prepared.request, tool: toolName, args, ...(opts?.writesAllowed ? { writesAllowed: true } : {}), ...(opts?.gateProof ? { gateProof: opts.gateProof } : {}) },
     rpcTimeoutMs(def),
     deps,
   );

@@ -58,6 +58,12 @@ jobs:
       # build:worker must fail here, not on Render.
       - run: npm run build:api
       - run: npm run build:worker
+      # C14-L6: assert minified server bundle size (unminified was 4.3MB).
+      - name: Bundle size assert
+        run: |
+          size=$(stat -c%s dist-server/server.js)
+          echo "dist-server/server.js: $size bytes"
+          if [ "$size" -gt 2621440 ]; then echo "server bundle over 2.5MB — minification regressed"; exit 1; fi
       # Boot smoke of both production start commands (heap flags
       # mirrored from render.yaml) with a health curl each.
       - name: Boot smoke (api + worker bundles)

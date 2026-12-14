@@ -303,6 +303,7 @@ export async function listVersions(rawSessionId: string): Promise<ProjectVersion
 }
 
 async function pruneOldVersions(sessionId: string): Promise<void> {
+  globalTotalsCache = null; // C14-M5 cache invalidation
   const versions = await listVersions(sessionId);
   const excess = versions.slice(MAX_VERSIONS_PER_PROJECT);
   for (const v of excess) {
@@ -392,20 +393,25 @@ async function createVersionUnlocked(rawSessionId: string, labelText?: string): 
     const files = await walkDir(src, src, { entries: 0, files: 0, bytes: 0 });
     if (files.length === 0) return null;
     const cheapFingerprint = cheapFingerprintOf(files);
-    // Pass2 B28-M7: charge the global budget BEFORE copying.
-    const incomingBytes = files.reduce((sum, f) => sum + f.size, 0);
-    await pruneGlobalVersions(undefined, undefined, {
-      maxBytes: Math.max(0, MAX_VERSIONS_GLOBAL_BYTES - incomingBytes),
-      maxCount: Math.max(0, MAX_VERSIONS_GLOBAL - 1),
-    }).catch(() => {});
+    // C14-M5: unchanged check FIRST — the global prune scan ran on
+    // every snapshot (even no-change) and could delete a version to
+    // make room for a snapshot that was never created.
     const existing = await listVersions(sessionId);
     let fingerprint: string | null = null;
     if (existing.length > 0) {
       const newest = await readMeta(sessionId, existing[0].id);
-      // B14-M4: cheap match = unchanged, zero content hashing.
       if (newest?.cheapFingerprint && newest.cheapFingerprint === cheapFingerprint) return existing[0];
       fingerprint = await fingerprintOf(files);
-      if (newest && newest.fingerprint === fingerprint) return existing[0]; // unchanged — no duplicate
+      if (newest && newest.fingerprint === fingerprint) return existing[0];
+    }
+    const incomingBytes = files.reduce((sum, f) => sum + f.size, 0);
+    // Skip the global scan when cached totals + incoming are in budget.
+    const cache = globalTotalsCache;
+    if (!cache || cache.count + 1 > MAX_VERSIONS_GLOBAL || cache.bytes + incomingBytes > MAX_VERSIONS_GLOBAL_BYTES) {
+      await pruneGlobalVersions(undefined, undefined, {
+        maxBytes: Math.max(0, MAX_VERSIONS_GLOBAL_BYTES - incomingBytes),
+        maxCount: Math.max(0, MAX_VERSIONS_GLOBAL - 1),
+      }).catch(() => {});
     }
     let versionId = String(Date.now());
     // S22-L1: claim the directory atomically — the old stat-then-create
@@ -533,6 +539,7 @@ async function collectExcludedEntries(dir: string, base: string): Promise<string
  * or null when the session/version does not exist. Throws on bad ids.
  */
 export async function restoreVersion(rawSessionId: string, versionId: string): Promise<ProjectVersion | null> {
+  globalTotalsCache = null; // C14-M5
   // Pass2 B22-M9: serialise per project dir (the safety snapshot
   // below uses the unlocked create to avoid self-deadlock).
   return withProjectDirLock(rawSessionId, () => restoreVersionUnlocked(rawSessionId, versionId));

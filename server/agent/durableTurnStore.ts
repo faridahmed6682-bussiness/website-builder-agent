@@ -438,8 +438,7 @@ export function createFirestoreTurnStore(): DurableTurnStore | null {
       listCache = null;
       const mirror = mirrorFor(sessionId);
       if (!mirror) return false;
-      await mirror.delete?.();
-      return true;
+      return (await mirror.delete?.()) !== false; // C20-M5
     },
     async deleteByDocId(docId: string) {
       try { await collectionRef.doc(docId).delete(); return true; } catch { return false; }

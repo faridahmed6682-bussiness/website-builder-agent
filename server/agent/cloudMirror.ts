@@ -58,7 +58,7 @@ export class CoalescingMirrorSaver<T> {
       const job = this.latest; this.latest = null;
       try {
         const r = await job.mirror.save(job.snapshot, job.updatedAtMs);
-        this.lastResult = r === false ? 'gated' : 'saved';
+        this.lastResult = r === false ? 'failed' : 'saved'; // C20-H4: save()===false (size/LWW/gate) is a failure to persist, never labelled 'gated'
       } catch (err) {
         this.lastResult = 'failed';
         // A01-L6: surface cloud-save failure instead of swallowing —

@@ -15,7 +15,8 @@ import {
   Bot,
   Cloud
 } from 'lucide-react';
-import { getAllSessions, getSession, saveSession, deleteSession, duplicateSession, ChatSession, StoredChatMessage } from '../lib/db';
+import { getAllSessions, getSession, saveSession, deleteSession, duplicateSession, onSessionsChangedElsewhere, ChatSession, StoredChatMessage } from '../lib/db';
+import { clearDraftsForSession } from '../lib/drafts';
 import { newSessionId } from '../lib/sessionId';
 import { deleteCloudSession, deleteServerSessionData } from '../lib/cloudSessionSync';
 import { GoogleSignInButton } from './GoogleSignInButton';
@@ -162,6 +163,8 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
       .then(res => { setSessions(res); })
       .catch(() => {});
   };
+  // C20-M8: cross-tab save/delete reloads the list.
+  useEffect(() => onSessionsChangedElsewhere(() => { loadSessions(); }), []);
 
   const cloudSeqRef = useRef(0);
   const loadCloudConversations = () => {
@@ -340,12 +343,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
     // versions, checkpoint) and local drafts go too — otherwise the
     // deleted chat resurrects from server sync.
     const serverDeleted = await deleteServerSessionData(id).catch(() => false);
-    try {
-      for (let i = localStorage.length - 1; i >= 0; i--) {
-        const k = localStorage.key(i);
-        if (k && k.startsWith('nexus_unsent_prompt_draft:') && k.endsWith(`:${id}`)) localStorage.removeItem(k);
-      }
-    } catch { /* blocked storage */ }
+    clearDraftsForSession(id); // C20-L1 shared helper
     // R2-P3-S26-M6: remove the id from cloudConvs immediately —
     // otherwise the merge re-renders the just-deleted chat as a
     // cloud-only row until reopen. Reload cloud only when the

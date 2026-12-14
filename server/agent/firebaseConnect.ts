@@ -30,6 +30,7 @@
 // (plaintext firebase-config.json + src/lib/firebase.ts in the repo root) is
 // deliberately NOT used here.
 import fs from 'fs/promises';
+import { atomicWriteFile } from './atomicFile.ts';
 import { projectDirStem } from './sessionOwnership.ts';
 import path from 'path';
 import crypto from 'crypto';
@@ -440,10 +441,7 @@ function enqueueConfigWrite<T>(fn: () => Promise<T>): Promise<T> {
  * Callers must go through enqueueConfigWrite (R2-P3-S06-M2). */
 async function writeEncryptedConfig(config: FirebaseWebConfig): Promise<void> {
   await fs.mkdir(DATA_DIR, { recursive: true });
-  const tmp = `${CONFIG_FILE}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
-  await fs.writeFile(tmp, JSON.stringify({ encrypted: await encryptConfig(config) }, null, 2), { encoding: 'utf-8', mode: 0o600 });
-  await fs.rename(tmp, CONFIG_FILE);
-  await fs.chmod(CONFIG_FILE, 0o600).catch(() => {});
+  await atomicWriteFile(CONFIG_FILE, JSON.stringify({ encrypted: await encryptConfig(config) }, null, 2), { mode: 0o600 }); // C20-M12
 }
 
 export async function storeFirebaseConfig(config: FirebaseWebConfig): Promise<{ projectId: string; verified: boolean; warning?: string }> {

@@ -2352,13 +2352,8 @@ export async function rehydrateKeyStats(keys: KeyConfig[]): Promise<void> {
 // pattern), so a crash mid-write can never leave a half-written
 // .secrets.json behind for the next load to discard.
 async function writeSecretsAtomic(toSave: KeyConfig[]): Promise<void> {
-  const tmp = `${SECRETS_FILE}.tmp-${String(process.pid)}`;
-  // R2 S01 L-1: .secrets.json holds plaintext API keys — write it 0600
-  // (and tighten a pre-existing 0644 file), like the GitHub token file
-  // and the server token file.
-  await fs.writeFile(tmp, JSON.stringify(toSave, null, 2), { encoding: 'utf-8', mode: 0o600 });
-  await fs.rename(tmp, SECRETS_FILE);
-  await fs.chmod(SECRETS_FILE, 0o600).catch(() => {});
+  // C20-M12: atomicWriteFile (fsync file+dir, O_EXCL tmp, cleanup).
+  await atomicWriteFile(SECRETS_FILE, JSON.stringify(toSave, null, 2), { mode: 0o600 });
 }
 
 // D5: saves are serialised through one in-process promise chain — two
@@ -5347,7 +5342,7 @@ export function streamCeilingError(maxBytes: number = STREAM_ROUND_MAX_BYTES): E
 // the post-round committed-text event always carries the full text, so
 // no preview content is lost, only intermediate repaints.
 export const STREAM_PREVIEW_MIN_INTERVAL_MS = 250; // B14-M7: cumulative-text events at 10fps were O(n^2) SSE bytes
-export const STREAM_PREVIEW_MIN_GROWTH_CHARS = 32 * 1024;
+export const STREAM_PREVIEW_MIN_GROWTH_CHARS = 4 * 1024; // C14-M4
 export function createStreamPreviewCoalescer(
   minIntervalMs: number = STREAM_PREVIEW_MIN_INTERVAL_MS,
   minGrowthChars: number = STREAM_PREVIEW_MIN_GROWTH_CHARS,
@@ -5356,7 +5351,9 @@ export function createStreamPreviewCoalescer(
   let lastLength = 0;
   return {
     shouldEmit(roundTextLength: number, now: number = Date.now()): boolean {
-      if (lastAt >= 0 && now - lastAt < minIntervalMs && roundTextLength - lastLength < minGrowthChars) return false;
+      // C14-M4: emit only when BOTH interval and growth thresholds pass
+      // (was either) — cumulative-text events were O(n^2) at 4/s.
+      if (lastAt >= 0 && (now - lastAt < minIntervalMs || roundTextLength - lastLength < minGrowthChars)) return false;
       lastAt = now;
       lastLength = roundTextLength;
       return true;

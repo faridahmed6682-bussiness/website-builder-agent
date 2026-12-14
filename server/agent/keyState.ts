@@ -33,6 +33,7 @@
 // full SHA-256 hex fingerprint is the lookup key and is never printed;
 // status output may show only its 12-char prefix (fingerprintPrefix).
 import fs from 'fs/promises';
+import { atomicWriteFile } from './atomicFile.ts';
 import path from 'path';
 import crypto from 'crypto';
 import { classifyRateLimit, limitLabel, nextMidnightPacificMs, parseRetryAfter, type RateLimitKind } from './modelChain.ts';
@@ -625,14 +626,7 @@ async function writeKeyStateAtomic(): Promise<void> {
     entries: Object.fromEntries(entries),
     providerDayCounts: Object.fromEntries(providerDayCounts),
   };
-  const tmp = `${KEY_STATE_FILE}.tmp-${String(process.pid)}`;
-  // SEC-L4: key-state.json holds full SHA-256 fingerprints of every key
-  // value — write it 0600 like the other secret stores (.secrets.json,
-  // router-keys.json), not the default umask. The chmod after the
-  // rename covers a pre-existing 0644 file.
-  await fs.writeFile(tmp, JSON.stringify(file), { encoding: 'utf-8', mode: 0o600 }); // B14-M5: no pretty-print
-  await fs.rename(tmp, KEY_STATE_FILE);
-  await fs.chmod(KEY_STATE_FILE, 0o600).catch(() => {});
+  await atomicWriteFile(KEY_STATE_FILE, JSON.stringify(file), { mode: 0o600 }); // C20-M12
 }
 
 // Writes serialised through one in-process promise chain (the

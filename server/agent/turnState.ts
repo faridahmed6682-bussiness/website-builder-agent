@@ -1,8 +1,10 @@
 import fs from 'node:fs/promises';
+import { atomicWriteFile } from './atomicFile.ts';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { scrubKeyMaterial, scrubDeep } from './keyScrub.ts';
 import { ownerMatches } from './sessionOwnership.ts';
+import { isSessionTombstoned } from './sessionTombstones.ts';
 
 export type TurnStatus = 'running' | 'done' | 'exhausted' | 'error' | 'cancelled';
 
@@ -383,25 +385,37 @@ export async function flushTurnCheckpointCloudWrites(): Promise<void> {
 /** B20-H6: flush BOTH checkpoint queues (disk first, then cloud) —
  * shutdown previously awaited only the cloud half. */
 export async function flushTurnCheckpointWrites(): Promise<void> {
+  // C20-H4: force-flush checkpoints dirty inside their 400 ms debounce
+  // (never queued, previously lost on shutdown).
+  for (const turn of activeTurnsById.values()) {
+    if (turn.checkpointDirty || turn.saveTimer) scheduleTurnSave(turn, true);
+  }
+  await Promise.allSettled([...activeTurnsById.values()].map((t) => t.saveInFlight).filter(Boolean));
   await Promise.allSettled([...writeQueues.values()]);
   await flushTurnCheckpointCloudWrites();
 }
 
 /** B20-H5: delete a session's turn checkpoint (disk + cloud),
  * ordered after any queued save so it cannot resurrect. */
-export async function deleteTurnCheckpoint(sessionId: string): Promise<void> {
+export async function deleteTurnCheckpoint(sessionId: string): Promise<boolean> {
+  // C20-M5: propagate real success/failure instead of always-true.
   const safeSession = sanitizeCheckpointSessionId(sessionId);
+  let ok = true;
   await enqueueDiskWrite(safeSession, async () => {
-    await fs.rm(resolveCheckpointPathForKey(safeSession), { force: true }).catch(() => undefined);
+    await fs.rm(resolveCheckpointPathForKey(safeSession), { force: true });
     const legacyKey = legacySanitizeCheckpointSessionId(sessionId);
-    if (legacyKey !== safeSession) {
-      await fs.rm(resolveCheckpointPathForKey(legacyKey), { force: true }).catch(() => undefined);
+    if (legacyKey !== safeSession && sessionId === safeSession) {
+      await fs.rm(resolveCheckpointPathForKey(legacyKey), { force: true });
     }
-  }).catch(() => undefined);
+  }).catch(() => { ok = false; });
   const store = durableTurnStore;
   if (store) {
-    await enqueueCloudSave(safeSession, async () => { await store.delete(sessionId); }).catch(() => undefined);
+    await enqueueCloudSave(safeSession, async () => {
+      const r = await store.delete(sessionId);
+      if (r === false) ok = false;
+    }).catch(() => { ok = false; });
   }
+  return ok;
 }
 
 /** Age source for a record: updatedAt, falling back to startedAt for
@@ -1193,20 +1207,16 @@ async function writeTurnCheckpointToDisk(
   const target = resolveCheckpointPathForKey(safeSession);
   const dir = path.dirname(target);
   await fs.mkdir(dir, { recursive: true });
-  const tmpPath = `${target}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-  // S5 (memory fix): compact JSON — the old pretty-print
-  // (JSON.stringify(..., null, 2)) roughly doubled the transient
-  // string on every checkpoint save, same pattern the build cache
-  // already fixed (buildCache.ts). Readers parse JSON, so compact
-  // output is compatible.
-  await fs.writeFile(tmpPath, JSON.stringify(sanitized), 'utf-8');
-  await fs.rename(tmpPath, target);
+  await atomicWriteFile(target, JSON.stringify(sanitized)); // C20-M12
 }
 
 export async function saveTurnCheckpoint(
   record: PersistedTurnRecord,
   options?: { awaitCloudSave?: boolean },
 ): Promise<void> {
+  // C20-H2: a deleted chat's in-flight turn must not rewrite its
+  // checkpoint (resurrection).
+  if (isSessionTombstoned(record.sessionId)) return;
   const safeSession = sanitizeCheckpointSessionId(record.sessionId);
   const clean = sanitizeRecordForDisk({
     ...record,
@@ -1731,6 +1741,14 @@ export function listRunningTurnIds(): string[] {
   const ids: string[] = [];
   for (const turn of activeTurnsById.values()) {
     if (turn.record.status === 'running') ids.push(turn.record.turnId);
+  }
+  return ids;
+}
+
+export function listRunningTurnSessionIds(): string[] {
+  const ids: string[] = [];
+  for (const turn of activeTurnsById.values()) {
+    if (turn.record.status === 'running') ids.push(turn.record.sessionId);
   }
   return ids;
 }

@@ -148,10 +148,15 @@ export function resolveWorkerSecret(raw: string | undefined | null): string | un
  * deployed pair whose secret is merely weak — rotate instead). */
 export function workerSecretLooksLowEntropy(secret: string): boolean {
   const s = secret.trim();
-  if (/^[0-9a-fA-F]{64,}$/.test(s)) return false; // >=32 random bytes hex
-  if (/^[A-Za-z0-9+/=_-]{43,}$/.test(s) && new Set(s).size >= 24) return false; // base64-ish
+  // C06-L2: distinct-char + repetition checks on EVERY branch —
+  // 'aaaa…' and repeated '0123456789abcdef' used to pass as random hex.
+  const distinct = new Set(s).size;
+  const repeatedBlock = /^(.{2,16})\1{3,}$/.test(s);
+  if (repeatedBlock) return true;
+  if (/^[0-9a-fA-F]{64,}$/.test(s)) return distinct < 12;
+  if (/^[A-Za-z0-9+/=_-]{43,}$/.test(s) && distinct >= 24) return false;
   const classes = [/[a-z]/, /[A-Z]/, /[0-9]/, /[^A-Za-z0-9]/].filter((re) => re.test(s)).length;
-  if (s.length >= 48 && classes >= 3 && new Set(s).size >= 24) return false;
+  if (s.length >= 48 && classes >= 3 && distinct >= 24) return false;
   return true;
 }
 
@@ -317,6 +322,7 @@ export interface McpRequestBody {
   /** A06-M5: API-side write gates passed for this call. Worker
    * refuses write tools without it (defense in depth). */
   writesAllowed?: boolean;
+  gateProof?: { repoAllowlistChecked: boolean; keyMaterialScanDone: boolean };
 }
 
 export type McpOperation = 'list' | 'call';
@@ -498,6 +504,13 @@ export function validateMcpBody(value: unknown, op: McpOperation): Validation<Mc
     if (value.writesAllowed !== undefined) {
       if (typeof value.writesAllowed !== 'boolean') return { ok: false, error: 'Invalid writesAllowed.' };
       body.writesAllowed = value.writesAllowed;
+    }
+    if (value.gateProof !== undefined) {
+      const gp = value.gateProof as Record<string, unknown>;
+      if (!gp || typeof gp !== 'object' || typeof gp.repoAllowlistChecked !== 'boolean' || typeof gp.keyMaterialScanDone !== 'boolean') {
+        return { ok: false, error: 'Invalid gateProof.' };
+      }
+      body.gateProof = { repoAllowlistChecked: gp.repoAllowlistChecked, keyMaterialScanDone: gp.keyMaterialScanDone };
     }
   }
   return { ok: true, body };
@@ -839,7 +852,9 @@ export function registerInternalRoutes(app: Express, opts: InternalRoutesOptions
     const challenge = typeof req.query.challenge === 'string' && /^[0-9a-f]{32}$/.test(req.query.challenge)
       ? req.query.challenge : null;
     res.status(200).json({ ok: true, role: 'worker',
-      ...(challenge && secret ? { proof: workerHealthProof(secret, challenge) } : {}) });
+      // C06-L2: refuse the offline-verifier proof for low-entropy
+      // secrets (health still answers; POST auth unaffected).
+      ...(challenge && secret && !workerSecretLooksLowEntropy(secret) ? { proof: workerHealthProof(secret, challenge) } : {}) });
   });
 
   app.post(

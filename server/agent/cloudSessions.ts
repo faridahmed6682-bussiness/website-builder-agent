@@ -15,6 +15,7 @@ export interface CloudProjectFiles {
   files: Record<string, string>;
   filePaths: string[];
   truncated?: boolean;
+  skippedFiles?: string[];
   updatedAt?: number;
   isChunked?: boolean;
   /** S07-M3: how many chunk docs a chunked save wrote, so the read
@@ -53,6 +54,10 @@ export interface CloudSessionDoc {
    * so a stale tab/device PUT can be rejected instead of winning. */
   version?: number;
   clientUpdatedAt?: number;
+  expectedVersion?: number;
+  truncatedMessages?: boolean;
+  truncatedActionSteps?: boolean;
+  deleted?: boolean;
 }
 
 export interface CloudSessionSummary {
@@ -153,19 +158,23 @@ export async function listCloudSessions(uid: string): Promise<CloudSessionSummar
 
   try {
     const coll = db.collection('nexus_users').doc(cleanUid).collection('chatSessions');
-    // B20-M6: newest-first order so the 500 cap keeps the NEWEST
-    // sessions (unordered limit returned an arbitrary id subset).
-    let snapshot;
-    try {
-      snapshot = await withTimeout(coll.orderBy('updatedAt', 'desc').limit(500).get());
-    } catch {
-      snapshot = await withTimeout(coll.limit(500).get());
+    // C20-M9: paginate (bounded) + filter/sort in memory — orderBy
+    // excluded legacy docs missing updatedAt; owner filter ran post-limit.
+    type DocSnap = { id: string; data: () => Record<string, unknown> };
+    const allDocs: DocSnap[] = [];
+    let cursor: DocSnap | null = null;
+    for (let page = 0; page < 10; page++) {
+      const base = coll.limit(500) as unknown as { startAfter?: (c: unknown) => { get: () => Promise<{ docs: DocSnap[] }> }; get: () => Promise<{ docs: DocSnap[] }> };
+      const q: { get: () => Promise<{ docs: DocSnap[] }> } = cursor && base.startAfter ? base.startAfter(cursor) : base;
+      const snap: { docs: DocSnap[] } = await withTimeout(q.get());
+      allDocs.push(...snap.docs);
+      if (snap.docs.length < 500 || !base.startAfter) break;
+      cursor = snap.docs[snap.docs.length - 1];
     }
     const summaries: CloudSessionSummary[] = [];
-
-    for (const doc of snapshot.docs) {
+    for (const doc of allDocs) {
       const d = doc.data();
-      if (!d || d.ownerUid !== cleanUid) continue;
+      if (!d || d.ownerUid !== cleanUid || d.deleted === true) continue;
       summaries.push({
         id: doc.id,
         title: typeof d.title === 'string' && d.title ? d.title : 'Untitled Project',
@@ -174,8 +183,8 @@ export async function listCloudSessions(uid: string): Promise<CloudSessionSummar
         mode: typeof d.mode === 'string' ? d.mode : undefined,
         previewUrl: typeof d.previewUrl === 'string' ? d.previewUrl : undefined,
         hasHtml: Boolean(d.generatedHtml),
-        hasProjectFiles: Boolean(d.projectFiles && d.projectFiles.exists),
-        isReactProject: Boolean(d.projectFiles && d.projectFiles.isReactProject),
+        hasProjectFiles: Boolean((d.projectFiles as { exists?: unknown } | undefined)?.exists),
+        isReactProject: Boolean((d.projectFiles as { isReactProject?: unknown } | undefined)?.isReactProject),
       });
     }
 
@@ -202,7 +211,7 @@ export async function getCloudSession(uid: string, sessionId: string): Promise<C
     if (!snap.exists) return null;
 
     const data = snap.data();
-    if (!data || data.ownerUid !== cleanUid) return null;
+    if (!data || data.ownerUid !== cleanUid || data.deleted === true) return null;
 
     const projectFiles: CloudProjectFiles | undefined = data.projectFiles
       ? {
@@ -220,6 +229,7 @@ export async function getCloudSession(uid: string, sessionId: string): Promise<C
               : {},
           filePaths: Array.isArray(data.projectFiles.filePaths) ? data.projectFiles.filePaths : [],
           truncated: Boolean(data.projectFiles.truncated),
+          skippedFiles: Array.isArray(data.projectFiles.skippedFiles) ? data.projectFiles.skippedFiles.filter((x: unknown) => typeof x === 'string') : undefined,
           updatedAt: typeof data.projectFiles.updatedAt === 'number' ? data.projectFiles.updatedAt : undefined,
           isChunked: Boolean(data.projectFiles.isChunked),
           chunkCount: typeof data.projectFiles.chunkCount === 'number' ? data.projectFiles.chunkCount : undefined,
@@ -298,6 +308,8 @@ export async function getCloudSession(uid: string, sessionId: string): Promise<C
       modifiedFiles: Array.isArray(data.modifiedFiles) ? data.modifiedFiles : [],
       actionSteps: Array.isArray(data.actionSteps) ? data.actionSteps : [],
       projectFiles,
+      ...(data.truncatedMessages === true ? { truncatedMessages: true } : {}),
+      ...(data.truncatedActionSteps === true ? { truncatedActionSteps: true } : {}),
       ...(typeof data.version === 'number' ? { version: data.version } : {}),
       ...(typeof data.clientUpdatedAt === 'number' ? { clientUpdatedAt: data.clientUpdatedAt } : {}),
     };
@@ -318,11 +330,24 @@ export async function getCloudSession(uid: string, sessionId: string): Promise<C
 export const MAX_CLOUD_SESSIONS_PER_UID = 200;
 export const MAX_CLOUD_BYTES_PER_UID = 256 * 1024 * 1024;
 const cloudQuotaCache = new Map<string, { count: number; totalBytes: number; at: number }>();
-
-export async function saveCloudSession(
+function setQuotaCache(uid: string, v: { count: number; totalBytes: number; at: number }): void {
+  cloudQuotaCache.delete(uid); cloudQuotaCache.set(uid, v);
+  while (cloudQuotaCache.size > 1000) cloudQuotaCache.delete(cloudQuotaCache.keys().next().value as string);
+}
+type SaveResult = { success: boolean; id: string; updatedAt: number; version?: number; stale?: boolean; deleted?: boolean; truncatedMessages?: boolean; truncatedActionSteps?: boolean };
+/** C20-M9: serialise saves per uid (concurrent new saves both passed quota). */
+const saveChainsByUid = new Map<string, Promise<unknown>>();
+export async function saveCloudSession(uid: string, session: CloudSessionDoc): Promise<SaveResult> {
+  const key = (uid || '').trim();
+  const prev = saveChainsByUid.get(key) ?? Promise.resolve();
+  const run = prev.catch(() => undefined).then(() => saveCloudSessionInner(uid, session));
+  saveChainsByUid.set(key, run);
+  try { return await run; } finally { if (saveChainsByUid.get(key) === run) saveChainsByUid.delete(key); }
+}
+async function saveCloudSessionInner(
   uid: string,
   session: CloudSessionDoc,
-): Promise<{ success: boolean; id: string; updatedAt: number; version?: number; stale?: boolean; truncatedMessages?: boolean; truncatedActionSteps?: boolean }> {
+): Promise<SaveResult> {
   const cleanUid = (uid || '').trim();
   const safeSessionId = cleanSessionId(session.id);
   if (!validCloudUid(cleanUid) || !safeSessionId) throw new Error('Invalid uid or sessionId');
@@ -339,7 +364,9 @@ export async function saveCloudSession(
   let inlineFiles: Record<string, string> = {};
   const chunksToWrite: Array<{ chunkIndex: number; files: Record<string, string> }> = [];
 
+  let nonStringFiles = false;
   if (pf && pf.files && typeof pf.files === 'object') {
+    for (const v of Object.values(pf.files)) if (typeof v !== 'string') nonStringFiles = true;
     const rawFilesStr = JSON.stringify(pf.files);
     if (utf8Bytes(rawFilesStr) > MAX_DOC_INLINE_BYTES) {
       isChunked = true;
@@ -349,7 +376,8 @@ export async function saveCloudSession(
 
       for (const [k, v] of Object.entries(pf.files)) {
         if (typeof v !== 'string') continue;
-        const entryBytes = utf8Bytes(k) + utf8Bytes(v);
+        // C20-L4: measure serialised bytes (JSON escaping included).
+        const entryBytes = utf8Bytes(JSON.stringify({ [k]: v }));
         // S07-M3: the splitter only breaks BETWEEN files, so one file
         // larger than a chunk used to produce a single over-limit
         // chunk doc whose set() threw mid-save (after the main doc was
@@ -372,7 +400,7 @@ export async function saveCloudSession(
         chunksToWrite.push({ chunkIndex: chunkIdx++, files: currentChunk });
       }
     } else {
-      inlineFiles = pf.files;
+      inlineFiles = Object.fromEntries(Object.entries(pf.files).filter(([, v]) => typeof v === 'string'));
     }
   }
 
@@ -400,8 +428,9 @@ export async function saveCloudSession(
           entry: pf.entry || null,
           dependencies: pf.dependencies || {},
           files: isChunked ? {} : inlineFiles,
-          filePaths: pf.filePaths || [],
-          truncated: Boolean(pf.truncated),
+          filePaths: (pf.filePaths || []).filter((fp) => typeof pf.files?.[fp] === 'string'),
+          truncated: Boolean(pf.truncated) || nonStringFiles,
+          ...(Array.isArray(pf.skippedFiles) ? { skippedFiles: pf.skippedFiles.slice(0, 200) } : {}),
           updatedAt: pf.updatedAt || now,
           isChunked,
           ...(isChunked ? { chunkCount: chunksToWrite.length } : {}),
@@ -418,8 +447,27 @@ export async function saveCloudSession(
   // generatedHtml is never chunked or bounded, so an unbounded value
   // used to push the doc over Firestore's 1 MiB limit at set() time.
   if (utf8Bytes(JSON.stringify(cleanPayload)) > FIRESTORE_DOC_LIMIT_BYTES) {
+    // C20-L4: trim-to-fit with honesty flags instead of failing the
+    // whole save: drop generatedHtml, then oldest messages/steps.
+    if (cleanPayload.generatedHtml) { cleanPayload.generatedHtml = null; cleanPayload.truncatedMessages = true; }
+    while (utf8Bytes(JSON.stringify(cleanPayload)) > FIRESTORE_DOC_LIMIT_BYTES
+      && Array.isArray(cleanPayload.messages) && cleanPayload.messages.length > 1) {
+      cleanPayload.messages = (cleanPayload.messages as unknown[]).slice(Math.ceil((cleanPayload.messages as unknown[]).length / 2));
+      cleanPayload.truncatedMessages = true;
+    }
+    while (utf8Bytes(JSON.stringify(cleanPayload)) > FIRESTORE_DOC_LIMIT_BYTES
+      && Array.isArray(cleanPayload.actionSteps) && cleanPayload.actionSteps.length > 0) {
+      cleanPayload.actionSteps = (cleanPayload.actionSteps as unknown[]).slice(Math.ceil((cleanPayload.actionSteps as unknown[]).length / 2));
+      cleanPayload.truncatedActionSteps = true;
+    }
+  }
+  if (utf8Bytes(JSON.stringify(cleanPayload)) > FIRESTORE_DOC_LIMIT_BYTES) {
     throw new Error('Session is too large to save to the cloud (exceeds the 1 MB document limit).');
   }
+  cleanPayload.contentHash = createHash('sha256').update(JSON.stringify({
+    t: cleanPayload.title, m: cleanPayload.messages, g: cleanPayload.generatedHtml,
+    a: cleanPayload.actionSteps, p: cleanPayload.projectFiles,
+  })).digest('hex');
 
   // S07-M3: the write is one atomic batch — main doc + new chunks +
   // stale-chunk deletes commit together, so a mid-save failure can no
@@ -446,19 +494,33 @@ export async function saveCloudSession(
   let quota = cloudQuotaCache.get(cleanUid);
   if (!quota || Date.now() - quota.at > 60_000) {
     const coll = db.collection('nexus_users').doc(cleanUid).collection('chatSessions');
-    const snap = await withTimeout(coll.limit(500).get());
+    type QDoc = { id: string; data: () => Record<string, unknown> };
+    const docs: QDoc[] = [];
+    let cursor: QDoc | null = null;
+    for (let page = 0; page < 10; page++) {
+      const base = coll.limit(500) as unknown as { startAfter?: (c: unknown) => { get: () => Promise<{ docs: QDoc[] }> }; get: () => Promise<{ docs: QDoc[] }> };
+      const q: { get: () => Promise<{ docs: QDoc[] }> } = cursor && base.startAfter ? base.startAfter(cursor) : base;
+      const snap: { docs: QDoc[] } = await withTimeout(q.get());
+      docs.push(...snap.docs);
+      if (snap.docs.length < 500 || !base.startAfter) break;
+      cursor = snap.docs[snap.docs.length - 1];
+    }
+    const live = docs.filter((d) => d.data()?.deleted !== true);
     quota = {
-      count: snap.docs.length,
-      totalBytes: snap.docs.reduce((n, d) => {
-        const v = (d.data() as Record<string, unknown>).storedBytes;
-        return n + (typeof v === 'number' && v > 0 ? v : 0);
+      count: live.length,
+      totalBytes: live.reduce((n, d) => {
+        const data = d.data() as Record<string, unknown>;
+        const v = data.storedBytes;
+        // C20-M9: legacy docs without storedBytes estimate from size.
+        return n + (typeof v === 'number' && v > 0 ? v : utf8Bytes(JSON.stringify(data)));
       }, 0),
       at: Date.now(),
     };
-    cloudQuotaCache.set(cleanUid, quota);
+    setQuotaCache(cleanUid, quota);
   }
   const oldBytes = typeof existingPre.data()?.storedBytes === 'number' ? existingPre.data()!.storedBytes as number : 0;
-  if (!existingPre.exists && quota.count >= MAX_CLOUD_SESSIONS_PER_UID) {
+  const isNewLive = !existingPre.exists || existingPre.data()?.deleted === true;
+  if (isNewLive && quota.count >= MAX_CLOUD_SESSIONS_PER_UID) {
     throw new Error(`Cloud session limit reached (${String(MAX_CLOUD_SESSIONS_PER_UID)}) — delete an old session first.`);
   }
   if (quota.totalBytes - oldBytes + storedBytes > MAX_CLOUD_BYTES_PER_UID) {
@@ -467,18 +529,34 @@ export async function saveCloudSession(
   // B20-H4: LWW/CAS inside a transaction — a stale tab/device whose
   // snapshot predates the stored clientUpdatedAt is rejected as stale.
   const incomingClientUpdatedAt = cleanPayload.clientUpdatedAt as number;
-  let outcome: { stale: boolean; version: number; updatedAt: number } = { stale: false, version: 0, updatedAt: now };
+  let outcome: { stale: boolean; deleted?: boolean; version: number; updatedAt: number } = { stale: false, version: 0, updatedAt: now };
   await withTimeout(db.runTransaction(async (tx) => {
     const existing = await tx.get(docRef);
     if (existing.exists && existing.data()?.ownerUid !== cleanUid) throw new Error('Session belongs to another account');
+    const storedVersion = typeof existing.data()?.version === 'number' ? existing.data()!.version as number : 0;
+    const storedUpdatedAt = typeof existing.data()?.updatedAt === 'number' ? existing.data()!.updatedAt as number : now;
+    if (existing.exists && existing.data()?.deleted === true) {
+      // C20-H2: tombstone wins — a concurrent/other-tab save can never
+      // resurrect a deleted chat.
+      outcome = { stale: true, deleted: true, version: storedVersion, updatedAt: storedUpdatedAt };
+      return;
+    }
+    // C20-M1: legacy docs without clientUpdatedAt compare against the
+    // server updatedAt; equal timestamps with different content are
+    // stale (same-ms tabs); identical content is idempotent success.
     const storedClientUpdatedAt = typeof existing.data()?.clientUpdatedAt === 'number'
-      ? existing.data()!.clientUpdatedAt as number : null;
-    if (existing.exists && storedClientUpdatedAt !== null && incomingClientUpdatedAt < storedClientUpdatedAt) {
-      outcome = {
-        stale: true,
-        version: typeof existing.data()?.version === 'number' ? existing.data()!.version as number : 0,
-        updatedAt: typeof existing.data()?.updatedAt === 'number' ? existing.data()!.updatedAt as number : now,
-      };
+      ? existing.data()!.clientUpdatedAt as number
+      : (existing.exists ? storedUpdatedAt : null);
+    const sameContent = existing.exists && existing.data()?.contentHash === cleanPayload.contentHash;
+    if (existing.exists && storedClientUpdatedAt !== null
+      && (incomingClientUpdatedAt < storedClientUpdatedAt
+        || (incomingClientUpdatedAt === storedClientUpdatedAt && !sameContent)
+        || (typeof session.expectedVersion === 'number' && session.expectedVersion !== storedVersion && !sameContent))) {
+      outcome = { stale: true, version: storedVersion, updatedAt: storedUpdatedAt };
+      return;
+    }
+    if (sameContent && incomingClientUpdatedAt <= (storedClientUpdatedAt ?? 0)) {
+      outcome = { stale: false, version: storedVersion, updatedAt: storedUpdatedAt };
       return;
     }
     const version = (typeof existing.data()?.version === 'number' ? existing.data()!.version as number : 0) + 1;
@@ -493,11 +571,12 @@ export async function saveCloudSession(
     }
   }), 10_000);
   if (outcome.stale) {
-    return { success: false, stale: true, id: safeSessionId, updatedAt: outcome.updatedAt, version: outcome.version };
+    return { success: false, stale: true, ...(outcome.deleted ? { deleted: true } : {}), id: safeSessionId, updatedAt: outcome.updatedAt, version: outcome.version };
   }
   quota.totalBytes = Math.max(0, quota.totalBytes - oldBytes + storedBytes);
-  if (!existingPre.exists) quota.count += 1;
-  quota.at = Date.now();
+  if (isNewLive) quota.count += 1;
+  // C20-M9: do NOT refresh quota.at on save — drift vs other devices
+  // must age out and recompute within 60 s even while active.
   return { success: true, id: safeSessionId, updatedAt: payload.updatedAt as number, version: outcome.version, truncatedMessages: payload.truncatedMessages as boolean, truncatedActionSteps: payload.truncatedActionSteps as boolean };
 }
 
@@ -513,15 +592,37 @@ export async function deleteCloudSession(uid: string, sessionId: string): Promis
   try {
     const docRef = sessionDocRef(db, cleanUid, safeSessionId);
     const snap = await withTimeout(docRef.get());
-    // B20-L3: already-gone is success (idempotent delete); a doc
-    // owned by someone else is not ours to delete and reads false.
-    if (!snap.exists) return true;
-    if (snap.data()?.ownerUid !== cleanUid) return false;
-    const chunks = await withTimeout(fileChunksCollRef(db, cleanUid, safeSessionId).limit(499).get());
-    const batch = db.batch();
-    for (const c of chunks.docs) batch.delete(c.ref);
-    batch.delete(docRef);
-    await withTimeout(batch.commit(), 10_000);
+    if (snap.exists && snap.data()?.ownerUid !== cleanUid) return false;
+    const alreadyTombstone = snap.exists && snap.data()?.deleted === true;
+    // C20-M9: delete ALL chunk docs in paginated batches (was ≤499).
+    for (let round = 0; round < 20; round++) {
+      const chunks = await withTimeout(fileChunksCollRef(db, cleanUid, safeSessionId).limit(499).get());
+      if (chunks.docs.length === 0) break;
+      const batch = db.batch();
+      for (const c of chunks.docs) batch.delete(c.ref);
+      await withTimeout(batch.commit(), 10_000);
+      if (chunks.docs.length < 499) break;
+    }
+    // C20-H2: write a tombstone in a transaction (same discipline as
+    // save) instead of deleting the doc — a save racing the delete
+    // sees the tombstone and is refused instead of re-creating it.
+    const now = Date.now();
+    await withTimeout(db.runTransaction(async (tx) => {
+      const cur = await tx.get(docRef);
+      if (cur.exists && cur.data()?.ownerUid !== cleanUid) throw new Error('Session belongs to another account');
+      const version = (typeof cur.data()?.version === 'number' ? cur.data()!.version as number : 0) + 1;
+      tx.set(docRef, {
+        id: safeSessionId, ownerUid: cleanUid, deleted: true, deletedAt: now,
+        updatedAt: now, clientUpdatedAt: now, version, storedBytes: 0,
+      }, { merge: false });
+    }), 10_000);
+    // C20-M9: quota cache reflects the delete immediately.
+    const quota = cloudQuotaCache.get(cleanUid);
+    if (quota && !alreadyTombstone && snap.exists) {
+      quota.count = Math.max(0, quota.count - 1);
+      const old = typeof snap.data()?.storedBytes === 'number' ? snap.data()!.storedBytes as number : 0;
+      quota.totalBytes = Math.max(0, quota.totalBytes - old);
+    }
     return true;
   } catch (err) {
     console.warn('[cloudSessions] deleteCloudSession failed:', err);

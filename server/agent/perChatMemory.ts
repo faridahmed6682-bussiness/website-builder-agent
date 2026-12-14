@@ -344,7 +344,11 @@ function memoryRef(db: Firestore, uid: string, conversationId: string) {
 /** B20-H5: delete per-chat memory (local files + cloud doc). */
 export async function deletePerChatMemory(conversationId: string): Promise<boolean> {
   let ok = true;
-  for (const file of [memoryFilePath(conversationId), legacyMemoryFilePath(conversationId)]) {
+  // C20-M5: legacy path only when the id sanitises to itself (else it
+  // may be a colliding chat's shared legacy file).
+  const files = [memoryFilePath(conversationId)];
+  if (conversationId === safeConversationId(conversationId)) files.push(legacyMemoryFilePath(conversationId));
+  for (const file of files) {
     await fs.rm(file, { force: true }).catch(() => { ok = false; });
   }
   try {

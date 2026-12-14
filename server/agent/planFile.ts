@@ -24,6 +24,7 @@
 // geminiService imports this module).
 
 import fs from 'fs/promises';
+import { atomicWriteFile } from './atomicFile.ts';
 import path from 'path';
 
 /**
@@ -447,9 +448,7 @@ export interface PersistedPlan {
  * new PLAN.md with stale tasks.md, but neither file itself is torn.
  */
 async function writeFileAtomic(filePath: string, content: string): Promise<void> {
-  const tmp = `${filePath}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
-  await fs.writeFile(tmp, content, 'utf-8');
-  await fs.rename(tmp, filePath);
+  await atomicWriteFile(filePath, content); // C20-M12
 }
 
 /**

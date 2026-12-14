@@ -21,6 +21,8 @@ export interface PersistedProjectFiles {
   files: Record<string, string>;
   filePaths: string[];
   truncated?: boolean;
+  /** C20-M7: files the capture skipped (binary/symlink/oversize). */
+  skippedFiles?: string[];
   updatedAt?: number;
 }
 
@@ -37,6 +39,11 @@ export interface ChatSession {
   actionSteps?: ActionStep[];
   projectFiles?: PersistedProjectFiles;
   ownerUid?: string;
+  /** C20-M7: cloud copy was truncated by server caps. */
+  truncatedMessages?: boolean;
+  truncatedActionSteps?: boolean;
+  /** C20-M1: cloud doc version for CAS saves. */
+  version?: number;
 }
 
 export interface Checkpoint {
@@ -177,7 +184,8 @@ export function checkpointExtraFiles(
 export const CHECKPOINT_HISTORY_CAP = 10;
 
 const DB_NAME = 'nexus_ai_studio_db';
-const DB_VERSION = 3;
+const DB_VERSION = 4;
+const TOMBSTONE_STORE = 'sessionTombstones';
 const STORE_NAME = 'sessions';
 const CHECKPOINT_STORE = 'checkpoints';
 const CHECKPOINT_HISTORY_STORE = 'checkpointHistory';
@@ -218,6 +226,11 @@ function openDB(): Promise<IDBDatabase> {
       // v2: checkpoints — one saved snapshot per session (C-MED-9).
       if (!db.objectStoreNames.contains(CHECKPOINT_STORE)) {
         db.createObjectStore(CHECKPOINT_STORE, { keyPath: 'id' });
+      }
+      // v4 (C20-H2): delete tombstones — a stale tab's autosave must
+      // not resurrect a deleted session in IndexedDB.
+      if (!db.objectStoreNames.contains(TOMBSTONE_STORE)) {
+        db.createObjectStore(TOMBSTONE_STORE, { keyPath: 'id' });
       }
       // v3: checkpoint history — every save kept, newest first (Phase 6, H2).
       if (!db.objectStoreNames.contains(CHECKPOINT_HISTORY_STORE)) {
@@ -289,33 +302,44 @@ export function onSessionsChangedElsewhere(cb: (id: string) => void): () => void
 /** Parse the fallback snapshot — untrusted localStorage JSON, so a
  * non-array / malformed rows yield [] / are dropped instead of being
  * cast to ChatSession[] (R2-P2-S27-L8). */
+/** C20-L2: hash-keyed bounded corrupt preservation; the source key
+ * is removed in finally even when preserving throws (quota), so a
+ * corrupt blob is not re-preserved on every read forever. */
+function preserveCorruptFallback(raw: string): void {
+  try {
+    let h = 2166136261;
+    for (let i = 0; i < raw.length; i += 1) { h ^= raw.charCodeAt(i); h = Math.imul(h, 16777619); }
+    const key = `${FALLBACK_KEY}_corrupt_${(h >>> 0).toString(16)}`;
+    if (localStorage.getItem(key) === null) localStorage.setItem(key, raw);
+    // Bound: keep at most 3 preserved blobs.
+    const keys: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(`${FALLBACK_KEY}_corrupt`)) keys.push(k);
+    }
+    for (const k of keys.slice(0, Math.max(0, keys.length - 3))) localStorage.removeItem(k);
+  } catch { /* quota — source still cleared below */ } finally {
+    try { localStorage.removeItem(FALLBACK_KEY); } catch { /* blocked */ }
+  }
+}
+
 export function parseFallbackSessions(raw: string | null): ChatSession[] {
   if (!raw) return [];
   try {
     const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter((row): row is ChatSession =>
+    // C20-L2: non-array / malformed rows are preserved, not dropped.
+    if (!Array.isArray(parsed)) { preserveCorruptFallback(raw); return []; }
+    const valid = parsed.filter((row): row is ChatSession =>
       typeof row === 'object' && row !== null &&
       typeof (row as ChatSession).id === 'string' && (row as ChatSession).id !== '' &&
       typeof (row as ChatSession).title === 'string' &&
       typeof (row as ChatSession).createdAt === 'number' &&
       typeof (row as ChatSession).updatedAt === 'number' &&
       Array.isArray((row as ChatSession).messages));
+    if (valid.length !== parsed.length) preserveCorruptFallback(raw);
+    return valid;
   } catch {
-    // B20-M12: preserve ONCE under a single key, clear the corrupt
-    // source so it is not re-preserved on every read (the old
-    // timestamped key per read filled the quota), and prune older
-    // timestamped corrupt keys.
-    try {
-      if (raw) {
-        localStorage.setItem(`${FALLBACK_KEY}_corrupt`, raw);
-        localStorage.removeItem(FALLBACK_KEY);
-        for (let i = localStorage.length - 1; i >= 0; i--) {
-          const k = localStorage.key(i);
-          if (k && k.startsWith(`${FALLBACK_KEY}_corrupt_`)) localStorage.removeItem(k);
-        }
-      }
-    } catch { /* full/blocked */ }
+    preserveCorruptFallback(raw);
     console.warn('[db] corrupt localStorage fallback preserved once under the _corrupt key and cleared');
     return [];
   }
@@ -345,11 +369,9 @@ export function fallbackSessionWins(
   const fbAt = fallback.updatedAt || 0;
   const idbAt = idb.updatedAt || 0;
   if (fbAt !== idbAt) return fbAt > idbAt;
-  try {
-    return JSON.stringify(fallback) !== JSON.stringify(idb);
-  } catch {
-    return false;
-  }
+  // C20-M8: equal timestamp + differing content must NOT overwrite —
+  // neither copy is provably newer; keep the stored (IDB) one.
+  return false;
 }
 
 /** Merge IDB sessions with the outage fallback: tombstoned ids are
@@ -476,10 +498,12 @@ function pruneFallbackEntry(id: string): void {
 function deleteSessionStores(db: IDBDatabase, id: string): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     const transaction = db.transaction(
-      [STORE_NAME, CHECKPOINT_STORE, CHECKPOINT_HISTORY_STORE],
+      [STORE_NAME, CHECKPOINT_STORE, CHECKPOINT_HISTORY_STORE, TOMBSTONE_STORE],
       'readwrite',
     );
     transaction.objectStore(STORE_NAME).delete(id);
+    // C20-H2: tombstone in the same transaction.
+    transaction.objectStore(TOMBSTONE_STORE).put({ id, deletedAt: Date.now() });
     transaction.objectStore(CHECKPOINT_STORE).delete(id);
     const historyRequest = transaction
       .objectStore(CHECKPOINT_HISTORY_STORE)
@@ -519,7 +543,22 @@ export async function getAllSessions(): Promise<ChatSession[]> {
       // R2-P2-S27-M3: IDB is back — reconcile any outage fallback
       // into IDB once, then clear what was applied.
       const fallback = readFallback();
-      if (!fallback.present) return results;
+      if (!fallback.present) {
+        // C20-H2: hide tombstoned rows even if a stale save landed.
+        try {
+          const tombs = await new Promise<string[]>((resolve, reject) => {
+            const tx = db.transaction(TOMBSTONE_STORE, 'readonly');
+            const req = tx.objectStore(TOMBSTONE_STORE).getAll() as IDBRequest<Array<{ id: string }>>;
+            let ids: string[] = [];
+            req.onsuccess = () => { ids = req.result.map((r) => r.id); };
+            req.onerror = () => { reject(req.error ?? new Error('idb')); };
+            tx.oncomplete = () => { resolve(ids); };
+            tx.onerror = () => { reject(tx.error ?? new Error('idb')); };
+          });
+          if (tombs.length) { const dead = new Set(tombs); return results.filter((r) => !dead.has(r.id)); }
+        } catch { /* tombstone read best-effort */ }
+        return results;
+      }
       try {
         // R2-P3-S27-M2: reconcile inside ONE readwrite transaction
         // that re-reads the current rows AND the fallback before
@@ -627,45 +666,61 @@ export async function getSession(id: string): Promise<ChatSession | null> {
   }
 }
 
-export async function saveSession(session: ChatSession): Promise<void> {
+export async function saveSession(session: ChatSession): Promise<boolean> {
   // B20-M8: stale-check + put in ONE readwrite transaction (the old
   // getSession-then-put across transactions let two tabs both pass
   // the check and the older copy land last).
   try {
     const db = await openDB();
+    let saved = false;
     try {
-      await new Promise<void>((resolve, reject) => {
-        const transaction = db.transaction(STORE_NAME, 'readwrite');
+      saved = await new Promise<boolean>((resolve, reject) => {
+        const transaction = db.transaction([STORE_NAME, TOMBSTONE_STORE], 'readwrite');
         const store = transaction.objectStore(STORE_NAME);
-        const getRequest = store.get(session.id) as IDBRequest<ChatSession | undefined>;
-        getRequest.onsuccess = () => {
-          const existing = getRequest.result;
-          if (existing && (existing.updatedAt || 0) > (session.updatedAt || 0)) return;
-          const request = store.put(session);
-          request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
+        let didSave = false;
+        const tombRequest = transaction.objectStore(TOMBSTONE_STORE).get(session.id);
+        tombRequest.onsuccess = () => {
+          if (tombRequest.result) return; // C20-H2: deleted — never resurrect
+          const getRequest = store.get(session.id) as IDBRequest<ChatSession | undefined>;
+          getRequest.onsuccess = () => {
+            const existing = getRequest.result;
+            if (existing && (existing.updatedAt || 0) > (session.updatedAt || 0)) return;
+            // C20-M8: equal timestamp, differing content → reject.
+            if (existing && (existing.updatedAt || 0) === (session.updatedAt || 0)
+              && JSON.stringify(existing) !== JSON.stringify(session)) return;
+            didSave = true;
+            const request = store.put(session);
+            request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
+          };
+          getRequest.onerror = () => { reject(getRequest.error ?? new Error('IndexedDB request failed')); };
         };
-        getRequest.onerror = () => { reject(getRequest.error ?? new Error('IndexedDB request failed')); };
+        tombRequest.onerror = () => { reject(tombRequest.error ?? new Error('IndexedDB request failed')); };
         // Resolve only on transaction commit (slice-24 L2).
-        transaction.oncomplete = () => { resolve(); };
+        transaction.oncomplete = () => { resolve(didSave); };
         transaction.onerror = () => { reject(transaction.error ?? new Error('IndexedDB request failed')); };
         transaction.onabort = () => { reject(transaction.error ?? new Error('IndexedDB transaction aborted')); };
       });
     } finally { closeDB(db); }
+    // C20-M8: a rejected stale save must not prune the fallback or
+    // broadcast a success that never happened.
+    if (!saved) return false;
     pruneFallbackEntry(session.id);
     notifySessionsChanged(session.id);
-    return;
+    return true;
   } catch (err) {
     console.warn('IndexedDB saveSession failed, saving to fallback:', err);
     try {
       const fallback = readFallback();
+      // C20-M8/H2: fallback path honours tombstones + stale checks too.
+      if (fallback.deletedIds.includes(session.id)) return false;
+      const existingFb = fallback.sessions.find((s) => s.id === session.id);
+      if (existingFb && (existingFb.updatedAt || 0) >= (session.updatedAt || 0)
+        && JSON.stringify(existingFb) !== JSON.stringify(session)) return false;
       const sessions = fallback.sessions.filter((s) => s.id !== session.id);
       sessions.unshift(session);
       localStorage.setItem(FALLBACK_KEY, JSON.stringify(sessions));
-      // Saving resurrects the id — drop any outage tombstone for it.
-      localStorage.setItem(
-        FALLBACK_DELETED_KEY,
-        JSON.stringify(fallback.deletedIds.filter((deletedId) => deletedId !== session.id)),
-      );
+      notifySessionsChanged(session.id);
+      return true;
     } catch (fallbackErr) {
       console.error('[db] session save failed in IndexedDB AND localStorage fallback (quota?) — change not persisted:', fallbackErr);
       throw fallbackErr;
@@ -695,9 +750,9 @@ export async function deleteSession(id: string): Promise<void> {
         : [...fallback.deletedIds, id];
       localStorage.setItem(FALLBACK_KEY, JSON.stringify(sessions));
       localStorage.setItem(FALLBACK_DELETED_KEY, JSON.stringify(deletedIds));
-    } catch {
-      // Fallback write failed (e.g. storage full or unavailable);
-      // the stale fallback entry is left in place.
+    } catch (fallbackErr) {
+      // C20-M8: surface it — caller must not claim the delete landed.
+      throw fallbackErr;
     }
   }
 }
@@ -725,8 +780,16 @@ export async function saveCheckpoint(cp: Checkpoint): Promise<void> {
   try {
     await new Promise<void>((resolve, reject) => {
       const transaction = db.transaction(CHECKPOINT_STORE, 'readwrite');
-      const request = transaction.objectStore(CHECKPOINT_STORE).put(cp);
-      request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
+      const store = transaction.objectStore(CHECKPOINT_STORE);
+      // C20-L3: stale tab must not overwrite a newer checkpoint.
+      const getRequest = store.get(cp.id) as IDBRequest<Checkpoint | undefined>;
+      getRequest.onsuccess = () => {
+        const existing = getRequest.result;
+        if (existing && (existing.savedAt || 0) > (cp.savedAt || 0)) return;
+        const request = store.put(cp);
+        request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
+      };
+      getRequest.onerror = () => { reject(getRequest.error ?? new Error('IndexedDB request failed')); };
       transaction.oncomplete = () => { resolve(); };
       transaction.onerror = () => { reject(transaction.error ?? new Error('IndexedDB request failed')); };
       transaction.onabort = () => { reject(transaction.error ?? new Error('IndexedDB transaction aborted')); };

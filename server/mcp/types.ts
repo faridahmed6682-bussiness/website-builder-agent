@@ -170,7 +170,7 @@ export const MCP_DECLARATION_CACHE_MAX_ENTRIES = 64;
  * has a multi-GB heap ceiling on a 512 MB host. Bounds growth /
  * runaway; idle RSS is not heap-dominated, so this is a guard,
  * not an idle saving. */
-export const MCP_CHILD_MAX_OLD_SPACE_MB = 96;
+export const MCP_CHILD_MAX_OLD_SPACE_MB = 64 // C14-M1: 256+192+64 heap caps sum to the 512MB cgroup;
 
 /** Hard cap on simultaneously live (starting/ready) child runtimes
  * across ALL users (R2-P2-S21-M2; RAM Wave2 S02: 12 -> 4 — at
