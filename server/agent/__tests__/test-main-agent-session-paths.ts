@@ -67,7 +67,7 @@ await check('sessionFileTarget: no session id falls back to projects/<file> (mer
 });
 
 await check('sessionFileTarget: session id is sanitized like mergePart', () => {
-  assert.strictEqual(sessionFileTarget('src/index.css', 'sess:abc/def'), 'projects/sess_abc_def/src/index.css');
+  assert.match(sessionFileTarget('src/index.css', 'sess:abc/def'), /^projects\/sess_abc_def-[0-9a-f]{12}\/src\/index\.css$/, 'stem sanitized + hash suffix (f1)');
 });
 
 // --- (b) fallback nudge: prefixed paths, never bare ------------------------

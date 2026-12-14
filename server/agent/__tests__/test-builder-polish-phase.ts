@@ -124,7 +124,7 @@ assert.ok(
 );
 
 // ---------------------------------------------------------------- (c)
-assert.equal(checkpointHistoryKey('sess-1', 123), 'sess-1::123');
+assert.match(checkpointHistoryKey('sess-1', 123), /^sess-1::123::[a-z0-9]+$/, 'B20-L2 random suffix');
 assert.equal(CHECKPOINT_HISTORY_CAP, 10);
 const labelMsgs = (texts: Array<{ role: string; text: string }>) =>
   texts.map((m) => ({ role: m.role, parts: [{ text: m.text }] }));

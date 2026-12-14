@@ -67,7 +67,7 @@ const fakeKey = (id: string, provider: 'gemini' | 'groq' | 'openrouter'): { id: 
 
 let checks = 0;
 
-async function runScenario(name: string, script: (partIndex: number, callNo: number) => string, opts: { sessionId: string; coderEngine?: 'chat' | 'antigravity'; setup?: () => void; parts?: typeof PARTS; planText?: string; isCancelled?: () => boolean; spareKeys?: Array<ReturnType<typeof fakeKey>> } = { sessionId: 'show-details-x' }): Promise<{ steps: Step[]; result: Awaited<ReturnType<typeof runParallelCoders>> }> {
+async function runScenario(name: string, script: (partIndex: number, callNo: number) => string, opts: { sessionId: string; coderEngine?: 'chat' | 'antigravity'; setup?: () => void; parts?: typeof PARTS; planText?: string; isCancelled?: () => boolean; spareKeys?: Array<ReturnType<typeof fakeKey>>; keys?: Array<ReturnType<typeof fakeKey>> } = { sessionId: 'show-details-x' }): Promise<{ steps: Step[]; result: Awaited<ReturnType<typeof runParallelCoders>> }> {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'show-details-parallel-coder-'));
   process.chdir(tmpDir);
   opts.setup?.();
@@ -87,7 +87,7 @@ async function runScenario(name: string, script: (partIndex: number, callNo: num
     architecture: 'Cha-Bari Rangpur, mobile-first 360px',
     planText,
     parts,
-    keys: [fakeKey('test-key-1', 'gemini'), fakeKey('test-key-2', 'groq')],
+    keys: opts.keys ?? [fakeKey('test-key-1', 'gemini'), fakeKey('test-key-2', 'groq')],
     spareKeys: opts.spareKeys ?? [fakeKey('spare-key-1', 'groq'), fakeKey('spare-key-2', 'openrouter')],
     sessionId,
     execCtx: {
@@ -234,7 +234,7 @@ const lineFor = (s: Step, file: string): string | undefined =>
   const { steps } = await runScenario(
     'D: antigravity engine is named on the completion line',
     (partIndex) => strictFor(PARTS[partIndex].files),
-    { sessionId: 'show-details-d', coderEngine: 'antigravity' },
+    { sessionId: 'show-details-d', coderEngine: 'antigravity', keys: [fakeKey('test-key-1', 'gemini'), fakeKey('test-key-2', 'gemini')] }, // B18-M9: antigravity needs >=2 Gemini keys
   );
   const completion = stepsForCoder(steps, 0).at(-1);
   assert.ok(completion?.output?.includes('Engine: antigravity · Assigned key: gemini/test-key-1'), `antigravity engine line missing, got: ${completion?.output}`);
@@ -268,7 +268,7 @@ const lineFor = (s: Step, file: string): string | undefined =>
   const { steps } = await runScenario(
     'F: antigravity first attempt, retry writes on chat + spare key',
     (partIndex, callNo) => (callNo === 1 ? '' : strictFor(PARTS[partIndex].files)),
-    { sessionId: 'show-details-f', coderEngine: 'antigravity' },
+    { sessionId: 'show-details-f', coderEngine: 'antigravity', keys: [fakeKey('test-key-1', 'gemini'), fakeKey('test-key-2', 'gemini')] },
   );
   const coder0 = stepsForCoder(steps, 0);
   // Attempt 1 wrote nothing — its own completion line names the first
@@ -355,7 +355,7 @@ const lineFor = (s: Step, file: string): string | undefined =>
   const { steps, result } = await runScenario(
     'I: antigravity first attempt, unpinned retry names chat + unpinned key',
     (partIndex, callNo) => (callNo === 1 ? '' : strictFor(PARTS[partIndex].files)),
-    { sessionId: 'show-details-i', coderEngine: 'antigravity', spareKeys: [] },
+    { sessionId: 'show-details-i', coderEngine: 'antigravity', spareKeys: [], keys: [fakeKey('test-key-1', 'gemini'), fakeKey('test-key-2', 'gemini')] },
   );
   const coder0 = stepsForCoder(steps, 0);
   // Attempt 1 wrote nothing — its own completion line names the first

@@ -581,7 +581,7 @@ export function splitPlanIntoParts(planText: string, maxParts: number = PARALLEL
     }
     if (shared.length && chunked.length > 0) {
       const homeIdx = Math.max(0, chunked.findIndex((p) => p.files.some((f) => /(^|\/)index\.html$/i.test(f))));
-      shared.forEach((f, i) => chunked[(homeIdx + i) % chunked.length].files.push(f));
+      shared.forEach((f) => chunked[homeIdx].files.push(f)); // M30: shared assets ride with index.html
       for (const part of chunked) part.title = `Part ${String(chunked.indexOf(part) + 1)}: ${part.files.join(', ')}`;
     }
     return chunked;
@@ -625,7 +625,7 @@ export function splitPlanIntoParts(planText: string, maxParts: number = PARALLEL
   // huge missing-file union part) — waves reuse keys.
   const sizes = deduped.map((p) => p.files.length);
   const skew = Math.max(...sizes) - Math.min(...sizes);
-  if (Math.max(...sizes) >= 6 && skew >= 3) return balanceParts(deduped, deduped.length, true);
+  if (deduped.length >= 3 && Math.max(...sizes) >= 6 && skew >= 3) return balanceParts(deduped, deduped.length, true); // 2-part scaffold plans keep part identity (BVF-1)
   return deduped;
 }
 
