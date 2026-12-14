@@ -192,7 +192,7 @@ await check('M2: isRouterKeyVisibleTo lets owner pairings use unstamped (legacy)
   assert.strictEqual(isOwnerPairing(PAIRING_B), false);
   assert.strictEqual(isRouterKeyVisibleTo({ id: 'x', source: 'dashboard', addedBy: null }, PAIRING_A), true, 'owner pairing reaches legacy keys');
   assert.strictEqual(isRouterKeyVisibleTo({ id: 'x', source: 'dashboard', addedBy: null }, PAIRING_B), false, 'non-owner pairing never reaches legacy keys');
-  assert.strictEqual(isRouterKeyVisibleTo({ id: 'x', source: 'dashboard', addedBy: null }, 'legacy'), true);
+  assert.strictEqual(isRouterKeyVisibleTo({ id: 'x', source: 'dashboard', addedBy: null }, 'legacy'), false, 'B02-H1: bare legacy owns nothing');
   assert.strictEqual(isRouterKeyVisibleTo({ id: 'x', source: 'dashboard', addedBy: PAIRING_A }, PAIRING_B), false);
   assert.strictEqual(isRouterKeyVisibleTo({ id: 'x', source: 'dashboard', addedBy: PAIRING_A }, 'legacy'), false, 'legacy does not reach another pairing’s key');
   assert.strictEqual(isRouterKeyVisibleTo({ id: 'x', source: 'env', addedBy: null }, PAIRING_B), false, 'env keys owner-only');

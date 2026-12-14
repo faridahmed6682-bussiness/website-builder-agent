@@ -464,13 +464,13 @@ await check('PAR-L1: fallback warning names the provider that actually leased a 
   process.chdir(dir);
   // No Gemini keys at all, so the fallback loop runs; Groq has one
   // leasable key. The warning must name groq (the provider that leased).
-  await addRouterKey('groq', 'groq-free-key', 'proj-groq');
+  await addRouterKey('groq', 'groq-free-key', 'proj-groq', 'owner-pairing-par');
   fakeNow += 1000;
   const warns: string[] = [];
   const origWarn = console.warn;
   console.warn = (...args: unknown[]) => { warns.push(args.map(String).join(' ')); };
   try {
-    const assigned = await assignDistinctKeys(1, 'par-l1-holder', 'legacy');
+    const assigned = await assignDistinctKeys(1, 'par-l1-holder', 'owner-pairing-par');
     assert.equal(assigned.length, 1, 'one Groq key should be assigned');
     assert.equal(assigned[0].provider, 'groq', 'the leased key must come from Groq');
   } finally {
@@ -490,14 +490,14 @@ await check('PAR-L2: same-unit keys are still tried in later rounds (no slice lo
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'audit-core-keys-'));
   process.chdir(dir);
   const holder = 'par-l2-holder';
-  await addRouterKey('gemini', 'key-a-same-unit', 'proj-shared');
+  await addRouterKey('gemini', 'key-a-same-unit', 'proj-shared', 'owner-pairing-par');
   fakeNow += 1000;
-  await addRouterKey('gemini', 'key-b-same-unit', 'proj-shared');
+  await addRouterKey('gemini', 'key-b-same-unit', 'proj-shared', 'owner-pairing-par');
   fakeNow += 1000;
-  await addRouterKey('gemini', 'key-c-other-unit', 'proj-other');
+  await addRouterKey('gemini', 'key-c-other-unit', 'proj-other', 'owner-pairing-par');
   fakeNow += 1000;
   try {
-    const assigned = await assignDistinctKeys(3, holder, 'legacy');
+    const assigned = await assignDistinctKeys(3, holder, 'owner-pairing-par');
     assert.equal(assigned.length, 3, `expected 3 keys assigned, got ${assigned.length}`);
     const ids = assigned.map((k) => k.key).sort();
     assert.deepEqual(ids, ['key-a-same-unit', 'key-b-same-unit', 'key-c-other-unit']);

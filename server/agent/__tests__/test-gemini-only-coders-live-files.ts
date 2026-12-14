@@ -118,7 +118,7 @@ try {
       // fallback runs ONLY when zero Gemini keys are assigned, so the
       // result must be exactly the 2 Gemini keys — the Groq key must
       // NOT be pulled in to fill the third slot.
-      await removeRouterKey(added[2].id, 'legacy');
+      await removeRouterKey(added[2].id, OWNER);
       const holder = `s29-gemini-short-${Date.now()}`;
       const picked = await assignDistinctKeys(3, holder, OWNER);
       try {
@@ -138,7 +138,7 @@ try {
     await check('non-Gemini keys ARE assigned when zero Gemini keys are available (fallback)', async () => {
       // Remove all three Gemini keys: only the Groq key remains.
       for (const k of added.filter((a) => a.provider === 'gemini')) {
-        await removeRouterKey(k.id, 'legacy');
+        await removeRouterKey(k.id, OWNER);
       }
       const holder = `s29-gemini-fallback-${Date.now()}`;
       const picked = await assignDistinctKeys(1, holder, OWNER);
@@ -151,7 +151,7 @@ try {
     });
   } finally {
     for (const k of added) {
-      await removeRouterKey(k.id, 'legacy').catch(() => {});
+      await removeRouterKey(k.id, OWNER).catch(() => {});
     }
   }
 } finally {

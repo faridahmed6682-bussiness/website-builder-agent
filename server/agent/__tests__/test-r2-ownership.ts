@@ -346,7 +346,7 @@ await check('M-2 routerKeyStatus lists only the caller’s keys + env keys', asy
   assert.ok(bIds.includes('rk-b') && bIds.includes('sk-b') && !bIds.includes('rk-a'), `B must see only its own keys, got ${JSON.stringify(bIds)}`);
   const legacyKeys = await routerKeyStatus('legacy');
   const legacyIds = legacyKeys.map((k) => k.id);
-  assert.ok(legacyIds.includes('rk-legacy') && legacyIds.includes('sk-legacy'), `legacy must see unstamped keys, got ${JSON.stringify(legacyIds)}`);
+  assert.ok(!legacyIds.includes('rk-legacy') && !legacyIds.includes('sk-legacy'), `B02-H1: bare legacy owns nothing, got ${JSON.stringify(legacyIds)}`);
   assert.ok(!legacyIds.includes('rk-a') && !legacyIds.includes('sk-a'), `legacy must not see A keys, got ${JSON.stringify(legacyIds)}`);
   const allKeys = await routerKeyStatus();
   assert.ok(allKeys.length >= 6, `unfiltered listing must still return everything, got ${String(allKeys.length)}`);
@@ -372,7 +372,7 @@ await check('M-2/M-7 isRouterKeyVisibleTo follows the GET /api/secrets rule', ()
   assert.strictEqual(isRouterKeyVisibleTo({ id: 'env-gemini-0', source: 'secrets', addedBy: null }, PAIRING_B), false);
   assert.strictEqual(isRouterKeyVisibleTo({ id: 'x', source: 'dashboard', addedBy: PAIRING_A }, PAIRING_A), true);
   assert.strictEqual(isRouterKeyVisibleTo({ id: 'x', source: 'dashboard', addedBy: PAIRING_A }, PAIRING_B), false);
-  assert.strictEqual(isRouterKeyVisibleTo({ id: 'x', source: 'dashboard', addedBy: null }, 'legacy'), true);
+  assert.strictEqual(isRouterKeyVisibleTo({ id: 'x', source: 'dashboard', addedBy: null }, 'legacy'), false, 'B02-H1: bare legacy owns nothing');
   assert.strictEqual(isRouterKeyVisibleTo({ id: 'x', source: 'dashboard', addedBy: PAIRING_A }, 'legacy'), false);
 });
 

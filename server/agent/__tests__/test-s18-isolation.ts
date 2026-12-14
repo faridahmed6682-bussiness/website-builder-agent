@@ -270,10 +270,8 @@ await check('H7: legacy touching B\'s key id is forbidden too', () => {
   const tampered = { ...keyB, name: 'Hijacked by legacy' };
   assert.strictEqual(mergeSecretsSave([keyA, keyB], [tampered], 'legacy'), null);
 });
-await check('H7: legacy saving its own keys keeps other pairings\' keys', () => {
-  const merged = mergeSecretsSave([keyA, keyB, keyLegacy, keyEnv], [keyLegacy], 'legacy');
-  assert.ok(merged);
-  assert.deepStrictEqual(merged.map((k) => k.id).sort(), ['env-gemini-1', 'key-a', 'key-b', 'key-legacy']);
+await check('H7: B02-H1 bare legacy cannot save unstamped keys', () => {
+  assert.strictEqual(mergeSecretsSave([keyA, keyB, keyLegacy, keyEnv], [keyLegacy], 'legacy'), null);
 });
 await check('H7: a key B adds is stamped with B', () => {
   const fresh: KeyCfg = { id: '', provider: 'groq', name: 'B new', apiKey: 'gsk_fakeB000000000000000000000000', model: '', isActive: true, rpmLimit: 0 };
@@ -291,11 +289,11 @@ await check('H7: router key added by A cannot be deleted by B', async () => {
   assert.strictEqual(await removeRouterKey(id, PAIRING_A), 'ok');
   assert.strictEqual(await removeRouterKey(id, PAIRING_A), 'not-found');
 });
-await check('H7: pre-stamp router key belongs to legacy (B forbidden, legacy ok)', async () => {
+await check('H7: pre-stamp router key: B and bare legacy forbidden (B02-H1)', async () => {
   // router-keys.json was seeded with rk1 before any keys.ts call, so it
   // loaded as a pre-stamp (addedBy null) key.
   assert.strictEqual(await removeRouterKey('rk1', PAIRING_B), 'forbidden');
-  assert.strictEqual(await removeRouterKey('rk1', null), 'ok');
+  assert.strictEqual(await removeRouterKey('rk1', null), 'forbidden');
 });
 
 // ---------------------------------------------------------------------------

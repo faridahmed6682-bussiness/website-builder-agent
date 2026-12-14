@@ -44,6 +44,7 @@ const {
   routeTurnModel,
 } = await import('../llmClient.js');
 const { browserVisionChain } = await import('../vision.js');
+const { runWithTurnIdentity } = await import('../turnIdentity.js');
 const { newTurnUsage } = await import('../usage.js');
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -100,16 +101,16 @@ try {
   // 2) Gmail-grouped router keys & Gmail-interleaved rotation
   // -------------------------------------------------------------------------
   await check('addRouterKey stores group & listRouterKeys interleaves round-robin across Gmail groups', async () => {
-    const k1 = await addRouterKey('gemini', 'AIzaSyTestGroup1Proj1_111111', 'proj-g1-1', 'legacy', 'acct1@gmail.com');
-    const k2 = await addRouterKey('gemini', 'AIzaSyTestGroup1Proj2_222222', 'proj-g1-2', 'legacy', 'acct1@gmail.com');
-    const k3 = await addRouterKey('gemini', 'AIzaSyTestGroup1Proj3_333333', 'proj-g1-3', 'legacy', 'acct1@gmail.com');
-    const k4 = await addRouterKey('gemini', 'AIzaSyTestGroup2Proj1_444444', 'proj-g2-1', 'legacy', 'acct2@gmail.com');
-    const k5 = await addRouterKey('gemini', 'AIzaSyTestGroup2Proj2_555555', 'proj-g2-2', 'legacy', 'acct2@gmail.com');
-    const k6 = await addRouterKey('gemini', 'AIzaSyTestGroup3Proj1_666666', 'proj-g3-1', 'legacy', 'acct3@gmail.com');
+    const k1 = await addRouterKey('gemini', 'AIzaSyTestGroup1Proj1_111111', 'proj-g1-1', 'owner-pairing-gmail-test', 'acct1@gmail.com');
+    const k2 = await addRouterKey('gemini', 'AIzaSyTestGroup1Proj2_222222', 'proj-g1-2', 'owner-pairing-gmail-test', 'acct1@gmail.com');
+    const k3 = await addRouterKey('gemini', 'AIzaSyTestGroup1Proj3_333333', 'proj-g1-3', 'owner-pairing-gmail-test', 'acct1@gmail.com');
+    const k4 = await addRouterKey('gemini', 'AIzaSyTestGroup2Proj1_444444', 'proj-g2-1', 'owner-pairing-gmail-test', 'acct2@gmail.com');
+    const k5 = await addRouterKey('gemini', 'AIzaSyTestGroup2Proj2_555555', 'proj-g2-2', 'owner-pairing-gmail-test', 'acct2@gmail.com');
+    const k6 = await addRouterKey('gemini', 'AIzaSyTestGroup3Proj1_666666', 'proj-g3-1', 'owner-pairing-gmail-test', 'acct3@gmail.com');
     const createdIds = new Set([k1.id, k2.id, k3.id, k4.id, k5.id, k6.id]);
 
     try {
-      const list = await listRouterKeys('gemini', { ownerKey: 'legacy' });
+      const list = await listRouterKeys('gemini', { ownerKey: 'owner-pairing-gmail-test' });
       const ownTestKeys = list.filter((k) => createdIds.has(k.id));
       const groups = ownTestKeys.map((k) => k.group);
       // Must NOT take 3 acct1 keys in a row before touching acct2 & acct3.
@@ -117,7 +118,7 @@ try {
       assert.deepStrictEqual(groups.slice(3, 5), ['acct1@gmail.com', 'acct2@gmail.com']);
       assert.strictEqual(groups[5], 'acct1@gmail.com');
 
-      const status = await routerKeyStatus('legacy');
+      const status = await routerKeyStatus('owner-pairing-gmail-test');
       const expectedPairs: Array<[{ id: string }, string]> = [
         [k1, 'acct1@gmail.com'],
         [k2, 'acct1@gmail.com'],
@@ -134,7 +135,7 @@ try {
       }
     } finally {
       for (const added of [k1, k2, k3, k4, k5, k6]) {
-        await removeRouterKey(added.id, 'legacy');
+        await removeRouterKey(added.id, 'owner-pairing-gmail-test');
       }
     }
   });
@@ -158,10 +159,10 @@ const { releaseKey } = await import('../keyState.js');
         { provider: 'groq', key: 'gsk_TestParallelGroq_006', projectId: 'p6', group: 'acct4@gmail.com' },
       ];
       for (const s of specs) {
-        const res = await addRouterKey(s.provider, s.key, s.projectId, 'legacy', s.group);
+        const res = await addRouterKey(s.provider, s.key, s.projectId, 'owner-pairing-gmail-test', s.group);
         added.push({ id: res.id, provider: s.provider, key: s.key, group: s.group });
       }
-      const picked = await assignDistinctKeys(3, holderDistinct, 'legacy');
+      const picked = await assignDistinctKeys(3, holderDistinct, 'owner-pairing-gmail-test');
       assert.strictEqual(picked.length, 3);
       assert.ok(picked.every((k) => k.provider === 'gemini'), 'coders must be Gemini-first');
       const groups = new Set(picked.map((k) => k.group));
@@ -172,8 +173,8 @@ const { releaseKey } = await import('../keyState.js');
       }
 
       // Fallback when fewer distinct Gmails exist than requested coders (3 coders across 2 Gmails):
-      await removeRouterKey(added[4].id, 'legacy'); // remove acct3
-      const pickedFallback = await assignDistinctKeys(3, holderFallback, 'legacy');
+      await removeRouterKey(added[4].id, 'owner-pairing-gmail-test'); // remove acct3
+      const pickedFallback = await assignDistinctKeys(3, holderFallback, 'owner-pairing-gmail-test');
       assert.strictEqual(pickedFallback.length, 3);
       const fbGroups = new Set(pickedFallback.map((k) => k.group));
       assert.strictEqual(fbGroups.size, 2, 'must cover both available Gmails before reusing acct1');
@@ -184,18 +185,18 @@ const { releaseKey } = await import('../keyState.js');
       for (const k of added) {
         await releaseKey(k.provider, k.key, holderDistinct).catch(() => {});
         await releaseKey(k.provider, k.key, holderFallback).catch(() => {});
-        await removeRouterKey(k.id, 'legacy').catch(() => {});
+        await removeRouterKey(k.id, 'owner-pairing-gmail-test').catch(() => {});
       }
     }
   });
 
   await check('assignSpareKeys excludes failed coders Gmail groups first', async () => {
-    const k1 = await addRouterKey('gemini', 'AIzaTestSpareG1_001', 'sp1', 'legacy', 'failed@gmail.com');
-    const k2 = await addRouterKey('gemini', 'AIzaTestSpareG2_002', 'sp2', 'legacy', 'fresh@gmail.com');
+    const k1 = await addRouterKey('gemini', 'AIzaTestSpareG1_001', 'sp1', 'owner-pairing-gmail-test', 'failed@gmail.com');
+    const k2 = await addRouterKey('gemini', 'AIzaTestSpareG2_002', 'sp2', 'owner-pairing-gmail-test', 'fresh@gmail.com');
     const holder = `run-spare-exclude-${Date.now()}`;
     try {
       const excludeGroups = new Set<string>(['group:failed@gmail.com']);
-      const spares = await assignSpareKeys(new Set<string>(), 1, holder, 'legacy', excludeGroups);
+      const spares = await assignSpareKeys(new Set<string>(), 1, holder, 'owner-pairing-gmail-test', excludeGroups);
       assert.strictEqual(spares.length, 1);
       assert.strictEqual(spares[0].group, 'fresh@gmail.com');
       for (const s of spares) {
@@ -204,8 +205,8 @@ const { releaseKey } = await import('../keyState.js');
     } finally {
       await releaseKey('gemini', 'AIzaTestSpareG1_001', holder).catch(() => {});
       await releaseKey('gemini', 'AIzaTestSpareG2_002', holder).catch(() => {});
-      await removeRouterKey(k1.id, 'legacy').catch(() => {});
-      await removeRouterKey(k2.id, 'legacy').catch(() => {});
+      await removeRouterKey(k1.id, 'owner-pairing-gmail-test').catch(() => {});
+      await removeRouterKey(k2.id, 'owner-pairing-gmail-test').catch(() => {});
     }
   });
 
@@ -324,11 +325,14 @@ const { releaseKey } = await import('../keyState.js');
       assert.strictEqual((await setTaskModelPreference('vision', 'gemini-3.8-flash')).ok, true);
 
       assert.strictEqual(getPreferredModelForTask('coding'), 'gemini-3.8-flash');
-      assert.strictEqual(codingChain()[0], 'gemini-3.8-flash');
-      assert.strictEqual(planningChain()[0], 'nvidia/nemotron-3-ultra-550b-a55b:free');
-      assert.strictEqual(chatChain()[0], 'gemini-3.5-flash-lite');
-      assert.strictEqual(browserVisionChain()[0], 'gemini-3.8-flash');
-      assert.strictEqual(routeTurnModel('build a landing page', 'fallback-model', 'coding'), 'gemini-3.8-flash');
+      // Pass2: owner preferences apply only on owner/admin turns.
+      runWithTurnIdentity({ ownerKey: 'owner-pairing-gmail-test', isOwnerOrAdmin: true }, () => {
+        assert.strictEqual(codingChain()[0], 'gemini-3.8-flash');
+        assert.strictEqual(planningChain()[0], 'nvidia/nemotron-3-ultra-550b-a55b:free');
+        assert.strictEqual(chatChain()[0], 'gemini-3.5-flash-lite');
+        assert.strictEqual(browserVisionChain()[0], 'gemini-3.8-flash');
+        assert.strictEqual(routeTurnModel('build a landing page', 'fallback-model', 'coding'), 'gemini-3.8-flash');
+      });
 
       // All-models grouped output includes all 6 categories & marks voice/tts read-only
       const byTask = getAllModelsByTask({

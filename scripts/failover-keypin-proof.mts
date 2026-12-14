@@ -109,9 +109,10 @@ const keyA = allGemini.find((k) => k.key === KEY_A);
 const keyB = allGemini.find((k) => k.key === KEY_B);
 assert.ok(keyA, 'expected fake key A in the router pool');
 assert.ok(keyB, 'expected fake key B in the router pool');
-// The id gap, stated plainly: the router's id for key B is gemini-env-2;
-// the orchestrator's id for the SAME value is env-gemini-2.
-assert.equal(keyB.id, 'gemini-env-2', `router id for key B must be gemini-env-2, got ${keyB.id}`);
+// The id gap, stated plainly: the router's id for key B is a stable
+// hash id (gemini-env-<12 hex>, B02); the orchestrator's id for the
+// SAME value is env-gemini-2.
+assert.match(keyB.id, /^gemini-env-[0-9a-f]{12}$/, `router id for key B must be gemini-env-<hash>, got ${keyB.id}`);
 
 try {
   // (a) Fingerprint pin beats natural order (A is first by insertion).
