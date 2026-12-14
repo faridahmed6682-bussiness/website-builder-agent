@@ -437,7 +437,10 @@ await check('static CLI-M2 client: turn end and Stop settle working team statuse
 });
 
 await check('static CLI-M4: only the session entry index.html syncs into the preview', () => {
-  assert.ok(appSrc.includes("`projects/${currentSessionId}/index.html`"), 'the entry path must be exactly this session’s index.html');
+  // Pass3 F1/F7a pin update: entry path is stem-rooted
+  // (projectDirStem) to match the server session dir; safe ids are
+  // their own stem, so the exact-session scoping is unchanged.
+  assert.ok(appSrc.includes("`projects/${projectDirStem(currentSessionId)}/index.html`"), 'the entry path must be exactly this session’s index.html');
   assert.ok(!appSrc.includes("if (filePath.endsWith('/index.html'))"), 'the endsWith hijack must be gone');
 });
 

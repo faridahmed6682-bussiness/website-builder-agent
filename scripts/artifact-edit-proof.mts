@@ -92,7 +92,11 @@ assert.ok(APP.includes("onArtifactSaved={(filePath, content) => {"), 'App wires 
 // sub-page (projects/<id>/about/index.html) used to hijack the preview
 // because the old check was just endsWith('/index.html').
 assert.ok(APP.includes('if (filePath === entryPath) setCurrentSessionHtml(content);'), 'App syncs currentSessionHtml on the session entry index.html save');
-assert.ok(APP.includes('`projects/${currentSessionId}/index.html`'), 'App scopes the sync to the current session entry path');
+// Pass3 F1/F7a pin update: the entry path is stem-rooted
+// (projectDirStem(currentSessionId)) to match the server's on-disk
+// session dir; safe session ids are their own stem, so the scoped
+// path is unchanged for owner sessions.
+assert.ok(APP.includes('`projects/${projectDirStem(currentSessionId)}/index.html`'), 'App scopes the sync to the current session entry path');
 assert.ok(!APP.includes("if (filePath.endsWith('/index.html')) setCurrentSessionHtml(content);"), 'App must NOT sync on any */index.html save (sub-page hijack)');
 console.log('✓ component + parent source checks pass');
 

@@ -333,8 +333,11 @@ await check('client: UI gate refuses the ..-escaped path (L3)', () => {
 
 // ---- Session scope ("এই সেশন") unchanged ---------------------------------
 await check('client: session scope still roots at the session folder', () => {
+  // Pass3 F1/F7a pin update: session scope roots at the stem dir
+  // projects/<projectDirStem(sessionId)> (the server's on-disk root);
+  // safe ids are their own stem, so owner sessions are unchanged.
   assert.ok(
-    explorerText.includes('const sessionDirPrefix = currentSessionId ? `projects/${currentSessionId}` : null;'),
+    explorerText.includes('const sessionDirPrefix = currentSessionId ? `projects/${projectDirStem(currentSessionId)}` : null;'),
     'session scope must still root at projects/<sessionId>',
   );
   assert.ok(
@@ -346,7 +349,7 @@ await check('client: session scope still roots at the session folder', () => {
     'session scope must still fetch the session folder',
   );
   assert.ok(
-    explorerText.includes("normalizeRelPath(`projects/${currentSessionId}/index.html`)")
+    explorerText.includes("normalizeRelPath(`projects/${projectDirStem(currentSessionId)}/index.html`)")
       && !explorerText.includes(": 'projects/index.html'"),
     'default tab must still be the session index.html under projects/',
   );
@@ -368,12 +371,14 @@ await check('client: artifact file-write carries the explorer flag', () => {
 });
 
 await check('client: artifact paths stay projects/-rooted', () => {
+  // Pass3 F1/F7a pin update: stem-rooted default (see session-scope
+  // check above) — same path for safe/owner session ids.
   assert.ok(
-    coderViewText.includes("currentSessionId ? `projects/${currentSessionId}/index.html` : ''"),
+    coderViewText.includes("currentSessionId ? `projects/${projectDirStem(currentSessionId)}/index.html` : ''"),
     'selectedArtifact must still default to projects/<session>/index.html',
   );
   assert.ok(
-    coderViewText.includes('const target = entryRel\n        ? `projects/${currentSessionId}/${entryRel}`'),
+    coderViewText.includes('const target = entryRel\n        ? `projects/${projectDirStem(currentSessionId)}/${entryRel}`'),
     'auto-select must still target a projects/<session>/ entry file',
   );
 });
