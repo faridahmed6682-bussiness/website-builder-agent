@@ -161,14 +161,12 @@ function syncEnvKeys(): void {
     keys = keys.filter((k) => !(k.provider === provider && k.source === 'env' && !wantedSet.has(k.key)));
     for (const value of wanted) {
       if (keys.some((k) => k.provider === provider && k.key === value && (k.addedBy == null || k.addedBy === 'legacy') && !k.googleSub)) continue;
-      // B13-M6: count+1 can re-mint a surviving key's id after a
-      // removal — advance until the id is actually unused.
-      let suffix = keys.filter((k) => k.provider === provider).length + 1;
-      while (keys.some((k) => k.id === `${provider}-env-${String(suffix)}`)) suffix += 1;
       keys.push({
         id: stableEnvKeyId(provider, value),
         provider,
-        name: `${provider} key ${String(suffix)} (env)`,
+        // Pass3 C13-L5: name by masked hint — the count-derived
+        // number collided after removal+addition.
+        name: `${provider} key …${value.slice(-4)} (env)`,
         key: value,
         source: 'env',
         cooldownUntil: 0,
@@ -1456,12 +1454,12 @@ export async function routerKeyStatus(ownerKey?: string, googleSub?: string | nu
   // silently showing no live key. The gate budgets are safe defaults
   // (Gemini 500/day per project, configurable via GEMINI_DAILY_BUDGET;
   // Groq 1,000/day shared; OpenRouter 50/day shared).
-  const seenStatus = new Set<string>();
-  const statusSeen = (provider: string, value: string): boolean => {
-    const k = `${provider}:${crypto.createHash('sha256').update(value).digest('hex')}`;
-    if (seenStatus.has(k)) return true;
-    seenStatus.add(k); return false;
-  };
+  // Pass3 C13-H2: NO early-continue dedupe here. The old
+  // statusSeen() first-wins skip made the priority resolution
+  // below dead code: an env/secrets copy shadowed the caller's
+  // deletable pool row (no delete button, free-lane toggle hid).
+  // Every visible copy is collected; bestByValue picks by
+  // priority pool > dashboard > secrets > env.
   const gateLabelFor = async (provider: RouterProvider, apiKey: string, owner?: string | null): Promise<string | null> => {
     if (provider === 'gemini') {
       if (await isProjectOverDailyBudget(provider, apiKey, owner ?? undefined)) {
@@ -1480,7 +1478,6 @@ export async function routerKeyStatus(ownerKey?: string, googleSub?: string | nu
     return null;
   };
   for (const k of keys.filter((k) => ownerKey === undefined || isRouterKeyVisibleTo(k, ownerKey, googleSub))) {
-    if (statusSeen(k.provider, k.key)) continue;
     // R2-P2-S23-L1: overlay the persisted state here too, exactly as
     // the secrets/pool loops below do. The router-pool loop used to
     // read only the in-memory flags, so a key disabled/cooled via a
@@ -1523,7 +1520,6 @@ export async function routerKeyStatus(ownerKey?: string, googleSub?: string | nu
   for (const s of await readSecretsPool()) {
     // R2 S01 M-2: same pairing filter as the dashboard keys above.
     if (ownerKey !== undefined && !isRouterKeyVisibleTo({ id: s.id, source: 'secrets', addedBy: s.addedBy ?? null, googleSub: s.googleSub ?? null }, ownerKey, googleSub)) continue;
-    if (statusSeen(s.provider, s.apiKey)) continue;
     // Phase 2: overlay the persisted state (cold-start rehydrate + the
     // unified use counts), same as listRouterKeys above.
     const overlay = await persistedOverlay(s.provider, s.apiKey, {
@@ -1566,7 +1562,6 @@ export async function routerKeyStatus(ownerKey?: string, googleSub?: string | nu
       const usable = new Map((await readPoolKeysForCall(googleSub, provider)).map((r) => [r.id, r]));
       for (const row of masked) {
         const usableRow = usable.get(row.id);
-        if (usableRow && statusSeen(provider, usableRow.apiKey)) continue;
         if (!usableRow) {
           collected.push({ value: `pool-row:${row.id}`, priority: 4, row: {
             id: `pool-${provider}-${row.id}`,
@@ -1610,16 +1605,11 @@ export async function routerKeyStatus(ownerKey?: string, googleSub?: string | nu
     if (!prev || entry.priority > prev.priority) bestByValue.set(dedupeKey, entry);
   }
   const kept = new Set([...bestByValue.values()].map((e) => e.row));
-  const seenIds = new Set<string>();
   for (const entry of collected) {
     if (!kept.has(entry.row)) continue;
-    // B13-M3: ids unique in the returned list (React keys).
-    if (seenIds.has(entry.row.id)) {
-      let suffix = 2;
-      while (seenIds.has(`${entry.row.id}-${String(suffix)}`)) suffix += 1;
-      entry.row.id = `${entry.row.id}-${String(suffix)}`;
-    }
-    seenIds.add(entry.row.id);
+    // Pass3 C13-M6: never mangle a duplicate id — the client
+    // separates its React key from the action id it sends back,
+    // so the real id must survive verbatim or delete 404s.
     list.push(entry.row);
   }
   return list;

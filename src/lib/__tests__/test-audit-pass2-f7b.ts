@@ -98,7 +98,7 @@ await check('B27-M4/M5/L2/L4 alignment retry, force-refresh, chooser, bound', ()
   assert.ok(auth.includes('alignmentTransient'));
   assert.ok(auth.includes('getIdToken(true)'));
   assert.ok(auth.includes("prompt: 'select_account'"));
-  assert.ok(auth.includes('alignmentFailuresRef.current < 3'));
+  assert.ok(auth.includes('alignmentFailuresRef.current.count < 3'));
   assert.ok(auth.includes('onIdTokenChanged(auth, () => {'));
   assert.ok(auth.includes('settleTimer'));
 });
@@ -112,7 +112,7 @@ await check('B13-H2/H3 pool delete + identity guard + disabled sign-in', () => {
   const dash = read('src/components/Dashboard.tsx');
   assert.ok(dash.includes("k.source === 'dashboard' || k.source === 'pool'"));
   assert.ok(dash.includes('capturedUid'));
-  assert.ok(dash.includes('disabled={addingKey || bulkBusy}'));
+  assert.ok(dash.includes('disabled={addingKey || bulkBusy || keyMutationBusy}'));
   assert.ok(dash.includes('encodeURIComponent(id)'));
 });
 await check('B13-H4/M2/M9 429 fallback, bulk backoff, draft clear', () => {
@@ -137,7 +137,7 @@ await check('B13-M3/M4/M5/M6 keys.ts dedupe/gate/recover/env-id', () => {
   assert.ok(keys.includes('bestByValue'));
   assert.ok(keys.includes('isKeyOverDailyBudget(provider, apiKey'));
   assert.ok(keys.includes('sameNamespace'));
-  assert.ok(keys.includes('while (keys.some((k) => k.id ==='));
+  assert.ok(keys.includes('stableEnvKeyId(provider, value)'));
   assert.ok(keys.includes('isRouterKeyDuplicate'));
 });
 

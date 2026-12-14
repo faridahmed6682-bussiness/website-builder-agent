@@ -1,4 +1,10 @@
-import { getFreshGoogleIdToken } from './useGoogleAuth';
+import {
+  getCurrentGoogleUid,
+  getFreshGoogleIdToken,
+  getFreshGoogleIdTokenWithUid,
+  hasSignedOutIntent,
+  onSignedOutIntent,
+} from './useGoogleAuth';
 import { parseActionSteps } from './db';
 import type { ChatSession, PersistedProjectFiles, StoredChatMessage } from './db';
 
@@ -29,20 +35,54 @@ const deletedSessions = new Set<string>();
 /** B20-M10: snapshots awaiting their debounce, flushed with
  * keepalive on pagehide so closing the tab inside the 1200 ms
  * window no longer loses the last turn's cloud copy. */
-const pendingSnapshots = new Map<string, ChatSession>();
-let lastIdToken: string | null = null;
+const pendingSnapshots = new Map<string, { snapshot: ChatSession; ownerUid: string | null }>();
+// Pass3 C27-H1: the cached token is UID-BOUND and dropped on
+// signed-out intent. The old bare lastIdToken lived forever:
+// pagehide after sign-out still wrote to that account's cloud, and
+// after an A->B switch B's snapshot was PUT under A's token.
+let lastTokenWithUid: { uid: string; token: string } | null = null;
 let pagehideHooked = false;
+
+/** Pass3 C27-H1: may a pending snapshot pagehide-flush? Only when
+ * its owner is exactly the cached token's uid and no sign-out
+ * intent is marked. Exported for tests. */
+export function shouldFlushCloudSnapshot(args: {
+  ownerUid: string | null;
+  cachedUid: string | null;
+  signedOutIntent: boolean;
+  deleted: boolean;
+}): boolean {
+  if (args.deleted || args.signedOutIntent) return false;
+  return Boolean(args.ownerUid) && args.ownerUid === args.cachedUid;
+}
+
+/** Pass3 C27-H1: sign-out drops the cached token AND every pending
+ * snapshot — nothing may flush after intent is marked. */
+export function clearCloudSyncIdentityState(): void {
+  lastTokenWithUid = null;
+  pendingSnapshots.clear();
+  for (const timer of syncTimers.values()) clearTimeout(timer);
+  syncTimers.clear();
+}
+onSignedOutIntent(clearCloudSyncIdentityState);
+
 function hookPagehideFlush(): void {
   if (pagehideHooked || typeof window === 'undefined') return;
   pagehideHooked = true;
   window.addEventListener('pagehide', () => {
-    for (const [id, snapshot] of pendingSnapshots) {
-      if (deletedSessions.has(id) || !lastIdToken) continue;
+    const cached = lastTokenWithUid;
+    for (const [id, pending] of pendingSnapshots) {
+      if (!cached || !shouldFlushCloudSnapshot({
+        ownerUid: pending.ownerUid,
+        cachedUid: cached.uid,
+        signedOutIntent: hasSignedOutIntent(),
+        deleted: deletedSessions.has(id),
+      })) continue;
       try {
         void fetch(`/api/cloud/sessions/${encodeURIComponent(id)}`, {
           method: 'PUT',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${lastIdToken}` },
-          body: JSON.stringify(snapshot),
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cached.token}` },
+          body: JSON.stringify(pending.snapshot),
           keepalive: true,
         }).catch(() => undefined);
       } catch { /* unload */ }
@@ -204,7 +244,11 @@ export async function syncSessionToCloud(session: ChatSession, immediate = false
   const sessionId = session.id;
   const snapshot = structuredClone(session); // snapshot before debounce
   hookPagehideFlush();
-  pendingSnapshots.set(sessionId, snapshot);
+  // Pass3 C27-H1: bind the snapshot to its owner NOW (explicit
+  // ownerUid, else the signed-in uid at schedule time). A snapshot
+  // scheduled under B can then never flush under A's cached token.
+  const ownerUid = snapshot.ownerUid ?? getCurrentGoogleUid();
+  pendingSnapshots.set(sessionId, { snapshot, ownerUid });
   // An explicit new sync for this id supersedes an earlier delete
   // tombstone (the session exists again); stale syncs scheduled
   // before the delete carry an older sequence and stay blocked.
@@ -226,17 +270,36 @@ export async function syncSessionToCloud(session: ChatSession, immediate = false
     const run = previous.catch(() => undefined).then(async () => {
       try {
         if (deletedSessions.has(sessionId) || syncSeq.get(sessionId) !== seq) return;
-        const idToken = await getFreshGoogleIdToken();
-        if (!idToken) { pendingSnapshots.delete(sessionId); return; } // not signed in; local only
-        lastIdToken = idToken;
+        const tokenWithUid = await getFreshGoogleIdTokenWithUid();
+        if (!tokenWithUid) { pendingSnapshots.delete(sessionId); return; } // not signed in; local only
+        // Pass3 C27-H1: an owned snapshot syncs only to its owner.
+        // (ownerUid null = created signed-out; adopting it into the
+        // now signed-in account is the existing intended path.)
+        if (ownerUid && tokenWithUid.uid !== ownerUid) {
+          pendingSnapshots.delete(sessionId);
+          return;
+        }
+        lastTokenWithUid = tokenWithUid;
         if (deletedSessions.has(sessionId) || syncSeq.get(sessionId) !== seq) return;
 
         let lastErr: unknown = null;
         for (let attempt = 0; attempt < 3; attempt++) {
           try {
+            // Pass3 C27-M5 note: re-read the token per attempt — a
+            // retry must not re-present a token captured before a
+            // sign-out/account switch.
+            const attemptToken = attempt === 0
+              ? tokenWithUid
+              : await getFreshGoogleIdTokenWithUid();
+            if (!attemptToken || (ownerUid && attemptToken.uid !== ownerUid)
+              || attemptToken.uid !== tokenWithUid.uid || hasSignedOutIntent()) {
+              lastErr = null;
+              break;
+            }
+            lastTokenWithUid = attemptToken;
             const res = await fetch(`/api/cloud/sessions/${encodeURIComponent(sessionId)}`, {
               method: 'PUT',
-              headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${idToken}` },
+              headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${attemptToken.token}` },
               body: JSON.stringify(snapshot),
               signal: AbortSignal.timeout(15_000),
             });

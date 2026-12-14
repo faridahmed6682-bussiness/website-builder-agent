@@ -1,6 +1,6 @@
 import { ActionStep, KeyMetadata } from '../types/secrets';
 import { getLocalKeys, getPreferOnlyCustomKeys, getLastSuccessfulKeyId, setLastSuccessfulKeyId } from './secretsManager';
-import { getFreshGoogleIdToken } from './useGoogleAuth';
+import { getFreshGoogleIdToken, getFreshGoogleIdTokenWithUid } from './useGoogleAuth';
 import { DEFAULT_SSE_INACTIVITY_TIMEOUT_MS } from './streamReattach';
 import { parseActionSteps } from './db';
 import {
@@ -10,7 +10,6 @@ import {
   parseFreeTierErrorFields,
   type FreeTierCode,
 } from './freeTier';
-import { getFirebaseAuth } from './firebaseClient';
 import { parseApiError } from './apiError';
 
 export type { KeyMetadata };
@@ -1018,7 +1017,7 @@ export async function chatWithAI(
   // never throws — on any failure (signed out, refresh failed) no
   // header is sent and the server falls back to the pairing-slot
   // identity. The token is never logged and never put in the body.
-  const idToken = await getFreshGoogleIdToken();
+  const tokenWithUid = await getFreshGoogleIdTokenWithUid();
 
   const streamCallbacks: TurnStreamCallbacks = {
     onUpdateText,
@@ -1034,11 +1033,23 @@ export async function chatWithAI(
     onStreamGap: options?.onStreamGap,
   };
 
-  const postChatTurn = (): Promise<Response> => fetchWithHeaderTimeout('/api/gemini/chat', {
+  // Pass3 C27-M5 note: each attempt (incl. the 502 retry) re-reads
+  // a uid-bound token — never re-present one captured before a
+  // possible sign-out/account switch.
+  let chatAttempt = 0;
+  const postChatTurn = async (): Promise<Response> => {
+    chatAttempt += 1;
+    const attemptToken = chatAttempt === 1
+      ? tokenWithUid
+      : await getFreshGoogleIdTokenWithUid();
+    const attemptIdToken = attemptToken && (!tokenWithUid || attemptToken.uid === tokenWithUid.uid)
+      ? attemptToken.token
+      : undefined;
+    return fetchWithHeaderTimeout('/api/gemini/chat', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+      ...(attemptIdToken ? { Authorization: `Bearer ${attemptIdToken}` } : {}),
     },
     signal: options?.signal,
     body: JSON.stringify({
@@ -1058,7 +1069,7 @@ export async function chatWithAI(
       // server re-validates; owner/admin never enter free tier.
       // A27-H1: only read the toggle when a token will actually be
       // sent — a signed-out-intent browser must not act as that uid.
-      useFreeLanes: idToken ? getUseFreeLanes(getFirebaseAuth()?.currentUser?.uid) : false,
+      useFreeLanes: attemptIdToken ? getUseFreeLanes(attemptToken?.uid) : false,
       stickyKeyId,
       selectedModel: options?.selectedModel,
       developerPersona: options?.developerPersona,
@@ -1078,6 +1089,7 @@ export async function chatWithAI(
       repoWork: options?.repoWork,
     }),
   }, 90_000);
+  };
 
   let response = await postChatTurn();
   if (response.status === 502) {

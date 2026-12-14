@@ -184,7 +184,7 @@ try {
     assert.ok(useAuthSrc.includes('res.status !== 401'), 'disconnect 401 = nothing stored server-side');
     const refreshAt = useAuthSrc.indexOf('const refresh');
     const refresh = useAuthSrc.slice(refreshAt, useAuthSrc.indexOf('useEffect', refreshAt));
-    const postAt = refresh.indexOf("fetchAuth('/api/google/signin'");
+    const postAt = refresh.indexOf("fetchAuthJson('/api/google/signin'");
     assert.ok(postAt !== -1);
     // R2-P3-S27-M1 shape: shouldAutoAlignGoogleSession carries the
     // generation + fresh-uid guards, evaluated before the POST.

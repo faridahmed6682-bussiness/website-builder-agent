@@ -135,7 +135,7 @@ function pin(cond: boolean, label: string) {
 const SECRETS = read('src/components/SecretsModal.tsx');
 pin(SECRETS.includes('signal: AbortSignal.timeout(30_000)'), 'M1 test-key fetch has a deadline');
 const MANAGER = read('src/lib/secretsManager.ts');
-pin(MANAGER.includes('signal: AbortSignal.timeout(30_000)'), 'M1 pool-sync POST has a deadline');
+pin(MANAGER.includes('signal: AbortSignal.timeout(timeoutMs)') && MANAGER.includes('timeoutMs = 30_000'), 'M1 pool-sync POST has a deadline');
 pin(MANAGER.includes('id: typeof r.id'), 'M2 sync parser carries rejected id');
 const SERVER = read('server.ts');
 pin(SERVER.includes('rejected.push({ id: k.id,'), 'M2 server rejection carries key id');

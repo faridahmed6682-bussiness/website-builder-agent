@@ -59,7 +59,7 @@ check('hook: uses the Firebase Auth web SDK, no GIS script', () => {
   mustNotContain(hookSrc, 'GOOGLE_SIGNIN_CLIENT_ID', 'no GIS client id in the hook');
 });
 check('hook: calls the signin + connection + disconnect endpoints (no nonce, no config fetch)', () => {
-  mustContain(hookSrc, "fetchAuth('/api/google/signin'", 'signin POST');
+  mustContain(hookSrc, "fetchAuthJson('/api/google/signin'", 'signin POST');
   mustContain(hookSrc, "'/api/google/connection'", 'connection probe');
   mustContain(hookSrc, "'/api/google/disconnect'", 'disconnect POST');
   mustNotContain(hookSrc, '/api/google/nonce', 'no nonce endpoint in the Firebase flow');
@@ -173,7 +173,7 @@ check('secretsModal: signed-in pool routing + account line + import offer', () =
 // --- Dashboard: Keys tab account line + signed-out prompt -----------------
 check('dashboard: Keys tab shows the account line and the signed-out prompt', () => {
   mustContain(dashboardSrc, 'googleAuth?: GoogleAuthState', 'dashboard takes the shared auth state');
-  mustContain(dashboardSrc, '<GoogleSignInButton auth={googleAuth} variant="inline" disabled={addingKey || bulkBusy} />', 'account line in the Keys tab (disabled during key mutation, B13-H3)');
+  mustContain(dashboardSrc, '<GoogleSignInButton auth={googleAuth} variant="inline" disabled={addingKey || bulkBusy || keyMutationBusy} />', 'account line in the Keys tab (disabled during key mutation, B13-H3)');
   mustContain(dashboardSrc, 'Google দিয়ে সাইন ইন করুন — আপনার key pool দেখতে', 'signed-out prompt');
   mustContain(dashboardSrc, 'আপনার অ্যাকাউন্টের key pool', 'signed-in intro names the account pool');
 });
