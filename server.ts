@@ -60,7 +60,7 @@ import { listCloudSessions, getCloudSession, saveCloudSession, deleteCloudSessio
 import { claimSession, projectDirStem, countSessionsForOwner, hasSessionAccessNoClaim, listSessionIdsForOwner, withProjectDirLock, releaseSessionClaim } from './server/agent/sessionOwnership.ts';
 import { isSessionTombstoned, markSessionTombstoned } from './server/agent/sessionTombstones.ts';
 import { atomicWriteFileSync } from './server/agent/atomicFile.ts';
-import { decodeStaticPath, isLoopbackAddress, validPort, trustProxyEnabled, isCrossSiteMutation, mintShareToken, verifyShareToken, shareTokenExpiry, normalizeRoutePath, throttleIpKey, makeLogLimiter, SlidingWindowBuckets, checkTwoBucketSets, normalizeStaticSegment, verifiedShareBucketKey, apiGuardFamily, ReservationLedger } from './server/agent/auditPass1Guards.ts';
+import { decodeStaticPath, isLoopbackAddress, validPort, trustProxyEnabled, isCrossSiteMutation, mintShareToken, verifyShareToken, shareTokenExpiry, normalizeRoutePath, throttleIpKey, makeLogLimiter, SlidingWindowBuckets, checkTwoBucketSets, normalizeStaticSegment, verifiedShareBucketKey, apiGuardFamily, ReservationLedger, generatedImageExtension, imageDimensionsFromHeader, MAX_UPLOAD_IMAGE_PIXELS } from './server/agent/auditPass1Guards.ts';
 import { startDeploy, getDeployJob, deployStatus, restoreDeployJobs, cancelDeployJob, flushDeployJobPersists, stopDeployProducers } from './server/agent/deployService.ts';
 import { deployHtmlFile, refreshBlogRssForSessionDir } from './server/agent/websiteDeployer.ts';
 import {
@@ -837,15 +837,22 @@ export function parseOrchestratedChatRequest(body: Record<string, unknown>): Orc
       if (b64.length > 1_400_000) return { imageDroppedReason: 'ছবিটি অনেক বড়' };
       if (!/^[A-Za-z0-9+/=\s]+$/.test(b64)) return { imageDroppedReason: 'ছবির ডেটা নষ্ট' };
       const clean = b64.replace(/\s+/g, '');
-      const head = Buffer.from(clean.slice(0, 64), 'base64');
-      const magicOk = mime === 'image/jpeg'
-        ? head[0] === 0xff && head[1] === 0xd8
-        : mime === 'image/png'
-          ? head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47
-          : mime === 'image/gif'
-            ? head.toString('ascii', 0, 4) === 'GIF8'
-            : head.toString('ascii', 0, 4) === 'RIFF' && head.toString('ascii', 8, 12) === 'WEBP';
-      if (!magicOk) return { imageDroppedReason: 'ছবির ডেটা ফরম্যাটের সঙ্গে মেলেনি' };
+      // C16-M7: structural sniff + header pixel cap server-side (the
+      // client cap is not a boundary). The b64 cap above bounds the
+      // decode to ~1 MB.
+      const buf = Buffer.from(clean, 'base64');
+      const ext = generatedImageExtension(buf);
+      const extForMime: Record<string, string> = {
+        'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif',
+      };
+      if (!ext || ext !== extForMime[mime]) {
+        return { imageDroppedReason: 'ছবির ডেটা ফরম্যাটের সঙ্গে মেলেনি' };
+      }
+      const dims = imageDimensionsFromHeader(buf);
+      if (!dims || dims.width <= 0 || dims.height <= 0
+        || dims.width * dims.height > MAX_UPLOAD_IMAGE_PIXELS) {
+        return { imageDroppedReason: 'ছবিটির মাপ অনেক বড়' };
+      }
       return { imageBase64: clean, imageMime: mime };
     })(),
     bypassCache: typeof body.bypassCache === 'boolean' ? body.bypassCache : undefined,
@@ -3594,7 +3601,7 @@ export async function startServer() {
     next();
   }));
 
-  // --- Live browser tab (Muse-like): proxy to the browser worker's live
+  // --- Live browser tab: proxy to the browser worker's live
   // sessions. The worker key never leaves the server — the frontend only
   // ever sees session ids and frames. ------------------------------------
   // R1 L6 — lightweight worker status for the Browser tab / operator:
@@ -10204,9 +10211,12 @@ service cloud.firestore {
     if (!isOwnerRequest(req)) return res.status(403).json({ error: 'Skill details belong to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
     const skill = getSkillByName(req.params.name);
     if (!skill) return res.status(404).json({ error: 'Skill not found' });
-    res.setHeader('Cache-Control', 'private, max-age=300');
+    // C21-L2: detail is owner-only text — no-store so it cannot
+    // outlive unpairing in a browser cache; ?offset= pages long skills.
+    res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Vary', 'Cookie');
-    res.json(await inlineSkillFullText(skill));
+    const offset = Number(req.query.offset) || 0;
+    res.json(await inlineSkillFullText(skill, { offset }));
   }));
 
   // Code Execution Sandbox endpoint — owner-only (R1 C-3, same hole as

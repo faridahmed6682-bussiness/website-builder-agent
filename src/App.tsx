@@ -167,6 +167,7 @@ import {
   imageAttachSizeError,
   imageHeaderDimensions,
   imagePixelError,
+  jpegExifOrientation,
   isAnimatedImage,
   isTurnRunningForCloudSync,
   JOB_POLL_FETCH_TIMEOUT_MS,
@@ -4521,7 +4522,7 @@ export default function App() {
         {swUpdateAvailable && (
           <div className="fixed bottom-[4.5rem] left-1/2 -translate-x-1/2 z-[90] flex items-center gap-3 px-4 py-2.5 bg-indigo-600 text-white text-xs font-semibold rounded-2xl shadow-2xl max-w-[calc(100vw-32px)]">
             <span>নতুন ভার্সন এসেছে — রিলোড করলে আপডেট হবে।</span>
-            <button onClick={() => { const u = (window as unknown as { __nexusUpdateSW?: () => Promise<void> }).__nexusUpdateSW; if (u) { void u(); } else { window.location.reload(); } }} className="px-2.5 py-1 bg-white text-indigo-700 rounded-lg font-bold flex-shrink-0 cursor-pointer" aria-label="Reload to update the app">Reload</button>
+            <button onClick={() => { const u = (window as unknown as { __nexusUpdateSW?: () => Promise<void> }).__nexusUpdateSW; if (u) { void u(); } else { window.location.reload(); } }} className="px-2.5 py-1 bg-white text-indigo-700 rounded-lg font-bold flex-shrink-0 cursor-pointer" aria-label="অ্যাপ হালনাগাদ করতে আবার লোড করুন (Reload)">আবার লোড করুন</button>
             <button onClick={() => { setSwUpdateAvailable(false); }} className="p-1.5 text-white/80 hover:text-white font-bold flex-shrink-0 cursor-pointer" aria-label="Dismiss update notice">
               <X className="w-4 h-4" />
             </button>
@@ -4582,11 +4583,11 @@ export default function App() {
             <button
               onClick={() => void handleNewChat()}
               className="flex items-center gap-1.5 px-2 sm:px-3 py-1.5 text-xs font-semibold text-slate-300 hover:text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-all border border-slate-800 shrink-0"
-              title="Start New Chat Session"
-              aria-label="Start New Chat Session"
+              title="নতুন চ্যাট শুরু করুন (New Chat)"
+              aria-label="নতুন চ্যাট শুরু করুন (New Chat)"
             >
               <Plus className="w-3.5 h-3.5 text-indigo-400" />
-              <span className="hidden sm:inline">New Chat</span>
+              <span className="hidden sm:inline">নতুন চ্যাট</span>
             </button>
 
             {/* L78: relative wrapper so the scroll cue can sit on the row's
@@ -4650,7 +4651,7 @@ export default function App() {
               aria-label="Dashboard — Keys, Usage, Chain, Projects, Jobs"
             >
               <LayoutDashboard className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Dashboard</span>
+              <span className="hidden sm:inline">ড্যাশবোর্ড</span>
             </button>
           </div>
         </header>
@@ -4921,7 +4922,7 @@ export default function App() {
                 <span className="flex-1 min-w-0 truncate text-left">
                   Live browser{activeLiveBrowserTab?.url ? `: ${activeLiveBrowserTab.url}` : ''}{liveBrowserTabs.length > 1 ? ` · ${String(liveBrowserTabs.length)} tabs` : ''}
                 </span>
-                <span className="text-indigo-300 font-semibold flex-shrink-0">Show</span>
+                <span className="text-indigo-300 font-semibold flex-shrink-0">দেখুন</span>
               </button>
             </div>
           </div>
@@ -5108,10 +5109,19 @@ export default function App() {
                       // B16-M5: header dimensions first — reject a
                       // decompression bomb before any full decode.
                       const head = new Uint8Array(await file.slice(0, 65536).arrayBuffer());
-                      const headerDims = imageHeaderDimensions(head);
+                      let headerDims = imageHeaderDimensions(head);
+                      // C16-M4/L4: a JPEG SOF can sit past the 64 KB
+                      // head (large EXIF/COM segments) — scan the whole
+                      // file header region before failing closed, and
+                      // scan the whole file for animation frames.
+                      let whole: Uint8Array | null = null;
+                      if (!headerDims || file.type === 'image/gif') {
+                        whole = new Uint8Array(await file.arrayBuffer());
+                        headerDims = headerDims ?? imageHeaderDimensions(whole);
+                      }
                       const pixelError = imagePixelError(headerDims);
                       if (pixelError) { if (stillCurrent()) setError(pixelError); return; }
-                      const animated = isAnimatedImage(head);
+                      const animated = isAnimatedImage(whole ?? head);
                       const finish = (source: CanvasImageSource, w: number, h: number): void => {
                         if (!stillCurrent()) return;
                         const dims = scaledImageDimensions(w, h);
@@ -5142,12 +5152,25 @@ export default function App() {
                         }
                       };
                       if (typeof createImageBitmap === 'function' && headerDims) {
-                        const target = scaledImageDimensions(headerDims.width, headerDims.height);
+                        // C16-L4: honour EXIF orientation — swap the
+                        // resize target for orientations 5-8.
+                        const orientation = jpegExifOrientation(whole ?? head);
+                        const swap = orientation !== null && orientation >= 5;
+                        const target = scaledImageDimensions(
+                          swap ? headerDims.height : headerDims.width,
+                          swap ? headerDims.width : headerDims.height,
+                        );
                         const bitmap = await createImageBitmap(file, target
-                          ? { resizeWidth: target.width, resizeHeight: target.height }
-                          : undefined);
+                          ? { resizeWidth: target.width, resizeHeight: target.height, imageOrientation: 'from-image' }
+                          : { imageOrientation: 'from-image' });
                         finish(bitmap, bitmap.width, bitmap.height);
                         bitmap.close();
+                        return;
+                      }
+                      if (headerDims && headerDims.width * headerDims.height > 16_000_000) {
+                        // No resize decode available: a >16 MP full
+                        // decode can OOM a 4 GB phone — refuse honestly.
+                        if (stillCurrent()) setError('ছবিটির মাপ অনেক বড় — ছোট মাপের ছবি পাঠান। (Image dimensions are too large for this browser.)');
                         return;
                       }
                       const reader = new FileReader();
@@ -5522,7 +5545,7 @@ export default function App() {
                   aria-label="Exit Full Screen Preview"
                 >
                   <Minimize2 className="w-3.5 h-3.5" />
-                  <span>Exit</span>
+                  <span>বের হোন</span>
                 </button>
               </div>
             )}
@@ -5711,7 +5734,7 @@ export default function App() {
         {swUpdateAvailable && (
           <div className="fixed bottom-24 left-1/2 -translate-x-1/2 z-[90] flex items-center gap-3 px-4 py-2.5 bg-indigo-600 text-white text-xs font-semibold rounded-2xl shadow-2xl max-w-[calc(100vw-32px)]">
             <span>নতুন ভার্সন এসেছে — রিলোড করলে আপডেট হবে।</span>
-            <button onClick={() => { const u = (window as unknown as { __nexusUpdateSW?: () => Promise<void> }).__nexusUpdateSW; if (u) { void u(); } else { window.location.reload(); } }} className="px-2.5 py-1 bg-white text-indigo-700 rounded-lg font-bold flex-shrink-0 cursor-pointer" aria-label="Reload to update the app">Reload</button>
+            <button onClick={() => { const u = (window as unknown as { __nexusUpdateSW?: () => Promise<void> }).__nexusUpdateSW; if (u) { void u(); } else { window.location.reload(); } }} className="px-2.5 py-1 bg-white text-indigo-700 rounded-lg font-bold flex-shrink-0 cursor-pointer" aria-label="অ্যাপ হালনাগাদ করতে আবার লোড করুন (Reload)">আবার লোড করুন</button>
             <button onClick={() => { setSwUpdateAvailable(false); }} className="p-1.5 text-white/80 hover:text-white font-bold flex-shrink-0 cursor-pointer" aria-label="Dismiss update notice">
               <X className="w-4 h-4" />
             </button>

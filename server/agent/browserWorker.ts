@@ -1340,7 +1340,7 @@ export function startLiveKeepAlive(
 }
 
 // ---------------------------------------------------------------------------
-// Live browser sessions (Muse-like Browser tab) — the worker half exposes:
+// Live browser sessions (live Browser tab) — the worker half exposes:
 //   POST /api/live/start, POST /api/live/:id/action, POST /api/live/:id/input,
 //   POST /api/live/:id/close, GET /api/live/:id/frame (+ screencast stream).
 // The worker key stays server-side: these functions are never called from

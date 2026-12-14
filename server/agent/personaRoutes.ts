@@ -14,7 +14,7 @@
 // Every handler catches its own errors and answers 500 with a plain error
 // message (no secrets, no stack traces). Handlers never throw.
 import type { Express, Request, Response } from 'express';
-import { scrubbedErrorMessage as errorMessage } from './guards.ts';
+import { routeErrorMessage as errorMessage, routeErrorStatus as errorStatus } from './keyScrub.ts';
 import { resolvePairingId } from '../auth.ts';
 import { ownerKeyForPairing } from './sessionOwnership.ts';
 import {
@@ -27,17 +27,6 @@ import {
 } from './persona.ts';
 
 
-/** B23-L3: validation/not-found throws are client errors, not 500. */
-function errorStatus(e: unknown): number {
-  const rec = (typeof e === 'object' && e !== null ? e : {}) as Record<string, unknown>;
-  const declared = typeof rec.status === 'number' ? rec.status
-    : typeof rec.statusCode === 'number' ? rec.statusCode : undefined;
-  if (declared && declared >= 400 && declared < 600) return declared;
-  const msg = e instanceof Error ? e.message : '';
-  if (/not found|no such|does not exist/i.test(msg)) return 404;
-  if (/invalid|must be|required|too (large|long|many)|exceeds|malformed/i.test(msg)) return 400;
-  return 500;
-}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);

@@ -617,7 +617,8 @@ export function matchDirectCommand(prompt: string, sessionId?: string, origin?: 
   }
 
   // --- Read a skill by name -------------------------------------------------
-  const skillM = /^(show|read|load)\b.*\bskill\b\s+["']?([a-z0-9][a-z0-9-]*)["']?\s*$/i.exec(p);
+  const skillM = /^(?:show|read|load)\b.*\bskill\b\s+["']?([a-z0-9][a-z0-9-]*)["']?\s*[.!?]?\s*$/i.exec(p)
+    || /স্কিল\s+(?:দেখাও|পড়ো|দেখি)\s+["']?([a-z0-9][a-z0-9-]*)["']?\s*[.!?।]?\s*$/i.exec(p);
   if (skillM) {
     return { kind: 'tool', tool: 'read_skill', args: { SkillName: skillM[2] }, label: `⚡ Skill "${skillM[2]}" (direct — no model call)`, cacheable: false };
   }

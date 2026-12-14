@@ -1421,9 +1421,13 @@ const searchWebTool: FunctionDeclaration = {
   },
 };
 
+let freeLlmImageInFlight = 0; // C16-M8 concurrency bound
 const generateImageTool: FunctionDeclaration = {
   name: "generate_image",
-  description: "Generate high-fidelity visual assets, app icons, hero banners, or illustrations based on a prompt.",
+  // C16-M5: this is the operator's shared FreeLLM backend, NOT the
+  // caller's Gemini key — owner-only, and absent when unconfigured.
+  // Everyone else uses the labelled free generate_image_pollinations.
+  description: "Generate an image via the operator's shared FreeLLM backend (owner only; not your Gemini key). Non-owner/free turns must use generate_image_pollinations (free, labelled) instead.",
   parameters: {
     type: Type.OBJECT,
     properties: {
@@ -1958,7 +1962,14 @@ export const CORE_TOOL_NAMES: Set<string> = new Set([
  * as before. */
 export function filterCoreTools(declarations: FunctionDeclaration[], pairingId?: string | null): FunctionDeclaration[] {
   const owner = pairingId == null || isOwnerKey(ownerKeyForPairing(pairingId));
-  return declarations.filter((fn) => fn.name && CORE_TOOL_NAMES.has(fn.name) && (owner || !OWNER_ONLY_CORE_TOOLS.has(fn.name)));
+  // C16-M5: omit generate_image entirely when the shared FreeLLM
+  // backend is unconfigured (no guaranteed-failure tool round) or
+  // the caller is a known non-owner (shared-key spend).
+  const imageBackendConfigured = Boolean((process.env.FREE_LLM_API_KEY || '').trim()
+    && (process.env.FREE_LLM_API_URL || '').trim());
+  return declarations.filter((fn) => fn.name && CORE_TOOL_NAMES.has(fn.name)
+    && (owner || !OWNER_ONLY_CORE_TOOLS.has(fn.name))
+    && (fn.name !== 'generate_image' || (imageBackendConfigured && owner)));
 }
 
 /** Pass1 A05-M10: the non-core tools whose executors stay reachable
@@ -4530,6 +4541,10 @@ export function isModelPathReadableByOwner(relative: string, ownerKey: string): 
  * new session id for the caller (first use), like the HTTP write path. */
 export function modelPathWriteDenied(relative: string, execCtx?: ToolExecutionContext): boolean {
   const rel = (relative || '').replace(/\\/g, '/');
+  // C16-H2: model file-writes into a generated/ image dir are refused
+  // for everyone — images land there only via the image tools, so
+  // junk files cannot poison the generated-image quota.
+  if (/^projects\/[^/]+\/generated(?:\/|$)/.test(rel) || /^public\/generated(?:\/|$)/.test(rel)) return true;
   const m = rel.match(/^projects\/([^/]+)(?:\/|$)/);
   if (!m) return false;
   return !ensureSessionAccess(m[1], execCtx?.pairingId ?? null);
@@ -6215,7 +6230,7 @@ export async function inlineSkillFullText(skill: {
   description: string;
   triggers: string[];
   instructions: string;
-}, opts: { offset?: number; maxChars?: number } = {}): Promise<typeof skill & { fullTextIncluded: boolean; fullTextSource?: string; fullTextTotalChars?: number; nextOffset?: number }> {
+}, opts: { offset?: number; maxChars?: number } = {}): Promise<typeof skill & { fullTextIncluded: boolean; fullTextSource?: string; fullTextTotalChars?: number; nextOffset?: number; pageChars?: number }> {
   const m = skill.instructions.match(/server\/agent\/skills\/[A-Za-z0-9_./-]+\/SKILL\.md/);
   if (!m) return { ...skill, fullTextIncluded: false };
   const rel = m[0];
@@ -6262,7 +6277,20 @@ export async function inlineSkillFullText(skill: {
       skillTextCache.set(realAbs, { mtimeMs: st.mtimeMs, text: stripped });
     }
     const maxChars = Math.max(1000, Math.min(opts.maxChars ?? SKILL_FULL_TEXT_MAX_CHARS, SKILL_FULL_TEXT_MAX_CHARS));
-    const offset = Math.max(0, Math.min(Math.trunc(opts.offset ?? 0) || 0, stripped.length));
+    const rawOffset = Number(opts.offset ?? 0);
+    const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.trunc(rawOffset)) : Number.MAX_SAFE_INTEGER;
+    // C21-M4: an offset at/past EOF is an ERROR, not an empty page
+    // that satisfies the plan gate having read zero skill text.
+    if (stripped.length > 0 && offset >= stripped.length) {
+      return {
+        ...skill,
+        instructions: `SkillOffset ${String(offset)} is beyond the end of this skill (${String(stripped.length)} chars total). Call read_skill with SkillOffset 0, or a nextOffset from an earlier page.`,
+        fullTextIncluded: false,
+        fullTextSource: rel,
+        fullTextTotalChars: stripped.length,
+        pageChars: 0,
+      };
+    }
     const page = stripped.slice(offset, offset + maxChars);
     const nextOffset = offset + page.length < stripped.length ? offset + page.length : undefined;
     const fence = `--- Full skill text (inlined server-side from ${rel}; vendored reference) ---\n`
@@ -6278,6 +6306,7 @@ export async function inlineSkillFullText(skill: {
       fullTextIncluded: true,
       fullTextSource: rel,
       fullTextTotalChars: stripped.length,
+      pageChars: page.length,
       ...(nextOffset !== undefined ? { nextOffset } : {}),
     };
   } catch {
@@ -9781,7 +9810,11 @@ export async function executeServerTool(
         }
         const offsetRaw = toolArgs.SkillOffset ?? toolArgs.skillOffset ?? toolArgs.offset;
         const offset = typeof offsetRaw === 'number' ? offsetRaw : Number(offsetRaw) || 0;
-        return await inlineSkillFullText(skill, { offset, maxChars: 16_000 }); // B21-H2: page fits the 20k tool cap incl. nextOffset
+        const pageResult = await inlineSkillFullText(skill, { offset, maxChars: 16_000 }); // B21-H2: page fits the 20k tool cap incl. nextOffset
+        if (pageResult.pageChars === 0 && (pageResult.fullTextTotalChars ?? 0) > 0) {
+          return { error: pageResult.instructions, fullTextTotalChars: pageResult.fullTextTotalChars };
+        }
+        return pageResult;
       }
 
       case 'analyze_project': {
@@ -11159,10 +11192,24 @@ export async function executeServerTool(
         // validator as every other FREE_LLM_API_URL consumer.
         const { validateFreeLlmApiUrl } = await import('./modelChain.ts');
         const freeLlmImageUrl = validateFreeLlmApiUrl(process.env.FREE_LLM_API_URL) || '';
+        const freeLlmImageUrl = (process.env.FREE_LLM_API_URL || '').trim();
+        // C16-H1: no pairing is NEVER the owner (mirrors isOwnerRequest);
+        // identity is pairing/googleSub, never the rotatable sessionId.
+        const imgOwner = execCtx?.pairingId != null && isOwnerKey(ownerKeyForPairing(execCtx.pairingId));
+        const imgIdentity = execCtx?.pairingId || execCtx?.googleSub || 'anon-shared';
+        // C16-M5: shared server key — owner only, metered by the same
+        // daily/session caps as every other image.
+        if (freeLlmKey && freeLlmImageUrl && !imgOwner) {
+          return { error: 'generate_image uses the operator shared backend and is owner-only. Use generate_image_pollinations instead (free, labelled Pollinations).', prompt };
+        }
         if (freeLlmKey && freeLlmImageUrl) {
-          const imgOwner = execCtx?.pairingId == null || isOwnerKey(ownerKeyForPairing(execCtx.pairingId));
-          const release = reserveGeneratedSlot(generatedSessionTag(execCtx?.pairingId || execCtx?.googleSub || execCtx?.sessionId), imgOwner);
-          if (!release) return { error: 'Too many image generations in flight right now — wait for one to finish, then retry.', prompt };
+          // C16-M8: at most 2 concurrent FreeLLM image calls (b64 JSON
+          // memory spike on a 512 MB instance).
+          if (freeLlmImageInFlight >= 2) return { error: 'Too many image generations in flight right now — wait for one to finish, then retry.', prompt };
+          freeLlmImageInFlight += 1;
+          const releaseSlot = reserveGeneratedSlot(generatedSessionTag(imgIdentity), imgOwner);
+          const release = (): void => { freeLlmImageInFlight -= 1; releaseSlot?.(); };
+          if (!releaseSlot) { freeLlmImageInFlight -= 1; return { error: 'Too many image generations in flight right now — wait for one to finish, then retry.', prompt }; }
           try {
             const base = freeLlmImageUrl.replace(/\/+$/, '').replace(/\/chat\/completions$/, '');
             const imgRes = await fetch(`${base}/images/generations`, {
@@ -11180,14 +11227,17 @@ export async function executeServerTool(
             let buf: Buffer | null = null;
             if (contentType.includes('application/json')) {
               // Bounded JSON read (b64 payloads included) — never .json() unbounded.
-              const text = (await readBodyCapped(imgRes, GENERATED_MAX_BYTES * 2)).toString('utf-8');
+              // C16-M8: ~14 MB JSON cap (10 MB image as b64), not 20 MB.
+              let text = (await readBodyCapped(imgRes, Math.floor(GENERATED_MAX_BYTES * 1.4))).toString('utf-8');
               const json: unknown = JSON.parse(text) as unknown;
+              text = ''; // release the JSON string before decoding b64
               const data: unknown = typeof json === 'object' && json !== null ? (json as Record<string, unknown>).data : undefined;
               const item: unknown = Array.isArray(data) ? data[0] : undefined;
               const itemRec: Record<string, unknown> | null = typeof item === 'object' && item !== null ? item as Record<string, unknown> : null;
               if (itemRec && typeof itemRec.b64_json === 'string' && itemRec.b64_json) {
                 if (itemRec.b64_json.length > GENERATED_MAX_BYTES * 1.4) throw new Error('generated image over the 10 MB cap');
                 buf = Buffer.from(itemRec.b64_json, 'base64');
+                itemRec.b64_json = ''; // release the b64 string promptly
               } else if (itemRec && typeof itemRec.url === 'string' && itemRec.url) {
                 const binRes = await fetchAllowlisted(itemRec.url, { signal: AbortSignal.timeout(60000), allowedPorts: [80, 443] });
                 if (!binRes.ok) throw new Error(`image download HTTP ${String(binRes.status)}`);
@@ -11197,17 +11247,17 @@ export async function executeServerTool(
               buf = await readBodyCapped(imgRes);
             }
             if (!buf) return { error: 'Free image backend returned no image data — try generate_image_pollinations instead.', prompt };
-            const saved = await saveGeneratedImage(buf, { sessionId: execCtx?.sessionId, label, owner: imgOwner, identityKey: execCtx?.pairingId || execCtx?.googleSub || execCtx?.sessionId });
+            const saved = await saveGeneratedImage(buf, { sessionId: execCtx?.sessionId, label, owner: imgOwner, identityKey: imgIdentity });
             return {
               imageUrl: saved.imageUrl,
               ...(saved.projectPath ? { projectPath: saved.projectPath } : {}),
               ...(label ? { label } : {}),
               prompt,
               size,
-              description: `Generated image saved to ${saved.imageUrl} (FreeLLMAPI, ${size}).${saved.projectPath ? ` Project copy at ${saved.projectPath} — reference that relative path from the built site.` : ''}${promptTruncated ? ' Note: prompt was truncated to 1000 chars.' : ''}${aspectKnown ? '' : ` Note: unknown AspectRatio "${aspect}" — used 1:1 (${size}).`}`,
+              description: `Generated image saved to ${saved.imageUrl} (shared FreeLLM backend, ${size}).${saved.projectPath ? ` Project copy at ${saved.projectPath} — reference that relative path from the built site.` : ''}${saved.projectCopyError ? ` Note: project copy failed (${saved.projectCopyError}); the preview URL works but will expire.` : ''}${promptTruncated ? ' Note: prompt was truncated to 1000 chars.' : ''}${aspectKnown ? '' : ` Note: unknown AspectRatio "${aspect}" — used 1:1 (${size}).`}`,
             };
           } catch (imgErr: unknown) {
-            const msg = scrubKeyMaterial(imgErr instanceof Error ? imgErr.message : String(imgErr)).slice(0, 200);
+            const msg = scrubKeyMaterial(imgErr instanceof Error ? imgErr.message : String(imgErr), [freeLlmKey]).slice(0, 200);
             return { error: `Free image generation failed (${msg}) — try generate_image_pollinations instead.`, prompt };
           } finally {
             release();

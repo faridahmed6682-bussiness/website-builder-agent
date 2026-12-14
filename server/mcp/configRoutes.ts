@@ -49,7 +49,7 @@
 // defaults on when SUPABASE_ACCESS_TOKEN is set (the owner put a token
 // in env, so the server is usable).
 import type { Express, Request, Response } from 'express';
-import { scrubbedErrorMessage as errorMessage } from '../agent/guards.ts';
+import { routeErrorMessage as errorMessage, routeErrorStatus as errorStatus } from '../agent/keyScrub.ts';
 import type { Firestore } from 'firebase-admin/firestore';
 import { resolvePairingId } from '../auth.ts';
 import { getGoogleIdentity, verifyFirebaseIdToken, roleForEmail } from '../agent/googleSignIn.ts';
@@ -764,16 +764,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 
-function errorStatus(e: unknown): number {
-  const rec = (typeof e === 'object' && e !== null ? e : {}) as Record<string, unknown>;
-  const declared = typeof rec.status === 'number' ? rec.status
-    : typeof rec.statusCode === 'number' ? rec.statusCode : undefined;
-  if (declared && declared >= 400 && declared < 600) return declared;
-  const msg = e instanceof Error ? e.message : '';
-  if (/not found|no such|does not exist/i.test(msg)) return 404;
-  if (/invalid|must be|required|too (large|long|many)|exceeds|malformed/i.test(msg)) return 400;
-  return 500;
-}
 
 export function registerMcpConfigRoutes(app: Express): void {
   app.get('/api/mcp/config', (req: Request, res: Response) => {

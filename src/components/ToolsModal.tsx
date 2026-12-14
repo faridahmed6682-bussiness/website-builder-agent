@@ -236,15 +236,24 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
     if (!isOpen || !selectedSkill || selectedSkill.instructions) return;
     let cancelled = false;
     const name = selectedSkill.name;
-    void fetch(`/api/skills/${encodeURIComponent(name)}`, { signal: AbortSignal.timeout(20_000) })
-      .then(async (res) => {
+    void (async () => {
+      // C21-L2: follow nextOffset — long skills were silently cut.
+      let instructions = '';
+      let offset: number | undefined;
+      for (let page = 0; page < 10; page++) {
+        const url = `/api/skills/${encodeURIComponent(name)}${offset !== undefined ? `?offset=${String(offset)}` : ''}`;
+        const res = await fetch(url, { signal: AbortSignal.timeout(20_000) });
         const { body, error } = await parseToolResponse(res);
         if (cancelled || error) return;
-        const instructions = asString(body.instructions);
-        if (instructions) {
-          setSelectedSkill((prev) => (prev?.name === name ? { ...prev, instructions } : prev));
-        }
-      })
+        const text = asString(body.instructions);
+        if (text) instructions += (instructions ? '\n' : '') + text;
+        offset = typeof body.nextOffset === 'number' ? body.nextOffset : undefined;
+        if (offset === undefined) break;
+      }
+      if (!cancelled && instructions) {
+        setSelectedSkill((prev) => (prev?.name === name ? { ...prev, instructions } : prev));
+      }
+    })()
       .catch(() => { /* detail stays description-only */ });
     return () => { cancelled = true; };
   }, [isOpen, selectedSkill]);
@@ -695,7 +704,7 @@ ${stderr}` : '',
                   </div>
                   <h5 className="font-bold text-white text-xs">লাইভ রানটাইম ও ডেভ সার্ভার (Runtime Validation)</h5>
                   <p className="text-slate-400 text-[11px] leading-relaxed">
-                    পোর্ট ৩০০০-এ এক্সপ্রেস ও ভাইট সার্ভার লাইভ রাখা। Service Worker ও Manifest ইনজেকশন নিশ্চিত করে লাইভ প্রিভিউ আইফ্রেমে রেন্ডার করা।
+                    পোর্ট 3000-এ এক্সপ্রেস ও ভাইট সার্ভার লাইভ রাখা। Service Worker ও Manifest ইনজেকশন নিশ্চিত করে লাইভ প্রিভিউ আইফ্রেমে রেন্ডার করা।
                   </p>
                   <div className="pt-1.5 border-t border-slate-800/80 flex flex-wrap gap-1 text-[10px] text-slate-500 font-mono">
                     <span className="bg-slate-950 px-1.5 py-0.5 rounded">restart_dev_server</span>

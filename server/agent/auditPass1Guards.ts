@@ -72,23 +72,70 @@ export const MAX_GENERATED_IMAGE_BYTES = 10 * 1024 * 1024;
  * file extension are not trusted. Returns the extension to store
  * under, or null for non-image / oversize payloads. */
 export function generatedImageExtension(buf: Buffer): string | null {
-  if (buf.length < 32 || buf.length > MAX_GENERATED_IMAGE_BYTES) return null;
-  // Pass2 B16-L2: full signature + trailer structure, not prefix-only
-  // (a polyglot header + junk no longer passes; a legitimate tiny
-  // flat-colour PNG/GIF under 1 KB does).
+  // C16-L1: floor is the sniff minimum (a tiny GIF is ~14 bytes),
+  // trailers are exact — PNG IEND must be the final 12-byte chunk,
+  // WebP RIFF size must equal the buffer length (no polyglot tail).
+  if (buf.length < 14 || buf.length > MAX_GENERATED_IMAGE_BYTES) return null;
   if (buf.length >= 45
     && buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
     && buf.toString('ascii', 12, 16) === 'IHDR'
-    && buf.subarray(buf.length - 12).includes(Buffer.from('IEND'))) return 'png';
+    && buf.readUInt32BE(buf.length - 12) === 0
+    && buf.toString('ascii', buf.length - 8, buf.length - 4) === 'IEND') return 'png';
   if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff
     && buf[buf.length - 2] === 0xff && buf[buf.length - 1] === 0xd9) return 'jpg';
   const gifHead = buf.toString('ascii', 0, 6);
   if ((gifHead === 'GIF87a' || gifHead === 'GIF89a') && buf[buf.length - 1] === 0x3b) return 'gif';
   if (buf.length >= 20 && buf.toString('ascii', 0, 4) === 'RIFF'
     && buf.toString('ascii', 8, 12) === 'WEBP'
-    && buf.readUInt32LE(4) + 8 <= buf.length) return 'webp';
+    && buf.readUInt32LE(4) + 8 === buf.length) return 'webp';
   return null;
 }
+
+/** C16-M4/M7: header-only pixel dimensions (PNG IHDR / GIF LSD /
+ * JPEG SOF / WebP VP8*) so generated + uploaded images get a pixel
+ * cap server-side, not just a byte cap. Null = unrecognised. */
+export function imageDimensionsFromHeader(buf: Buffer): { width: number; height: number } | null {
+  const ascii = (o: number, n: number): string => buf.toString('ascii', o, o + n);
+  if (buf.length >= 24 && buf[0] === 0x89 && ascii(1, 3) === 'PNG' && ascii(12, 4) === 'IHDR') {
+    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  }
+  if (buf.length >= 10 && (ascii(0, 6) === 'GIF87a' || ascii(0, 6) === 'GIF89a')) {
+    return { width: buf.readUInt16LE(6), height: buf.readUInt16LE(8) };
+  }
+  if (buf.length >= 30 && ascii(0, 4) === 'RIFF' && ascii(8, 4) === 'WEBP') {
+    const kind = ascii(12, 4);
+    if (kind === 'VP8X') {
+      return {
+        width: 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16)),
+        height: 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16)),
+      };
+    }
+    if (kind === 'VP8L' && buf.length >= 25) {
+      const bits = buf.readUInt32LE(21);
+      return { width: 1 + (bits & 0x3fff), height: 1 + ((bits >> 14) & 0x3fff) };
+    }
+    if (kind === 'VP8 ') {
+      return { width: buf.readUInt16LE(26) & 0x3fff, height: buf.readUInt16LE(28) & 0x3fff };
+    }
+    return null;
+  }
+  if (buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8) {
+    let o = 2;
+    while (o + 9 < buf.length) {
+      if (buf[o] !== 0xff) return null;
+      const marker = buf[o + 1];
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+        return { width: buf.readUInt16BE(o + 7), height: buf.readUInt16BE(o + 5) };
+      }
+      const len = buf.readUInt16BE(o + 2);
+      if (len < 2) return null;
+      o += 2 + len;
+    }
+  }
+  return null;
+}
+export const MAX_GENERATED_IMAGE_PIXELS = 16_000_000;
+export const MAX_UPLOAD_IMAGE_PIXELS = 40_000_000;
 
 /** A22-M2: session-scope a model-supplied image name so one session
  * cannot overwrite another's asset. A UUID name (already unique)

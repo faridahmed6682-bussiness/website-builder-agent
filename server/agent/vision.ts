@@ -127,7 +127,7 @@ export async function describeImage(
 // browse_vision answers one question about a page; describeLiveView is the
 // automatic counterpart for browser-work turns — after each browser action
 // the agent gets a short description of what is visible NOW, so it can
-// decide its next click/type from the page itself (Muse-like driving)
+// decide its next click/type from the page itself (live-browser driving)
 // instead of acting blind. The prompt is UI-driving, not a design brief:
 // exact visible labels matter, because the agent clicks them by text
 // (browser_click with selector "text=<label>").

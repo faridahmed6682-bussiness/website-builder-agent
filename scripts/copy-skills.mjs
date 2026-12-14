@@ -19,6 +19,9 @@ function countSkillFiles(dir) {
   }
   return n;
 }
+// C21-L1: clean first — deleted/renamed SKILL.md must not linger
+// in incremental builds (dist copy is resolution candidate #1).
+fs.rmSync(dst, { recursive: true, force: true });
 let copied = 0;
 function walk(dir) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {

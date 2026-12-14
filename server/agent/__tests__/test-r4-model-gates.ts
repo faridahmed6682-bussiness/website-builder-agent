@@ -444,12 +444,19 @@ await check('filterCoreTools withholds owner-only tools from B, keeps them for A
   assert.equal(namesB.has('cloudsql_execute_sql'), false, 'B must not be offered cloudsql_execute_sql');
   assert.equal(namesB.has('view_file'), true, 'B keeps view_file');
   assert.equal(namesB.has('verify_live_preview'), true, 'B keeps verify_live_preview');
-  assert.equal(namesB.size, 99, `B should see 102-3=99 core tools, saw ${String(namesB.size)}`);
+  // C16-M5: generate_image (shared backend) is also withheld from B.
+  assert.equal(namesB.has('generate_image'), false, 'B must not be offered generate_image');
+  assert.equal(namesB.size, 98, `B should see 102-3-1=98 core tools, saw ${String(namesB.size)}`);
+  // C16-M5: generate_image is declared only when the shared backend
+  // is configured — owner counts follow the env.
+  const imgConfigured = Boolean((process.env.FREE_LLM_API_KEY || '').trim()
+    && (process.env.FREE_LLM_API_URL || '').trim());
+  const ownerExpected = imgConfigured ? 102 : 101;
   const namesA = new Set(filterCoreTools(serverTools, PAIRING_A).map((t) => t.name));
-  assert.equal(namesA.size, 102, `owner A should see all 102 core tools, saw ${String(namesA.size)}`);
+  assert.equal(namesA.size, ownerExpected, `owner A should see ${String(ownerExpected)} core tools, saw ${String(namesA.size)}`);
   const namesLegacy = new Set(filterCoreTools(serverTools, null).map((t) => t.name));
-  assert.equal(namesLegacy.size, 102, `legacy owner should see all 102 core tools, saw ${String(namesLegacy.size)}`);
-  assert.equal(filterCoreTools(serverTools).length, 102, 'no pairing argument keeps the old behaviour');
+  assert.equal(namesLegacy.size, ownerExpected, `legacy owner should see ${String(ownerExpected)} core tools, saw ${String(namesLegacy.size)}`);
+  assert.equal(filterCoreTools(serverTools).length, ownerExpected, 'no pairing argument keeps the old behaviour');
 });
 
 // ---------------------------------------------------------------------------

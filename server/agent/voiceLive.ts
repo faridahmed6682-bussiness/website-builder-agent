@@ -145,7 +145,7 @@ import { claimUpgradeSocket } from './upgradeFallback.ts';
 import { resolvePairingId } from '../auth.ts';
 import { getGoogleIdentity, isGoogleIdentityReadError, readLegacyIdentity } from './googleSignIn.ts';
 import { isKeyPoolReadFailed } from './userKeyPools.ts';
-import { scrubKeyMaterial } from './keyScrub.ts';
+import { scrubKeyMaterial, scrubDeep } from './keyScrub.ts';
 import { SlidingWindowBuckets, clientIpFromForwarded, throttleIpKey, trustProxyEnabled } from './auditPass1Guards.ts';
 import type { HistoryTurn } from './intentGate.ts';
 
@@ -2325,7 +2325,9 @@ export class VoiceLiveSession {
         void this.close('client-too-slow');
         return;
       }
-      this.socket.send(JSON.stringify(msg));
+      // C23-M4: transcripts/status are model text — scrub before the
+      // browser (audio frames carry no text and skip the cost).
+      this.socket.send(JSON.stringify(msg.type === 'audio' ? msg : scrubDeep(msg)));
     } catch {
       /* socket going away — close() handles teardown */
     }

@@ -162,7 +162,7 @@ export const ActionHistoryAccordion: React.FC<ActionHistoryAccordionProps> = ({
           <div className="text-[11px] text-slate-300 font-medium flex items-center justify-between">
             <span>Here are key actions taken for the app:</span>
             {isLoading && (
-              <span className="text-[10px] text-sky-400 font-mono animate-pulse">LIVE STREAM</span>
+              <span className="text-[10px] text-sky-400 font-mono animate-pulse">লাইভ চলছে</span>
             )}
           </div>
 
@@ -358,7 +358,7 @@ export const ActionHistoryAccordion: React.FC<ActionHistoryAccordionProps> = ({
           {showDetails && activityLogs && activityLogs.length > 0 && (
             <div className="pt-2 border-t border-slate-800/80 space-y-1.5">
               <div className="flex items-center justify-between text-[10px] font-mono text-slate-400">
-                <span className="uppercase tracking-wider font-semibold text-slate-300">Live Execution Log</span>
+                <span className="uppercase tracking-wider font-semibold text-slate-300">লাইভ কাজের লগ</span>
                 <span>{activityLogs.length} entries</span>
               </div>
               <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800 max-h-48 overflow-y-auto space-y-1 font-mono text-[10px] text-slate-300">

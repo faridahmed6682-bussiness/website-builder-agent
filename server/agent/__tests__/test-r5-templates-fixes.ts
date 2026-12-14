@@ -615,7 +615,7 @@ await check('L10: CV education lines are labelled as examples, not bare facts', 
   const cv = (STATIC_TEMPLATES as Array<{ id: string; html: string }>).find((t) => t.id === 'cv');
   assert.ok(cv?.html, 'CV template exists');
   assert.ok(cv.html.includes('Example education'), 'CV must label the education block as an example');
-  assert.ok(cv.html.indexOf('Example education') < cv.html.indexOf('Rangpur Govt. College'), 'the label must come before the school lines it covers');
+  assert.ok(!cv.html.includes('Rangpur Govt. College') && !cv.html.includes('Mehedi Hasan'), 'neutral CV carries no owner identity (C29-M1)');
   assert.ok(cv.html.includes('replace with your own schools and years'), 'the label must tell the owner to replace it');
 });
 

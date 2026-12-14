@@ -9,7 +9,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { canonicalizePath } from './pathSafety.ts';
 import { projectDirStem } from './sessionOwnership.ts';
-import { generatedImageExtension } from './auditPass1Guards.ts';
+import { generatedImageExtension, imageDimensionsFromHeader, MAX_GENERATED_IMAGE_PIXELS } from './auditPass1Guards.ts';
 
 export const GENERATED_MAX_BYTES = 10 * 1024 * 1024;
 /** A05-M8 name for the same cap (both generators share one store). */
@@ -33,7 +33,7 @@ const TTL_MS = 7 * 24 * 3600_000;
 const NON_OWNER_MAX_FILES = 300;
 const NON_OWNER_MAX_BYTES = 120 * 1024 * 1024;
 const NON_OWNER_DAILY_MAX = 20;
-const GENERATED_NAME_RE = /^image-(?:([of])-)?([0-9a-f]{8}|shared)-[0-9a-f-]{36}\.(?:png|jpg|webp|gif)$/i;
+const GENERATED_NAME_RE = /^image-(?:([of])-)?([0-9a-f]{16}|[0-9a-f]{8}|shared)-[0-9a-f-]{36}\.(?:png|jpg|webp|gif)$/i;
 // Pass3 C22-M5: new names carry NO identity tag (the 8-hex tag was a
 // stable correlator in every public URL); ownership/quota metadata
 // lives in a sidecar index under data/ (deny-listed basename, never
@@ -131,8 +131,9 @@ export function reserveGeneratedSlot(sessionTag: string, owner = false): (() => 
 }
 
 export function generatedSessionTag(sessionId?: string | null): string {
+  // C16-L5: 16 hex chars (64-bit) — 8 hex collided at ~65k identities.
   return sessionId
-    ? crypto.createHash('sha256').update(sessionId).digest('hex').slice(0, 8)
+    ? crypto.createHash('sha256').update(sessionId).digest('hex').slice(0, 16)
     : 'shared';
 }
 
@@ -144,6 +145,8 @@ export interface SavedGeneratedImage {
   /** Project-relative copy (generated/<file>) when a session project
    * exists — reference THIS from built sites; it survives deploy. */
   projectPath?: string;
+  /** C16-L5: set when the project copy failed (preview still works). */
+  projectCopyError?: string;
   bytes: number;
   ext: GeneratedImageExt;
 }
@@ -188,39 +191,81 @@ function withSaveLock<T>(fn: () => Promise<T>): Promise<T> {
 interface StoreCounts {
   totalFiles: number; totalBytes: number;
   nonOwnerFiles: number; nonOwnerBytes: number;
-  identityFiles: number; identityBytes: number; identityToday: number;
+  identityNames: Set<string>; identityNameBytes: Map<string, number>;
+  entriesScanned: number;
 }
 
-/** Scan one generated dir: TTL-prune generated-shaped names and
- * count the rest toward the quotas (B16-H2: project copies count
- * and prune exactly like the public copy). */
+/** Scan one generated dir. C16-H2: ONLY generated-shaped names count
+ * toward image quotas — junk a visitor writes into generated/ is the
+ * project disk quota's problem and can no longer poison the owner
+ * reserve forever. C16-M1: TTL prune applies to the PUBLIC copy
+ * only; project copies belong to built sites and must survive.
+ * C16-M6: lstat + skip symlinks, never delete through one.
+ * C16-M2: entry budget across the whole scan; junk names are skipped
+ * by name (no stat), so a 50k-junk dir is a readdir, not 50k stats.
+ * Pass3 merge: C22-M5 no-tag names resolve owner/tag via the sidecar
+ * index; legacy tagged names still parse. */
+const SCAN_ENTRY_BUDGET = 200_000;
 async function scanGeneratedDir(
-  dir: string,
-  tag: string,
-  counts: StoreCounts,
-  index: Record<string, GeneratedIndexEntry>,
+  dir: string, tag: string, counts: StoreCounts,
+  index: Record<string, GeneratedIndexEntry>, opts: { pruneTtl: boolean },
 ): Promise<void> {
-  for (const name of await fs.readdir(dir).catch(() => [] as string[])) {
-    const st = await fs.stat(path.join(dir, name)).catch(() => null);
-    if (!st?.isFile()) continue;
+  const names = await fs.readdir(dir).catch(() => [] as string[]);
+  for (const name of names) {
+    counts.entriesScanned += 1;
+    if (counts.entriesScanned > SCAN_ENTRY_BUDGET) return;
     const m = GENERATED_NAME_RE.exec(name);
-    const indexed = index[name];
-    const isGenerated = m !== null || GENERATED_NEW_NAME_RE.test(name);
-    if (isGenerated && Date.now() - st.mtimeMs > TTL_MS) {
+    if (!m && !GENERATED_NEW_NAME_RE.test(name)) continue;
+    const st = await fs.lstat(path.join(dir, name)).catch(() => null);
+    if (!st?.isFile() || st.isSymbolicLink()) continue;
+    if (opts.pruneTtl && Date.now() - st.mtimeMs > TTL_MS) {
       await fs.unlink(path.join(dir, name)).catch(() => {});
       continue;
     }
     counts.totalFiles += 1;
     counts.totalBytes += st.size;
+    const indexed = index[name];
     const isOwnerFile = indexed ? indexed.owner : m?.[1] === 'o';
     if (!isOwnerFile) { counts.nonOwnerFiles += 1; counts.nonOwnerBytes += st.size; }
     const fileTag = indexed?.tag ?? m?.[2];
     if (fileTag === tag) {
-      counts.identityFiles += 1;
-      counts.identityBytes += st.size;
-      if (Date.now() - st.mtimeMs < 24 * 3600_000) counts.identityToday += 1;
+      // C16-M3: identity caps count IMAGES (unique names), not files
+      // x copies — deleting a project copy no longer halves the cap.
+      counts.identityNames.add(name);
+      counts.identityNameBytes.set(name, Math.max(counts.identityNameBytes.get(name) ?? 0, st.size));
     }
   }
+}
+
+/** C16-M3: persisted per-identity daily counter — increment on save,
+ * never decrement on delete, so delete-and-regenerate cannot reset
+ * the 20/day free cap. Stored under data/ (cwd-relative like the
+ * store itself); corrupt/missing file reads as empty. */
+interface DailyCounters { [tag: string]: { day: string; count: number } }
+function dailyCounterPath(): string {
+  return path.resolve(process.cwd(), 'data', 'image-daily-counters.json');
+}
+async function readDailyCounters(): Promise<DailyCounters> {
+  try {
+    const parsed = JSON.parse(await fs.readFile(dailyCounterPath(), 'utf-8')) as unknown;
+    return parsed && typeof parsed === 'object' ? parsed as DailyCounters : {};
+  } catch { return {}; }
+}
+async function bumpDailyCounter(tag: string): Promise<void> {
+  const day = new Date().toISOString().slice(0, 10);
+  const counters = await readDailyCounters();
+  const cur = counters[tag];
+  counters[tag] = { day, count: cur && cur.day === day ? cur.count + 1 : 1 };
+  for (const [k, v] of Object.entries(counters)) if (v.day !== day) delete counters[k];
+  await fs.mkdir(path.dirname(dailyCounterPath()), { recursive: true }).catch(() => {});
+  const tmp = `${dailyCounterPath()}.tmp-${crypto.randomUUID()}`;
+  await fs.writeFile(tmp, JSON.stringify(counters)).then(() => fs.rename(tmp, dailyCounterPath()))
+    .catch(() => fs.unlink(tmp).catch(() => {}));
+}
+async function dailyCountFor(tag: string): Promise<number> {
+  const day = new Date().toISOString().slice(0, 10);
+  const cur = (await readDailyCounters())[tag];
+  return cur && cur.day === day ? cur.count : 0;
 }
 
 async function saveGeneratedImageChecked(
@@ -235,10 +280,15 @@ async function saveGeneratedImageChecked(
   if (claimedExt !== null && claimedExt !== ext) {
     throw new Error('Generated image data is not a valid image of the claimed type.');
   }
-  // B16-L2: structural sniff above is the validity gate; the old
-  // flat 1 KB floor rejected legitimate tiny icons/logos.
-  if (buf.length < 32) throw new Error('Generated image is empty or truncated. Try a different prompt.');
   if (buf.length > GENERATED_MAX_BYTES) throw new Error('generated image over the 10 MB cap');
+  // C16-M4: pixel cap for generated images too — a flat 30000x30000
+  // PNG under 10 MB must not reach a phone browser. Unparseable
+  // dimensions fail closed.
+  const dims = imageDimensionsFromHeader(buf);
+  if (!dims || dims.width <= 0 || dims.height <= 0
+    || dims.width * dims.height > MAX_GENERATED_IMAGE_PIXELS) {
+    throw new Error('generated image dimensions are too large or unreadable — try a different prompt.');
+  }
   const owner = opts.owner === true;
   const tag = generatedSessionTag(opts.identityKey || opts.sessionId);
   return withSaveLock(async () => {
@@ -252,16 +302,23 @@ async function saveGeneratedImageChecked(
     }
     const counts: StoreCounts = {
       totalFiles: 0, totalBytes: 0, nonOwnerFiles: 0, nonOwnerBytes: 0,
-      identityFiles: 0, identityBytes: 0, identityToday: 0,
+      identityNames: new Set(), identityNameBytes: new Map(), entriesScanned: 0,
     };
     const index = await loadGeneratedIndex();
-    await scanGeneratedDir(dir, tag, counts, index);
-    // B16-H2: project copies are counted + TTL-pruned too. Bounded
-    // scan (first 500 project dirs); each save also prunes its own.
+    await scanGeneratedDir(dir, tag, counts, index, { pruneTtl: true });
+    // Project copies count toward disk quotas but are NOT TTL-pruned
+    // (C16-M1). C16-M2: scan ALL project dirs within the entry
+    // budget; stop early once already over the global cap.
     const projectsDir = path.resolve(process.cwd(), 'projects');
     const projectNames = await fs.readdir(projectsDir).catch(() => [] as string[]);
-    for (const proj of projectNames.slice(0, 500)) {
-      await scanGeneratedDir(path.join(projectsDir, proj, 'generated'), tag, counts, index);
+    for (const proj of projectNames) {
+      if (counts.entriesScanned > SCAN_ENTRY_BUDGET) break;
+      if (counts.totalFiles > GLOBAL_MAX_FILES || counts.totalBytes > GLOBAL_MAX_BYTES) break;
+      const projGen = path.join(projectsDir, proj, 'generated');
+      // C16-M6: never scan through a symlinked generated/ dir.
+      const lst = await fs.lstat(projGen).catch(() => null);
+      if (!lst || lst.isSymbolicLink() || !lst.isDirectory()) continue;
+      await scanGeneratedDir(projGen, tag, counts, index, { pruneTtl: false });
     }
     // The new image lands twice (public + project) when a session
     // exists — account for both copies up front.
@@ -274,28 +331,60 @@ async function saveGeneratedImageChecked(
       || counts.nonOwnerBytes + buf.length * copies > NON_OWNER_MAX_BYTES)) {
       throw new Error('Free image storage is full right now — try again later. (The owner reserve is protected.)');
     }
-    if (!owner && counts.identityToday >= NON_OWNER_DAILY_MAX * copies) {
+    if (!owner && await dailyCountFor(tag) >= NON_OWNER_DAILY_MAX) {
       throw new Error('আজকের ফ্রি ছবির সীমা শেষ — কাল আবার চেষ্টা করুন। (Daily free-image limit reached — try again tomorrow.)');
     }
-    if (counts.identityFiles >= SESSION_MAX_FILES * copies
-      || counts.identityBytes + buf.length * copies > SESSION_MAX_BYTES * copies) {
+    const identityBytes = [...counts.identityNameBytes.values()].reduce((a, b) => a + b, 0);
+    if (counts.identityNames.size + 1 > SESSION_MAX_FILES
+      || identityBytes + buf.length > SESSION_MAX_BYTES) {
       throw new Error('This session has reached its generated-image limit — reuse an earlier image or start a new chat.');
     }
+    // C22-M5: no identity tag in the public name; index carries it.
     const fileName = `image-${crypto.randomUUID()}.${ext}`;
-    await fs.writeFile(path.join(dir, fileName), buf);
+    // C16-L5: temp + rename; a disk-full partial never lands counted.
+    const tmpPath = path.join(dir, `.tmp-${crypto.randomUUID()}`);
+    try {
+      await fs.writeFile(tmpPath, buf);
+      await fs.rename(tmpPath, path.join(dir, fileName));
+    } catch (err) {
+      await fs.unlink(tmpPath).catch(() => {});
+      throw err;
+    }
     index[fileName] = { tag, owner, at: Date.now() };
     await saveGeneratedIndex(index);
+    if (!owner) await bumpDailyCounter(tag);
     let projectPath: string | undefined;
+    let projectCopyError: string | undefined;
     if (opts.sessionId) {
       try {
         // B16-L4: same stem rule as every other project dir.
-        const projDir = path.resolve(process.cwd(), 'projects', projectDirStem(opts.sessionId), 'generated');
+        const projBase = path.resolve(process.cwd(), 'projects', projectDirStem(opts.sessionId));
+        const projDir = path.join(projBase, 'generated');
         await fs.mkdir(projDir, { recursive: true });
-        await fs.writeFile(path.join(projDir, fileName), buf);
+        // C16-M6: canonical confinement for the project copy too.
+        const realProjDir = canonicalizePath(projDir);
+        const realProjBase = canonicalizePath(projBase);
+        if (realProjDir !== realProjBase && !realProjDir.startsWith(realProjBase + path.sep)) {
+          throw new Error('project generated/ resolves outside the project — refusing to write through a symlink');
+        }
+        const projTmp = path.join(projDir, `.tmp-${crypto.randomUUID()}`);
+        try {
+          await fs.writeFile(projTmp, buf);
+          await fs.rename(projTmp, path.join(projDir, fileName));
+        } catch (err) {
+          await fs.unlink(projTmp).catch(() => {});
+          throw err;
+        }
         projectPath = `generated/${fileName}`;
-      } catch { /* preview copy still works; project copy is best-effort */ }
+      } catch (err) {
+        projectCopyError = err instanceof Error ? err.message : String(err);
+      }
     }
-    return { fileName, imageUrl: `/generated/${fileName}`, url: `/generated/${fileName}`, projectPath, bytes: buf.length, ext };
+    return {
+      fileName, imageUrl: `/generated/${fileName}`, url: `/generated/${fileName}`,
+      projectPath, ...(projectCopyError ? { projectCopyError } : {}),
+      bytes: buf.length, ext,
+    };
   });
 }
 

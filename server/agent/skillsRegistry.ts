@@ -34,7 +34,7 @@ export const CODING_SKILLS_REGISTRY: SkillDefinition[] = [
 7. Clear file structure:
    - One responsibility per file (index + styles + scripts, or components by feature); never a giant single file once the app grows.
 8. Media & Assets:
-   - Use generate_image for hero visuals or bespoke illustrations, and clean inline SVGs or Lucide icons for UI controls.
+   - Use generate_image_pollinations (free, labelled) for hero visuals or bespoke illustrations — generate_image only when it is in your tool list (owner shared backend), and clean inline SVGs or Lucide icons for UI controls.
    - Images are right-sized: every <img> carries srcset + sizes (responsive widths), width + height (no layout shift), loading="lazy" + decoding="async" (the hero image may use loading="eager"), and real alt text describing the picture. No image asset over 500 KB, no page over 1 MB total — the verify step flags both. Never put a synchronous third-party <script src> in <head> (Tailwind Play CDN is the one exception); use defer or load at the end of <body>.
 9. React apps: also read the fuller \`frontend-developer\` skill before writing code. React apps with animation: also read \`motion-brew-components\` (real animated components — never hand-roll them).`
   },
@@ -225,7 +225,7 @@ export const CODING_SKILLS_REGISTRY: SkillDefinition[] = [
     description: 'Visual asset strategy: choosing between generate_image, inline SVGs, and verified static assets.',
     triggers: ['image', 'illustration', 'banner', 'avatar', 'logo', 'icon', 'generate_image'],
     instructions: `# Image Generation & Asset Strategy Skill
-1. Use 'generate_image' for hero banners, product visuals, avatars, and bespoke illustrations.
+1. Use 'generate_image_pollinations' (free, labelled Pollinations) for hero banners, product visuals, avatars, and bespoke illustrations; 'generate_image' only when declared (owner shared backend).
 2. Use Lucide icons or crisp inline SVGs for UI icons, badges, and vector logos.`
   },
   {
@@ -8049,15 +8049,31 @@ const GENERIC_TRIGGERS = new Set([
   'make', 'makes', 'making', 'democratizes', 'get', 'set', 'add', 'way', 'thing',
 ]);
 const BENGALI_CORE_TRIGGERS: Record<string, string[]> = {
-  'frontend-design': ['ওয়েবসাইট', 'ওয়েবসাইট', 'ল্যান্ডিং পেজ', 'ডিজাইন', 'হোমপেজ', 'পোর্টফোলিও', 'landing page', 'homepage'],
-  'frontend-developer': ['ওয়েবসাইট বানাও', 'সাইট বানাও', 'ওয়েব অ্যাপ', 'রিঅ্যাক্ট'],
-  'bd-shop-frontend': ['দোকান', 'শপ', 'ই-কমার্স', 'পণ্য', 'অর্ডার'],
+  'frontend-design': ['ওয়েবসাইট', 'ল্যান্ডিং পেজ', 'ডিজাইন', 'হোমপেজ', 'পোর্টফোলিও', 'landing page', 'homepage', 'website', 'portfolio website'],
+  'frontend-developer': ['ওয়েবসাইট বানাও', 'সাইট বানাও', 'সাইট', 'ওয়েব অ্যাপ', 'রিঅ্যাক্ট', 'react app'],
+  'bd-shop-frontend': ['দোকান', 'শপ', 'ই-কমার্স', 'পণ্য', 'অর্ডার', 'my shop', 'shop website', 'online shop'],
   'motion-brew-components': ['অ্যানিমেশন', 'এনিমেশন', 'মোশন', 'animation', 'animated'],
   'applet-seo': ['এসইও', 'গুগলে আসবে'],
-  'image-generation': ['ছবি বানাও', 'ছবি তৈরি', 'ব্যানার'],
+  'image-generation': ['ছবি বানাও', 'ছবি তৈরি', 'ব্যানার', 'image generation', 'generate image'],
   'bd-business-frontend': ['বুকিং', 'সেলুন', 'ব্যবসা', 'booking'],
   'bd-blog-frontend': ['ব্লগ', 'blog'],
+  // C21-M3: Bengali + plain-English domain vocabulary for the top
+  // build intents (only 9/670 skills had any Bengali trigger).
+  'auth-integration-engineer': ['লগইন', 'লগইন সিস্টেম', 'সাইন ইন', 'login page', 'login system'],
+  'database-design': ['ডাটাবেস', 'ডেটাবেস'],
+  'payment-integration': ['পেমেন্ট', 'বিকাশ', 'bkash', 'নগদ পেমেন্ট'],
+  'deployment-engineer': ['ডিপ্লয়', 'deploy my app', 'deploy to railway', 'deploy this'],
+  'systematic-debugging': ['বাগ ফিক্স', 'কোড ঠিক', 'ডিবাগ', 'fix the bug'],
+  'testing': ['টেস্ট লিখো', 'টেস্ট লেখো'],
+  'shadcn-admin-dashboard': ['অ্যাডমিন প্যানেল', 'admin panel'],
+  'agent-messaging': ['হোয়াটসঅ্যাপ বট', 'whatsapp bot', 'chatbot for whatsapp', 'চ্যাটবট'],
+  'mobile-app-developer': ['মোবাইল অ্যাপ', 'mobile app'],
+  'python-pro': ['python script', 'পাইথন স্ক্রিপ্ট'],
+  'email-sequence': ['email marketing', 'ইমেইল মার্কেটিং'],
 };
+// C21-M3: bare core nouns over-fire on non-build chat ("আমার দোকানের
+// হিসাব", "অর্ডার ট্র্যাক করো") — on chat turns they score weakly.
+const BARE_NOUN_CORE_TRIGGERS = new Set(['দোকান', 'শপ', 'পণ্য', 'অর্ডার', 'ব্যবসা', 'ব্লগ', 'blog']);
 for (const skill of CODING_SKILLS_REGISTRY) {
   skill.triggers = [...new Set(skill.triggers.map((t) => t.trim()).filter(Boolean))]
     .filter((t) => t.includes(' ') || t.includes('-') || !GENERIC_TRIGGERS.has(t.toLowerCase()));
@@ -8101,9 +8117,16 @@ function matchesWordBoundaryLower(lowerText: string, n: string): boolean {
     // only 'og: ' and never 'og:title' / 'better-colors'. Only
     // word-char edges need the boundary check.
     const startsWord = /[\p{L}\p{N}]/u.test(n[0]);
-    const endsWord = /[\p{L}\p{N}]/u.test(n[n.length - 1]);
-    const prefix = startsWord ? `(^|[^\\p{L}\\p{N}])` : '';
-    const suffix = endsWord ? `([^\\p{L}\\p{N}]|$)` : '';
+    const endsWord = /[\p{L}\p{N}\p{M}]/u.test(n[n.length - 1]);
+    const prefix = startsWord ? `(^|[^\\p{L}\\p{N}\\p{M}])` : '';
+    // C21-M1: Bengali definite/plural/case suffixes (টা/গুলো/এর/তে…)
+    // attach directly to the noun — allow one after a Bengali needle
+    // before the boundary, and treat vowel signs (\p{M}) as
+    // word-internal so ের-matching is deliberate, not accidental.
+    const bengaliSuffix = /[\u0980-\u09ff]/.test(n)
+      ? '(?:গুলো|গুলি|থেকে|টা|টি|দের|এর|তে|ের|য়|ে)?'
+      : '';
+    const suffix = endsWord ? `${bengaliSuffix}([^\\p{L}\\p{N}\\p{M}]|$)` : '';
     re = new RegExp(`${prefix}${escapeRegExp(n)}${suffix}`, 'u');
     if (wordBoundaryRegexCache.size > 4096) wordBoundaryRegexCache.clear();
     wordBoundaryRegexCache.set(n, re);
@@ -8203,7 +8226,7 @@ export const BUILD_FIX_ONLY_SKILLS = new Set<string>([
  * matchSkillsForPrompt). Kept to exactly the words whose bare
  * single-word triggers this slice drops, so no other skill's
  * name-part matching changes. */
-const GENERIC_NAME_PARTS = new Set(['research', 'spec', 'constraint', 'agent', 'design', 'expert', 'developer', 'development', 'management', 'system', 'tool', 'tools', 'pro', 'app', 'web', 'code', 'data', 'test', 'testing', 'build', 'builder', 'general', 'advanced', 'modern', 'manager', 'senior', 'engineer', 'make', 'ship', 'audit', 'review', 'security', 'performance', 'architecture', 'optimize', 'python', 'railway', 'write']);
+const GENERIC_NAME_PARTS = new Set(['clean', 'actions', 'motion', 'generation', 'templates', 'template', 'editing', 'portfolio', 'dashboard', 'inventory', 'research', 'spec', 'constraint', 'agent', 'design', 'expert', 'developer', 'development', 'management', 'system', 'tool', 'tools', 'pro', 'app', 'web', 'code', 'data', 'test', 'testing', 'build', 'builder', 'general', 'advanced', 'modern', 'manager', 'senior', 'engineer', 'make', 'ship', 'audit', 'review', 'security', 'performance', 'architecture', 'optimize', 'python', 'railway', 'write']);
 
 // Pass2 B21-M1: a single-word trigger shared by many skills is not a
 // signal ('optimize' x23, 'architecture' x18, 'railway' x13...).
@@ -8215,7 +8238,7 @@ for (const skill of CODING_SKILLS_REGISTRY) {
     TRIGGER_FREQUENCY.set(t, (TRIGGER_FREQUENCY.get(t) ?? 0) + 1);
   }
 }
-const COMMON_TRIGGER_FREQ = 5;
+const COMMON_TRIGGER_FREQ = 3; // C21-M2: >=4 skills sharing a single word = weak
 
 /** B14-M6: normalized match index, built once at load — lowercased
  * triggers with first word + word count + strong/core flags, and
@@ -8269,6 +8292,7 @@ export function matchSkillsForPrompt(
     }
     let score = 0;
     let strong = false;
+    let phraseOrCore = false;
     for (const { t, firstWord, words, strong: triggerStrong, core } of triggers) {
       if (text.includes(firstWord) && matchesWordBoundaryLower(text, t)) {
         // R2-P3-S15-M1: score match specificity, not just presence.
@@ -8281,19 +8305,26 @@ export function matchSkillsForPrompt(
         // top-3 preload (9 of 47 gated trigger phrases). Each extra
         // word in the matched trigger adds +2, so an exact phrase
         // outscores any single-word trigger + name-part combination.
-        const commonSingle = words === 1 && (TRIGGER_FREQUENCY.get(t) ?? 0) > COMMON_TRIGGER_FREQ
-          && !core;
+        const bareNounChat = core && !allowBuildFixSkills && BARE_NOUN_CORE_TRIGGERS.has(t);
+        const commonSingle = (words === 1 && (TRIGGER_FREQUENCY.get(t) ?? 0) > COMMON_TRIGGER_FREQ
+          && !core) || bareNounChat;
         if (commonSingle) {
           score += 1;
           continue;
         }
         if (triggerStrong) { strong = true; score += 1; }
+        if (words > 1 || core || BUILD_FIX_ONLY_SKILLS.has(skill.name)) phraseOrCore = true;
         // Core build skills' curated triggers outrank vendored duplicates.
         if (core) score += 4;
         score += (t.length >= 6 ? 2 : 1) + 2 * (words - 1);
       }
     }
-    if (text.includes(name) && matchesWordBoundaryLower(text, name)) { score += 3; strong = true; }
+    if (text.includes(name) && matchesWordBoundaryLower(text, name)) {
+      // A skill whose whole name is an everyday word ('templates')
+      // is not a strong signal on that word alone.
+      if (GENERIC_NAME_PARTS.has(name)) score += 1;
+      else { score += 3; strong = true; phraseOrCore = true; }
+    }
     for (const part of nameParts) {
       // R2-P1-S15-L4 (second half): dropping the bare-word triggers
       // alone does not stop the over-fire — the hyphen-split name
@@ -8307,8 +8338,10 @@ export function matchSkillsForPrompt(
       // constraints') still fire.
       if (part.length >= 4 && !GENERIC_NAME_PARTS.has(part) && text.includes(part) && matchesWordBoundaryLower(text, part)) score += 1;
     }
-    return { skill, score, strong };
-  }).filter(({ score, strong }) => score >= 4 || (strong && score >= 2));
+    return { skill, score, strong, phraseOrCore };
+  // C21-M2: a single-word-only match needs the full score>=4 bar;
+  // the strong&&score>=2 shortcut is for phrase/core/name matches.
+  }).filter(({ score, strong, phraseOrCore }) => score >= 4 || (strong && phraseOrCore && score >= 2));
   scored.sort((a, b) => b.score - a.score || a.skill.name.localeCompare(b.skill.name));
   return scored.slice(0, maxSkills).map(({ skill }) => skill);
 }

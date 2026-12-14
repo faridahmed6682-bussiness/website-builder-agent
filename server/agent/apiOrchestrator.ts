@@ -229,12 +229,14 @@ interface StatusError extends Error {
 // variant was the trap behind the unscrubbed SSE error sites.
 // Diagnostic words survive scrubbing, so classifiers reading the
 // result (429/quota/network) are unaffected.
-function errMsgText(err: unknown, fallback = ''): string {
+function errMsgText(err: unknown, fallback = '', literalSecrets?: readonly (string | null | undefined)[]): string {
   const raw = err instanceof Error ? (err.message || fallback)
     : isRecord(err) && typeof err.message === 'string' ? (err.message || fallback)
     : typeof err === 'string' ? (err || fallback)
     : fallback;
-  return scrubKeyMaterial(raw);
+  // C23-L4: callers with the in-use key in scope pass it so a bare
+  // echo of a custom/opaque lane key is scrubbed too.
+  return scrubKeyMaterial(raw, literalSecrets);
 }
 
 function errStatusNum(err: unknown): number | undefined {
@@ -1299,8 +1301,8 @@ export function startDetachedChatTurn(req: OrchestratedChatRequest, hooks?: { on
             settle('cancelled');
             return;
           }
-          persistQueuedCheckpoint('exhausted', 'Server busy: too many concurrent turns. Try again shortly.');
-          throw new Error('Server busy: too many concurrent turns. Try again shortly.');
+          persistQueuedCheckpoint('exhausted', 'সার্ভার ব্যস্ত: একসঙ্গে অনেক কাজ চলছে, একটু পরে আবার চেষ্টা করুন। — Server busy: too many concurrent turns.');
+          throw new Error('সার্ভার ব্যস্ত: একসঙ্গে অনেক কাজ চলছে, একটু পরে আবার চেষ্টা করুন। — Server busy: too many concurrent turns.');
         }
         slotHeld = true;
         // B04-H2: a watchdog-settled job must never start executing.
@@ -1399,8 +1401,8 @@ export function startDetachedChatTurn(req: OrchestratedChatRequest, hooks?: { on
       // B04-H3: bounded queue — excess settles honestly as busy
       // instead of retaining unbounded requests. C04-M1: owner entries
       // are capped at 10 of 16 so a visitor lane always remains.
-      persistQueuedCheckpoint('exhausted', 'Server busy: too many queued turns. Please try again shortly.');
-      settle('error', 'Server busy: too many queued turns. Please try again shortly.');
+      persistQueuedCheckpoint('exhausted', 'সার্ভার ব্যস্ত: অনেক কাজ অপেক্ষায় আছে, একটু পরে আবার চেষ্টা করুন। — Server busy: too many queued turns.');
+      settle('error', 'সার্ভার ব্যস্ত: অনেক কাজ অপেক্ষায় আছে, একটু পরে আবার চেষ্টা করুন। — Server busy: too many queued turns.');
     } else {
       job.queued = true;
       const owner = isOwnerKey(ownerKey);
@@ -1419,7 +1421,7 @@ export function startDetachedChatTurn(req: OrchestratedChatRequest, hooks?: { on
       };
       entry.timer = setTimeout(() => {
         settleQueuedDetachedTurns((e) => e === entry, 'error',
-          'Server busy: this turn waited too long in the queue and was not started. Please try again.');
+          'সার্ভার ব্যস্ত: এই কাজটি অনেকক্ষণ অপেক্ষা করেছে, আবার চেষ্টা করুন। — Server busy: queue wait too long.');
       }, DETACHED_QUEUE_MAX_WAIT_MS);
       entry.timer.unref?.();
       // Owner lane: ahead of every queued non-owner turn (B28-M5).
@@ -3996,7 +3998,7 @@ function mapToolToActionStep(toolName: string, args: unknown, projectDir?: strin
 // ANY-SITE BROWSER WORK (2026-11-29) — vision-in-the-loop driving.
 // After a driving action in a browser-work turn the model is shown what the
 // page looks like NOW (a short live-view description attached to the tool
-// result), so it decides its next action from the visible page — Muse-like
+// result), so it decides its next action from the visible page — live-browser
 // driving instead of acting blind. Bounds: the per-task budget in
 // browserTaskBudget.ts (40 browser actions / 10 minutes per browser-work
 // task — the old flat 12-action turn cap is gone, Phase 5) and 12 live
@@ -5550,8 +5552,9 @@ export function createInTurnReadCache(sessionId?: string) {
   // fingerprints identically.
   const canonicalArgs = (toolName: string, args: unknown): unknown => {
     if (toolName !== 'read_skill' || !isRecord(args)) return args;
-    const name = String(args.SkillName || args.skillName || args.skill || args.name || '').trim();
-    const offset = Number(args.SkillOffset ?? args.skillOffset ?? args.offset) || 0;
+    const name = String(args.SkillName || args.skillName || args.skill || args.name || '').trim().toLowerCase();
+    const rawOffset = Number(args.SkillOffset ?? args.skillOffset ?? args.offset) || 0;
+    const offset = Number.isFinite(rawOffset) ? Math.trunc(rawOffset) : rawOffset;
     return { SkillName: name, SkillOffset: offset };
   };
   const skillNameOf = (args: unknown): string =>
@@ -5578,6 +5581,10 @@ export function createInTurnReadCache(sessionId?: string) {
       if (toolName === 'read_skill') {
         const sName = skillNameOf(args);
         if (!sName || sName.toLowerCase() === 'list') return;
+        // C21-M5: never cache a STOP stub / empty page — the retry it
+        // instructs must actually re-read, not hit a false "already
+        // loaded" summary.
+        if (!isRealPlanResult('read_skill', toolResult)) return;
         const fp = toolCallFingerprint({ name: toolName, args: canonicalArgs(toolName, args) });
         cache.set(fp, {
           seq,
@@ -5658,6 +5665,8 @@ export function isRealPlanResult(toolName: string, toolResult: Record<string, un
     if (toolResult.fullTextIncluded === false
       && /server\/agent\/skills\//.test(instructions)) return false;
     if (instructions.startsWith('STOP —')) return false;
+    // C21-M4: an empty/overflow page (pageChars 0) is not a read.
+    if (typeof toolResult.pageChars === 'number' && toolResult.pageChars <= 0) return false;
     return true;
   }
   if (toolName === 'plan') {
@@ -11744,7 +11753,7 @@ export async function handleOrchestratedChat(
       if (isTurnCancelledFor({ sessionId: req.sessionId, turnId: req.turnId, jobId: req.jobId })) {
         throw new Error('Turn cancelled before it started.');
       }
-      throw new Error('Server busy: too many concurrent turns. Try again shortly.');
+      throw new Error('সার্ভার ব্যস্ত: একসঙ্গে অনেক কাজ চলছে, একটু পরে আবার চেষ্টা করুন। — Server busy: too many concurrent turns.');
     }
     try {
       return await handleOrchestratedChatInner(req, res);
@@ -12095,7 +12104,7 @@ async function handleOrchestratedChatInner(
     && !ownerMatches(priorCheckpointAtEntry.ownerKey, turnOwnerKey)) {
     stopFreeHeartbeat();
     releaseImportUse?.();
-    throw new Error('This chat belongs to another browser or account — sign in with that account or start a new chat.');
+    throw new Error('এই চ্যাটটি অন্য ব্রাউজার বা অ্যাকাউন্টের — সেই অ্যাকাউন্ট দিয়ে সাইন ইন করুন, অথবা নতুন চ্যাট শুরু করুন। — This chat belongs to another browser or account.');
   }
 
   // C04-H2/C04-M6: a quarantined session's zombie may still write —
@@ -12399,7 +12408,7 @@ async function handleOrchestratedChatInner(
       // here — inside the repo-work error path — never silently.
       if (explicitRepoWorkError) throw explicitRepoWorkError;
       if (repoWorkPullUrl && !repoWorkParsed) {
-        throw new Error('Repo-work cannot start from a pull-request URL yet — give the repo (owner/repo) plus an issue number or task instead, and the change will open as a new draft PR.');
+        throw new Error('Pull-request লিংক থেকে repo-র কাজ শুরু করা যায় না — repo (owner/repo) আর issue নম্বর বা কাজের বিবরণ দিন, পরিবর্তনটি নতুন draft PR হিসেবে খুলবে। — Repo-work cannot start from a pull-request URL.');
       }
       // Gate 1 — owner-only (isOwnerKey on the turn's owner key).
       if (!isOwnerKey(turnOwnerKey)) {
@@ -12408,14 +12417,14 @@ async function handleOrchestratedChatInner(
       // Gate 2 — allow-list, via the SAME read path the MCP call-time
       // gate uses. No uid / empty list / unlisted repo fails CLOSED.
       if (!targetRepo) {
-        throw new Error('Repo-work needs a repo (owner/repo) — none could be read from this turn.');
+        throw new Error('Repo-র কাজের জন্য repo (owner/repo) দরকার — এই বার্তা থেকে পড়া যায়নি। — Repo-work needs a repo.');
       }
       const allowedRepos = await resolveGitHubAllowedRepos(turnGoogleSub ?? null).catch(() => [] as string[]);
       if (!allowedRepos.includes(targetRepo.toLowerCase())) {
-        throw new Error(`Repo-work refused: ${targetRepo} is not in the GitHub allow-list. Add it in Keys → MCP Servers (GitHub) or GITHUB_MCP_ALLOWED_REPOS.`);
+        throw new Error(`Repo-র কাজ বন্ধ: ${targetRepo} GitHub allow-list-এ নেই। Keys → MCP Servers (GitHub)-এ যোগ করুন। — Repo-work refused: not in the GitHub allow-list.`);
       }
       if (!targetTask) {
-        throw new Error('Repo-work needs a task description or an issue number — none could be read from this turn.');
+        throw new Error('Repo-র কাজের জন্য কাজের বিবরণ বা issue নম্বর দরকার। — Repo-work needs a task or issue number.');
       }
       // Gate 3 — the push branch is never main/master (derive +
       // guard at the call site, before any work starts). On a resume
@@ -12423,7 +12432,7 @@ async function handleOrchestratedChatInner(
       // deterministic, so a fresh derive would match it anyway).
       const repoWorkBranch = resumeState?.branch ?? deriveRepoWorkBranch(targetRepo, targetIssue, targetTask);
       if (isProtectedBranch(repoWorkBranch)) {
-        throw new Error(`Repo-work refused: derived branch "${repoWorkBranch}" is protected.`);
+        throw new Error(`Repo-র কাজ বন্ধ: "${repoWorkBranch}" branch-টি সুরক্ষিত। — Repo-work refused: protected branch.`);
       }
       // The publish module is built in parallel (R2) — load it BEFORE
       // any work starts, and fail LOUDLY if it is missing, so the turn
@@ -12439,15 +12448,15 @@ async function handleOrchestratedChatInner(
         && (resumeState.phase === 'pr-opened' || resumeState.phase === 'pushed'));
       if (needsPublish) {
         if (!turnGoogleSub) {
-          throw new Error('Repo-work refused: sign in with Google first — publishing needs your verified identity for the GitHub MCP tools.');
+          throw new Error('Repo-র কাজ বন্ধ: আগে Google দিয়ে সাইন ইন করুন — প্রকাশের জন্য যাচাই করা পরিচয় দরকার। — Repo-work refused: sign in with Google first.');
         }
         const publishUid = await googleUidForPairing(req.pairingId ?? null).catch(() => null);
         if (publishUid !== turnGoogleSub) {
-          throw new Error('Repo-work refused: the saved sign-in in this browser Google sign-in does not match the turn identity — sign in again in this browser, then re-send the request. (Checked before any work, so nothing was cloned or changed.)');
+          throw new Error('Repo-র কাজ বন্ধ: এই ব্রাউজারের সাইন ইন মিলছে না — আবার সাইন ইন করে অনুরোধটি পাঠান। — Repo-work refused: sign-in mismatch.');
         }
         const mcpEnabled = await isMcpServerEnabledForUser(turnGoogleSub, GITHUB_MCP_DEF).catch(() => false);
         if (!mcpEnabled) {
-          throw new Error('Repo-work refused: GitHub MCP is disabled for your account — enable it in Keys → MCP Servers (GitHub), then re-send the request.');
+          throw new Error('Repo-র কাজ বন্ধ: আপনার অ্যাকাউন্টে GitHub MCP বন্ধ আছে — Keys → MCP Servers (GitHub) থেকে চালু করুন। — Repo-work refused: GitHub MCP disabled.');
         }
         const mcpToken = await resolveGitHubMcpToken(req.pairingId ?? null).catch(() => null);
         if (!mcpToken) {
@@ -13057,7 +13066,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
   // image"). Direct commands already returned above, so they never pay
   // for vision either. A failure here still falls back to the user's text.
   if (imageMode) {
-    lastMessage += '\n\n[IMAGE MODE: the user asked for an image. You MUST call generate_image (or generate_image_pollinations on a free turn / when generate_image is unavailable) with a detailed prompt based on their description, then show the result. Do not reply with text only.]';
+    lastMessage += '\n\n[IMAGE MODE: the user asked for an image. You MUST call generate_image_pollinations (free, labelled Pollinations — the default for everyone) or generate_image only if it is in your tool list (owner shared backend), with a detailed prompt based on their description, then show the result. Do not reply with text only.]';
   }
   if (req.imageDroppedReason) {
     sendEvent({ type: 'action', action: `🖼️ আপনার পাঠানো ছবিটা পড়া যায়নি (${req.imageDroppedReason}) — ছবিটা ছাড়াই লেখা দিয়ে কাজ হবে। ছোট JPG/PNG ছবি আবার পাঠাতে পারেন।` });
@@ -13396,6 +13405,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
     history = prepareGeminiHistoryAndLastMessage(messagesForModel).history;
   }
 
+  let preloadedSkillNames: string[] = [];
   // Skill trigger matching (deterministic, from the registry `triggers` field).
   if (!browserWork) {
     const preferredBuildStack = diskStack ?? (isBuildTurn ? detectPreferredBuildStack(initialLastMessage) : undefined);
@@ -13418,6 +13428,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
     // separate routing question.)
     const isBuildOrFixTurn = isBuildTurn || /\b(fix|debug|repair|diagnos\w*|error|bug|failing|broken|tests?|tdd|refactor|implement|deploy|rollout|ship|launch|rollback|staged|checklist|constraints?|quality|standards?|incremental\w*|repro|go\s+live|root\s+cause|stack\s+trace|tracer\s+bullet|integration\s+branch|task\s+graph|shipping\s+junk|small\s+increments|one\s+slice\s+at\s+a\s+time|(?:thin|vertical|small)\s+slices?)\b|ফিক্স|ডিবাগ|ঠিক/i.test(initialLastMessage);
     const matchedSkills = matchSkillsForPrompt(initialLastMessage, 3, { isBuildOrFix: isBuildOrFixTurn });
+    preloadedSkillNames = matchedSkills.map((s) => s.name);
     if (preferredBuildStack === 'react' && !matchedSkills.some((s) => s.name === 'frontend-developer')) {
       const feDevSkill = getSkillByName('frontend-developer');
       if (feDevSkill) {
@@ -13427,13 +13438,22 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
     if (matchedSkills.length > 0) {
       // Pass1 A21-H1: preload the real (budgeted) skill text, not the
       // ~600-char stub that itself says "read the file first".
-      // B21-M3: total preload budget across skills, not per skill.
-      const perSkill = Math.max(2500, Math.floor(14_000 / matchedSkills.length));
+      // C21-M6: the 14k budget covers the JOINED preload — heading,
+      // fence, tail and inline text included; the stub is dropped
+      // when full text is inlined (it only repeats the pointer).
+      const share = Math.floor(14_000 / matchedSkills.length);
       const preloaded = await Promise.all(matchedSkills.map(async (sk) => {
-        const full = await inlineSkillFullText(sk, { maxChars: perSkill }).catch(() => sk);
-        return `### ${sk.name}\n${full.instructions}`;
+        const full = await inlineSkillFullText(sk, { maxChars: Math.max(1000, share - 700) }).catch(() => sk);
+        let body = full.instructions;
+        if ('fullTextIncluded' in full && full.fullTextIncluded && body.startsWith(sk.instructions)) {
+          body = body.slice(sk.instructions.length).replace(/^\s+/, '');
+        }
+        const entry = `### ${sk.name}\n${body}`;
+        return entry.length > share
+          ? `${entry.slice(0, share)}\n[Preload truncated to budget — read_skill('${sk.name}') for the full text.]`
+          : entry;
       }));
-      systemOptions.matchedSkills = preloaded.join('\n\n');
+      systemOptions.matchedSkills = preloaded.join('\n\n').slice(0, 14_000);
       sendEvent({
         type: "action",
         action: `📚 Skills loaded: ${matchedSkills.map(s => s.name).join(', ')}`
@@ -13656,7 +13676,11 @@ When modifying or adding features to the current session app, FIRST inspect the 
       // B04-M1: plan/skills/compile state is same-turn state — a fresh
       // follow-up must not skip PLAN-FIRST or inherit a stale verdict.
       turnCheckpoint.planCompleted = req.resumeFromRestart ? Boolean(savedCp.planCompleted) : false;
-      turnCheckpoint.skillsRead = req.resumeFromRestart ? [...(savedCp.skillsRead ?? [])] : [];
+      // C21-M6: preloaded frontend-design/developer already count as
+      // read — no duplicate 16k read_skill to satisfy the gate.
+      turnCheckpoint.skillsRead = req.resumeFromRestart
+        ? [...(savedCp.skillsRead ?? [])]
+        : preloadedSkillNames.filter((n) => n === 'frontend-design' || n === 'frontend-developer');
       // A04-M3: a fresh follow-up turn (not a restart resume of the
       // same turn) gets fresh repair/review/verify budgets — restoring
       // spent repairRounds/reviewed/verificationDone denied repairs
@@ -14201,7 +14225,7 @@ When modifying or adding features to the current session app, FIRST inspect the 
               }
               if (isEscalateToOpenRouterError(mErr)) throw mErr;
               geminiChainErr = mErr;
-              const mMsg = errMsgText(mErr);
+              const mMsg = errMsgText(mErr, '', [cleanGeminiKey]);
               const mStatus = errStatusNum(mErr);
               if (!triedVertexExpress && cleanGeminiKey.startsWith('AQ.') && /ACCESS_TOKEN_TYPE_UNSUPPORTED|API key not valid/i.test(mMsg)) {
                 triedVertexExpress = true;
@@ -14537,7 +14561,7 @@ When modifying or adding features to the current session app, FIRST inspect the 
           emitActionStep(sendEvent, 'command', `Stopped (${key.name})`, 'Cancelled by user', { id: keyStepId, status: 'done' });
           break;
         }
-        const errMsg = errMsgText(err, 'Unknown error');
+        const errMsg = errMsgText(err, 'Unknown error', [key.apiKey]);
         const errStatus = errStatusNum(err);
         const errCode = errCodeVal(err);
         lastFailureMessage = errMsg;

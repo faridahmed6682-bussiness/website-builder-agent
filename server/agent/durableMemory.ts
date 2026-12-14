@@ -680,7 +680,7 @@ function toIdentityDoc(data: Record<string, unknown>, uid: string): IdentityDoc 
         .filter((f) => Boolean(f) && typeof f === 'object' && typeof f.text === 'string')
         .map((f) => ({
           id: typeof f.id === 'string' ? f.id : factIdForText(String(f.text)),
-          text: String(f.text),
+          text: scrubKeyMaterial(String(f.text)),
           createdAtMs: num(f.createdAtMs),
           updatedAtMs: num(f.updatedAtMs),
         }))
@@ -697,11 +697,11 @@ function toIdentityDoc(data: Record<string, unknown>, uid: string): IdentityDoc 
         }))
     : [];
   return {
-    assistantName: str(data.assistantName),
-    personality: str(data.personality),
-    identityText: str(data.identityText),
-    characterText: str(data.characterText),
-    memoryText: str(data.memoryText),
+    assistantName: scrubKeyMaterial(str(data.assistantName)),
+    personality: scrubKeyMaterial(str(data.personality)),
+    identityText: scrubKeyMaterial(str(data.identityText)),
+    characterText: scrubKeyMaterial(str(data.characterText)),
+    memoryText: scrubKeyMaterial(str(data.memoryText)),
     userFacts: facts,
     summaries,
     updatedAtMs: num(data.updatedAtMs),

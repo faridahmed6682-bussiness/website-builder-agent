@@ -468,7 +468,7 @@ async function consumeTurnSseResponse(
       case 'image':
         if (typeof event.imageUrl === 'string') {
           latestImageUrl = event.imageUrl;
-          if (!imageUrls.includes(event.imageUrl) && imageUrls.length < 12) imageUrls.push(event.imageUrl);
+          if (!imageUrls.includes(event.imageUrl)) { imageUrls.push(event.imageUrl); if (imageUrls.length > 12) imageUrls.splice(0, imageUrls.length - 12); }
         }
         callbacks.onUpdateText(accumulatedText, latestImageUrl, [...imageUrls]);
         break;
@@ -747,12 +747,20 @@ async function consumeTurnSseResponse(
       const settled = snapshot.status !== 'running';
       // Adopt final text/preview only from a settled snapshot; a
       // still-running (stale) snapshot must not regress the text.
+      // C16-L2: merge snapshot images whenever settled (not only when
+      // text changed), capped at the same 12 as the server.
+      let imagesChanged = false;
+      if (settled) {
+        for (const u of snapshot.imageUrls ?? []) {
+          if (!imageUrls.includes(u)) { imageUrls.push(u); imagesChanged = true; }
+        }
+        if (imageUrls.length > 12) imageUrls.splice(0, imageUrls.length - 12);
+      }
       if (settled && snapshot.committedText && snapshot.committedText !== accumulatedText) {
         accumulatedText = snapshot.committedText;
-        for (const u of snapshot.imageUrls ?? []) if (!imageUrls.includes(u) && imageUrls.length < 12) imageUrls.push(u);
         callbacks.onUpdateText(accumulatedText, snapshot.latestImageUrl ?? latestImageUrl, [...imageUrls]);
-      } else if (settled && snapshot.latestImageUrl && snapshot.latestImageUrl !== latestImageUrl) {
-        latestImageUrl = snapshot.latestImageUrl;
+      } else if (settled && ((snapshot.latestImageUrl && snapshot.latestImageUrl !== latestImageUrl) || imagesChanged)) {
+        latestImageUrl = snapshot.latestImageUrl ?? latestImageUrl;
         callbacks.onUpdateText(accumulatedText, latestImageUrl, [...imageUrls]);
       }
       // Pass3 C12-M4: steps/files/key are settled-gated like

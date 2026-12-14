@@ -2170,6 +2170,10 @@ export function emitTurnEvent(turn: ActiveTurn, data: Record<string, unknown>): 
     case 'image':
       if (typeof data.imageUrl === 'string') {
         rec.latestImageUrl = scrubKeyMaterial(data.imageUrl).slice(0, MAX_URL_CHARS);
+        // C16-L2: cap is 12 on BOTH sides; truncation is noted, not silent.
+        if ((rec.imageUrls ?? []).length >= 12 && !rec.imageUrls?.includes(rec.latestImageUrl)) {
+          rec.activityLogs.push('নোট: চ্যাটে সর্বশেষ ১২টি ছবি রাখা হয়েছে — আগের ছবিগুলো প্রজেক্টের generated/ ফোল্ডারে আছে। (Only the latest 12 images are kept in chat.)');
+        }
         rec.imageUrls = [...(rec.imageUrls ?? []), rec.latestImageUrl].slice(-12);
       }
       break;
@@ -2319,6 +2323,8 @@ export function emitTurnEvent(turn: ActiveTurn, data: Record<string, unknown>): 
       break;
   }
 
+  // C23-M3: scrub ONCE per emit, not once per subscriber.
+  const scrubbedData = scrubDeep(data);
   for (const sub of [...turn.subscribers]) {
     if (sub.closed) {
       turn.subscribers.delete(sub);
@@ -2327,7 +2333,7 @@ export function emitTurnEvent(turn: ActiveTurn, data: Record<string, unknown>): 
     // RAM S09: per-subscriber bounded queue — a backpressured
     // subscriber queues/coalesces instead of growing the socket
     // buffer; a dead one is detached by its cleanup (onDead).
-    if (!enqueueSseEvent(sub, scrubDeep(data))) {
+    if (!enqueueSseEvent(sub, scrubbedData)) {
       turn.subscribers.delete(sub);
     }
   }

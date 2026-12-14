@@ -47,8 +47,17 @@ import path from 'node:path';
 const BOOTSTRAPPED_ENV = 'NEXUS_WORKER_BOOTSTRAPPED';
 const SECRET_FD = 3;
 
+// C23-L1: supervisor logs are unpatched (bare entry) — scrub the
+// message templates manually: flatten CR/LF and strip the shared
+// secret value if it ever appears in an error string.
+function scrubSupervisorLog(message: string): string {
+  let out = String(message).replace(/[\r\n]+/g, ' | ');
+  const secretValue = process.env.WORKER_SHARED_SECRET;
+  if (secretValue && out.includes(secretValue)) out = out.split(secretValue).join('[key-redacted]');
+  return out.replace(/authorization\s*[:=]\s*\S+(?:\s+\S+)?/gi, '[key-redacted]');
+}
 function fatal(message: string): never {
-  console.error(`[worker] Fatal startup error: ${message}`);
+  console.error(`[worker] Fatal startup error: ${scrubSupervisorLog(message)}`);
   process.exit(1);
 }
 
@@ -104,7 +113,7 @@ for (const signal of ['SIGTERM', 'SIGINT'] as const) {
   process.on(signal, () => {
     child.kill(signal);
     killTimer ??= setTimeout(() => {
-      console.error('[worker] child did not exit within 10s of shutdown signal — SIGKILL');
+      console.error(scrubSupervisorLog('[worker] child did not exit within 10s of shutdown signal — SIGKILL'));
       child.kill('SIGKILL');
     }, 10_000);
   });
