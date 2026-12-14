@@ -52,7 +52,7 @@ import type { Express, Request, Response } from 'express';
 import { scrubKeyMaterial } from '../agent/keyScrub.ts';
 import type { Firestore } from 'firebase-admin/firestore';
 import { resolvePairingId } from '../auth.ts';
-import { getGoogleIdentity } from '../agent/googleSignIn.ts';
+import { getGoogleIdentity, verifyFirebaseIdToken, roleForEmail } from '../agent/googleSignIn.ts';
 import { getGitHubConnection } from '../agent/githubAuth.ts';
 import { getFirestoreDb } from '../agent/durableMemory.ts';
 import { encryptSecretString, decryptSecretString } from '../agent/userKeyPools.ts';
@@ -723,6 +723,25 @@ async function actingIdentity(req: Request): Promise<ActingIdentity | null> {
     identity = await getGoogleIdentity(pairingId);
   } catch {
     return null;
+  }
+  // Pass3 C01-L8: a presented Bearer is the caller's claimed
+  // identity — if it does not verify, or verifies as a DIFFERENT
+  // uid than the pairing slot, never silently act as the slot.
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string' && /^Bearer\s+/i.test(authHeader)) {
+    try {
+      const profile = await verifyFirebaseIdToken(authHeader.replace(/^Bearer\s+/i, '').trim());
+      if (identity && identity.uid !== profile.uid) return null;
+      if (!identity) {
+        return {
+          uid: profile.uid,
+          email: profile.email,
+          isOwner: roleForEmail(profile.email, profile.email_verified) === 'admin',
+        };
+      }
+    } catch {
+      return null;
+    }
   }
   if (!identity) return null;
   // R2-P2-S06-H1: owner = the verified-derived role, never the

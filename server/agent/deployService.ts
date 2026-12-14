@@ -1652,7 +1652,12 @@ export function startDeploy(opts: {
     .filter((j) => deployJobBlocksRetry(j) && (j.pairingId ?? null) === (opts.pairingId ?? null)).length;
   const overPairingCap = !validationError
     && opts.pairingId != null && !isOwnerPairing(opts.pairingId) && pairingActive >= 5;
-  const overActiveCap = !validationError && (activeCount >= MAX_ACTIVE_DEPLOYS || overPairingCap);
+  // Pass3 C28-M6: owner reserve — non-owner deploys cap 5 below
+  // the global active cap.
+  const activeCap = (opts.pairingId == null || isOwnerPairing(opts.pairingId))
+    ? MAX_ACTIVE_DEPLOYS
+    : MAX_ACTIVE_DEPLOYS - 5;
+  const overActiveCap = !validationError && (activeCount >= activeCap || overPairingCap);
   const rejected = validationError !== null || overActiveCap;
   const job: DeployJob = {
     id: `deploy_${crypto.randomUUID().replace(/-/g, '')}`, // B09-L3

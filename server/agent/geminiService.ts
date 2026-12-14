@@ -28,6 +28,7 @@ import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, newSessionId,
 import { canonicalizePath } from "./pathSafety.ts";
 import { isSecretBasename, hasSecretDirSegment, isSecretDirName } from "./secretDenyList.ts";
 import { scrubbedChildEnv, installChildEnv, gitHardenedEnv } from "./childEnv.ts";
+import { currentTurnIdentity } from "./turnIdentity.ts";
 import { atomicWriteFile } from "./atomicFile.ts";
 // Pass1 A05-M1: child-env scrubbing lives in the leaf childEnv.ts so
 // preciseEdit/nexusTools/server.ts can use it without a cycle;
@@ -6525,9 +6526,11 @@ export async function withHeavyChildSlot<T>(
 ): Promise<T> {
   if (heavyChildActive) {
     const waitMs = opts?.queueTimeoutMs ?? HEAVY_CHILD_QUEUE_TIMEOUT_MS;
-    // Owner-shell labels (and explicit priority) jump queued
-    // non-priority waiters; the queue itself is bounded.
-    const priority = opts?.priority === true || /owner/i.test(label);
+    // Pass3 C28-M6: priority comes from the caller's verified
+    // identity (explicit opt or the current turn's owner flag),
+    // never from a label string a visitor's project could spoof.
+    const priority = opts?.priority === true
+      || currentTurnIdentity()?.isOwnerOrAdmin === true;
     if (heavyChildWaiters.length >= MAX_HEAVY_CHILD_WAITERS && !priority) {
       throw heavyChildBusyError(label, 0);
     }

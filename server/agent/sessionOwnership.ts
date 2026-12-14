@@ -34,6 +34,7 @@
 // listen(); saves write through to both. When Firestore is
 // unconfigured the file behaviour is exactly as before.
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
@@ -490,18 +491,47 @@ export function listSessionIdsForOwner(ownerKey: string): string[] {
  * same project interleaved renames and lost files. Keyed by stem;
  * different projects never block each other. */
 const projectDirLocks = new Map<string, Promise<unknown>>();
+const projectDirLockWaiters = new Map<string, number>();
+/** Pass3 C22-L3: the lock queue was unbounded — a flood of writes to
+ * one project queued promises (and held request bodies) forever. */
+export const PROJECT_LOCK_MAX_WAITERS = 8;
+export const PROJECT_LOCK_TIMEOUT_MS = 180_000;
+export class ProjectLockBusyError extends Error {
+  constructor() { super('This project is busy with another operation — please retry in a moment.'); }
+}
+const heldProjectLocks = new AsyncLocalStorage<Set<string>>();
 export async function withProjectDirLock<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
   const key = projectDirStem(sessionId);
+  // Pass3 C01-M6: re-entrant per async context — file writes now
+  // take the lock and their snapshot/deploy helpers take it too;
+  // without this the nested call self-deadlocks until timeout.
+  const held = heldProjectLocks.getStore();
+  if (held?.has(key)) return fn();
+  const waiters = projectDirLockWaiters.get(key) ?? 0;
+  if (projectDirLocks.has(key) && waiters >= PROJECT_LOCK_MAX_WAITERS) {
+    throw new ProjectLockBusyError();
+  }
+  projectDirLockWaiters.set(key, waiters + 1);
   const prior = projectDirLocks.get(key) ?? Promise.resolve();
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   const chained = prior.then(() => gate);
   projectDirLocks.set(key, chained);
-  await prior.catch(() => undefined);
   try {
-    return await fn();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = await Promise.race([
+      prior.catch(() => undefined).then(() => false),
+      new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(true), PROJECT_LOCK_TIMEOUT_MS); timer.unref?.(); }),
+    ]).finally(() => { if (timer !== undefined) clearTimeout(timer); });
+    if (timedOut) throw new ProjectLockBusyError();
+    const nextHeld = new Set(held ?? []);
+    nextHeld.add(key);
+    return await heldProjectLocks.run(nextHeld, fn);
   } finally {
     release();
+    const remaining = (projectDirLockWaiters.get(key) ?? 1) - 1;
+    if (remaining <= 0) projectDirLockWaiters.delete(key);
+    else projectDirLockWaiters.set(key, remaining);
     if (projectDirLocks.get(key) === chained) projectDirLocks.delete(key);
   }
 }
@@ -591,8 +621,9 @@ export function pruneSessionOwners(
     && lastPruneNoEvict.maxRecords === maxRecords
     && nowMs - lastPruneNoEvict.at < 30_000
     && ids.length <= lastPruneNoEvict.size + 16
-    && exemptId === undefined
-  ) return 0;
+  ) return 0; // Pass3 C01-M9: exemptId only protects the new record
+  // from eviction; it must not disable the no-evict short-circuit on
+  // the claim path (the only path that calls prune).
   // R2-P2-S16-M4: one directory read for the whole prune, not one
   // per record (at the 5000 cap the old shape did ~5000 readdirSync
   // calls synchronously on every claim).
@@ -624,6 +655,12 @@ export function pruneSessionOwners(
     if (evicted >= excess) break;
     if (rec.id === exemptId) continue;
     if (!rec.hasData) {
+      // Pass3 C01-M9: never evict on a cached no-data verdict alone —
+      // the session may have gained data since the probe. Re-probe
+      // the selected candidates live (only the excess count).
+      const liveHasData = sessionHasStoredData(rec.id, chatStems);
+      pruneVerdictCache.set(rec.id, { hasData: liveHasData, at: nowMs });
+      if (liveHasData) continue;
       doomed.add(rec.id);
       evicted++;
     }
@@ -1003,9 +1040,14 @@ export function bindSessionUid(
   sessionId: string,
   ownerKey: string,
   uid: string,
-  opts?: { isAdmin?: boolean },
+  opts?: { isAdmin?: boolean; slotUid?: string | null },
 ): boolean {
   if (!validUid(uid)) return false;
+  // Pass3 C01-M5: a presented Bearer whose uid differs from the
+  // identity stored in the recorded owner's slot must not stamp its
+  // uid onto the chat (later adoption by the wrong account, real
+  // owner blocked). Callers pass the recorded owner's slot uid.
+  if (opts?.slotUid && opts.slotUid !== uid) return false;
   try {
     const caller = ownerKeyForPairing(ownerKey);
     const found = findOwnerRecord(sessionId);

@@ -589,7 +589,10 @@ export async function createJob(prompt: string, sessionId: string, pairingId?: s
   // there is always at least one finished entry to drop, so no queued
   // work is ever lost to the cap.
   const liveCount = jobs.filter((j) => j.status === 'queued' || j.status === 'working').length;
-  if (liveCount >= MAX_JOBS) {
+  // Pass3 C28-M6: owner reserve — non-owner jobs cap 5 below the
+  // global live cap so the owner can always queue.
+  const isOwnerJob = job.pairingId === null || isOwnerPairing(job.pairingId);
+  if (liveCount >= (isOwnerJob ? MAX_JOBS : MAX_JOBS - 5)) {
     throw new Error(JOB_QUEUE_FULL_MESSAGE);
   }
   // R2-P2-S17-L6: per-pairing live quota (see constant above).
@@ -597,7 +600,7 @@ export async function createJob(prompt: string, sessionId: string, pairingId?: s
   const pairingLive = jobs.filter(
     (j) => (j.pairingId ?? 'legacy') === pairingKey && (j.status === 'queued' || j.status === 'working'),
   ).length;
-  if (pairingLive >= MAX_LIVE_JOBS_PER_PAIRING) {
+  if (!isOwnerJob && pairingLive >= MAX_LIVE_JOBS_PER_PAIRING) {
     throw new Error(JOB_PAIRING_QUOTA_MESSAGE);
   }
   // A28-M6: uid dimension — rotating pairings under one signed-in
@@ -606,7 +609,7 @@ export async function createJob(prompt: string, sessionId: string, pairingId?: s
     const uidLive = jobs.filter(
       (j) => j.googleSub === job.googleSub && (j.status === 'queued' || j.status === 'working'),
     ).length;
-    if (uidLive >= MAX_LIVE_JOBS_PER_PAIRING) throw new Error(JOB_PAIRING_QUOTA_MESSAGE);
+    if (!isOwnerJob && uidLive >= MAX_LIVE_JOBS_PER_PAIRING) throw new Error(JOB_PAIRING_QUOTA_MESSAGE);
   }
   let trimmedFinished: Job | null = null;
   let trimmedIdx = -1;

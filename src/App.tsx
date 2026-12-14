@@ -2,6 +2,7 @@
  * Nexus AI - Intelligent Builder & Orchestrator
  */
 import React, { useState, useEffect, useRef, useCallback, lazy, Suspense, type ComponentProps } from 'react';
+import { projectDirStem } from './lib/projectStem';
 import { 
   Send, 
   Bot, 
@@ -203,7 +204,7 @@ import {
   parseProjectFiles,
   isSafeSessionId,
 } from './lib/cloudSessionSync';
-import { openPreviewInNewTab, isSafeSessionPreviewUrl } from './lib/previewOpen';
+import { openPreviewInNewTab, isSafeSessionPreviewUrl, withCacheBuster } from './lib/previewOpen';
 
 const STARTER_PROMPTS = [
   {
@@ -438,7 +439,7 @@ function safeProjectFiles(v: unknown): PersistedProjectFiles | null {
 function safeSessionPreviewPath(v: unknown, sessionId: string): string {
   return isSafeSessionPreviewUrl(v, sessionId, window.location.origin)
     ? new URL(v, window.location.origin).pathname
-    : `/projects/${sessionId}/index.html`;
+    : `/projects/${projectDirStem(sessionId)}/index.html`;
 }
 /** Checkpoint file names: plain file names only, string contents. */
 function safeCheckpointFiles(v: unknown): Record<string, string> {
@@ -1305,7 +1306,7 @@ export default function App() {
           files: latestPf?.files,
           generatedHtml: html || undefined,
         });
-        setPreviewUrl(`${window.location.origin}/projects/${latest.id}/index.html`);
+        setPreviewUrl(`${window.location.origin}/projects/${projectDirStem(latest.id)}/index.html`);
         // R2-P1-S24-M1: retry the attach — one failed fetch (Render
         // waking from sleep, transient drop) used to orphan the running
         // turn in the UI with no way back.
@@ -1332,7 +1333,7 @@ export default function App() {
     const sessHtml = safeHtml(sess.generatedHtml) || extractHtmlFromChatMessages(sessMessages) || null;
     setCurrentSessionHtml(sessHtml);
     const sessPreviewUrl = safeSessionPreviewPath(sess.previewUrl, sess.id);
-    setPreviewUrl(`${window.location.origin}${sessPreviewUrl}?t=${String(Date.now())}`);
+    setPreviewUrl(withCacheBuster(`${window.location.origin}${sessPreviewUrl}`, Date.now()));
     setPreviewKey((k) => k + 1);
     // R2-P2-S24-L2: a pulled session is not the cached build.
     setCachedBuild(null);
@@ -2041,7 +2042,7 @@ export default function App() {
       setCurrentSessionHtml(html);
     }
     const targetUrl = url.startsWith('/') ? url : `/${url}`;
-    setPreviewUrl(`${window.location.origin}${targetUrl}?t=${String(Date.now())}`);
+    setPreviewUrl(withCacheBuster(`${window.location.origin}${targetUrl}`, Date.now()));
     // Same record as handleSend's recordModifiedFile: track the preview
     // file in the modified-files list.
     const clean = targetUrl.replace(/^\/+/, '').trim();
@@ -3492,7 +3493,7 @@ export default function App() {
       currentSessionIdRef.current = sessionId;
       setCurrentSessionTitle(template.title);
     }
-    const targetPath = `projects/${sessionId}/index.html`;
+    const targetPath = `projects/${projectDirStem(sessionId)}/index.html`;
 
     const userMessage: ChatMessage = { role: 'user', parts: [{ text: `টেমপ্লেট ব্যবহার করুন: ${template.title}` }] };
     const newMessages = [...messages, userMessage];
@@ -3514,7 +3515,7 @@ export default function App() {
     const failedPaths: string[] = [];
     try {
       for (const f of templateFiles) {
-        const filePath = `projects/${sessionId}/${f.path}`;
+        const filePath = `projects/${projectDirStem(sessionId)}/${f.path}`;
         let res: Response;
         try {
           res = await fetch('/api/tools/file-write', {
@@ -3547,7 +3548,7 @@ export default function App() {
     } catch (err) {
       console.warn('Template file-write unreachable, using local preview:', err);
       for (const f of templateFiles) {
-        if (!writtenPaths.includes(`projects/${sessionId}/${f.path}`) && !failedPaths.includes(f.path)) {
+        if (!writtenPaths.includes(`projects/${projectDirStem(sessionId)}/${f.path}`) && !failedPaths.includes(f.path)) {
           failedPaths.push(f.path);
         }
       }
@@ -3578,7 +3579,7 @@ export default function App() {
 
     const savedCount = writtenPaths.length;
     const savedText = savedCount > 1
-      ? `✅ "${template.title}" টেমপ্লেটটি তৈরি — কোনো AI কল ছাড়াই! ${String(savedCount)}টি ফাইল projects/${sessionId} এ সংরক্ষিত হয়েছে (PWA ম্যানিফেস্ট ও সার্ভিস ওয়ার্কারসহ) এবং নিচের প্রিভিউতে দেখা যাচ্ছে। এডিট করতে চাইলে চ্যাটে বলুন — যেমন "হেডারে দোকানের নাম বদলে দাও"।`
+      ? `✅ "${template.title}" টেমপ্লেটটি তৈরি — কোনো AI কল ছাড়াই! ${String(savedCount)}টি ফাইল projects/${projectDirStem(sessionId)} এ সংরক্ষিত হয়েছে (PWA ম্যানিফেস্ট ও সার্ভিস ওয়ার্কারসহ) এবং নিচের প্রিভিউতে দেখা যাচ্ছে। এডিট করতে চাইলে চ্যাটে বলুন — যেমন "হেডারে দোকানের নাম বদলে দাও"।`
       : `✅ "${template.title}" টেমপ্লেটটি তৈরি — কোনো AI কল ছাড়াই! ফাইলটি ${targetPath} এ সংরক্ষিত হয়েছে (PWA ম্যানিফেস্ট ও সার্ভিস ওয়ার্কারসহ) এবং নিচের প্রিভিউতে দেখা যাচ্ছে। এডিট করতে চাইলে চ্যাটে বলুন — যেমন "হেডারে দোকানের নাম বদলে দাও"।`;
     const failureNote = templateFailureNote(failedPaths);
     const modelMessage: ChatMessage = {
@@ -3911,7 +3912,7 @@ export default function App() {
           generatedHtml: html || undefined,
         });
         const sessionUrl = safeSessionPreviewPath(session.previewUrl, session.id);
-        setPreviewUrl(`${window.location.origin}${sessionUrl}?t=${String(Date.now())}`);
+        setPreviewUrl(withCacheBuster(`${window.location.origin}${sessionUrl}`, Date.now()));
         setPreviewKey(k => k + 1);
         setLiveBrowserTabs([]);
         setActiveLiveBrowserTabId(null);
@@ -4023,7 +4024,7 @@ export default function App() {
         signal: AbortSignal.timeout(30_000),
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          filePath: `projects/${cp.id}/index.html`,
+          filePath: `projects/${projectDirStem(cp.id)}/index.html`,
           content: cp.currentSessionHtml,
           sessionId: cp.id,
         }),
@@ -4041,7 +4042,7 @@ export default function App() {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              filePath: `projects/${cp.id}/${name}`,
+              filePath: `projects/${projectDirStem(cp.id)}/${name}`,
               content: snapshot[name],
               sessionId: cp.id,
             }),
@@ -4145,7 +4146,7 @@ export default function App() {
     const extracted = extractHtmlFromChatMessages([message]);
     if (extracted) setCurrentSessionHtml(extracted);
     const sid = currentSessionIdRef.current;
-    if (sid) setPreviewUrl(`${window.location.origin}/projects/${sid}/index.html?t=${String(Date.now())}`);
+    if (sid) setPreviewUrl(`${window.location.origin}/projects/${projectDirStem(sid)}/index.html?t=${String(Date.now())}`);
     setShowCodePreview(true);
     setPreviewKey(k => k + 1);
   }, []);
@@ -4296,7 +4297,7 @@ export default function App() {
             // (projects/<id>/about/index.html) used to hijack all three
             // as if it were the site's home page.
             const entryPath = currentSessionId
-              ? `projects/${currentSessionId}/index.html`
+              ? `projects/${projectDirStem(currentSessionId)}/index.html`
               : 'projects/index.html';
             if (filePath === entryPath) setCurrentSessionHtml(content);
           }}
@@ -5337,7 +5338,7 @@ export default function App() {
                     } else if (currentSessionId) {
                       const target = isSafeSessionPreviewUrl(previewUrl, currentSessionId, window.location.origin)
                         ? previewUrl
-                        : `/projects/${currentSessionId}/index.html`;
+                        : `/projects/${projectDirStem(currentSessionId)}/index.html`;
                       openPreviewInNewTab({ url: target });
                     }
                   }}
@@ -5457,7 +5458,7 @@ export default function App() {
                   ) : (
                     <iframe
                       key={`mob-url-${String(previewKey)}`}
-                      src={previewUrl || `/projects/${encodeURIComponent(currentSessionId ?? '')}/index.html`}
+                      src={isSafeSessionPreviewUrl(previewUrl, currentSessionId, window.location.origin) ? previewUrl : `/projects/${projectDirStem(currentSessionId ?? '')}/index.html`}
                       className="w-full h-full border-none bg-white pt-5"
                       title={`Mobile Preview - ${currentSessionTitle}`}
                       sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads"
@@ -5482,7 +5483,7 @@ export default function App() {
                 ) : (
                   <iframe
                     key={`desk-url-${String(previewKey)}`}
-                    src={previewUrl || `/projects/${encodeURIComponent(currentSessionId ?? '')}/index.html`}
+                    src={isSafeSessionPreviewUrl(previewUrl, currentSessionId, window.location.origin) ? previewUrl : `/projects/${projectDirStem(currentSessionId ?? '')}/index.html`}
                     className="w-full h-full border-none bg-white"
                     title={`Live Preview - ${currentSessionTitle}`}
                     sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads"

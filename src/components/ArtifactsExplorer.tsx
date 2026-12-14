@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { projectDirStem } from '../lib/projectStem';
 import {
   FileCode,
   FileJson,
@@ -286,7 +287,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
   const gutterRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
-  const sessionDirPrefix = currentSessionId ? `projects/${currentSessionId}` : null;
+  const sessionDirPrefix = currentSessionId ? `projects/${projectDirStem(currentSessionId)}` : null;
 
   const modifiedSet = useMemo(() => {
     const s = new Set<string>();
@@ -326,12 +327,12 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
     setDirErrors({});
     setShowAllLines(false);
     const defaultTab = normalizeRelPath(
-      currentSessionId ? `projects/${currentSessionId}/index.html` : 'projects/index.html'
+      currentSessionId ? `projects/${projectDirStem(currentSessionId)}/index.html` : 'projects/index.html'
     );
     setOpenTabs([defaultTab]);
     setExplorerScope('session');
     setDirCache({});
-    setExpandedDirs(currentSessionId ? { [`projects/${currentSessionId}`]: true } : { [EXPLORER_PROJECTS_ROOT]: true });
+    setExpandedDirs(currentSessionId ? { [`projects/${projectDirStem(currentSessionId)}`]: true } : { [EXPLORER_PROJECTS_ROOT]: true });
     setGlobMatches(null);
     setSearchQuery('');
     setTreeError(null);
@@ -352,7 +353,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
       explorerScope === 'session' &&
       currentSessionId &&
       normalized.startsWith('projects/') &&
-      !normalized.startsWith(`projects/${currentSessionId}/`) &&
+      !normalized.startsWith(`projects/${projectDirStem(currentSessionId)}/`) &&
       normalized !== 'projects/index.html'
     ) {
       return;

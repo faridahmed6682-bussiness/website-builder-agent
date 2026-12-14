@@ -28,7 +28,7 @@ import { createReadStream } from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { isArchiveExcludedPath } from './secretDenyList.ts';
-import { projectDirStem, withProjectDirLock } from './sessionOwnership.ts';
+import { projectDirStem, withProjectDirLock, getSessionOwner } from './sessionOwnership.ts';
 import { atomicWriteFile } from './atomicFile.ts';
 
 export const MAX_VERSIONS_PER_PROJECT = 20;
@@ -153,7 +153,8 @@ function chargeSnapshotFile(budget: SnapshotBudget | undefined, size: number): v
 }
 
 /** Recursive file walk of a directory (skips oversized files, same cap as memory.ts). */
-async function walkDir(dir: string, base: string, budget?: SnapshotBudget): Promise<WalkedFile[]> {
+async function walkDir(dir: string, base: string, budget?: SnapshotBudget, depth: number = 0): Promise<WalkedFile[]> {
+  if (depth > 32) return []; // Pass3 C22-M4: deep-recursion bound
   const out: WalkedFile[] = [];
   let entries: import('fs').Dirent[];
   try {
@@ -167,7 +168,7 @@ async function walkDir(dir: string, base: string, budget?: SnapshotBudget): Prom
     const abs = path.join(dir, e.name);
     if (isSnapshotSkipped(e.name, path.relative(base, abs))) continue;
     if (e.isDirectory()) {
-      out.push(...(await walkDir(abs, base, budget)));
+      out.push(...(await walkDir(abs, base, budget, depth + 1)));
     } else if (e.isFile()) {
       let st: import('fs').Stats;
       try {
@@ -181,7 +182,8 @@ async function walkDir(dir: string, base: string, budget?: SnapshotBudget): Prom
   return out;
 }
 
-async function copyDirRecursive(src: string, dest: string, budget?: SnapshotBudget, base: string = src): Promise<{ files: number; sizeBytes: number }> {
+async function copyDirRecursive(src: string, dest: string, budget?: SnapshotBudget, base: string = src, depth: number = 0): Promise<{ files: number; sizeBytes: number }> {
+  if (depth > 32) throw new SnapshotBudgetError('snapshot depth budget exceeded'); // Pass3 C22-M4
   await fs.mkdir(dest, { recursive: true });
   const entries = await fs.readdir(src, { withFileTypes: true });
   // B14-M4: bounded-parallel (8) instead of one copyFile at a time.
@@ -199,7 +201,7 @@ async function copyDirRecursive(src: string, dest: string, budget?: SnapshotBudg
       if (isSnapshotSkipped(e.name, path.relative(base, s))) continue;
       const d = path.join(dest, e.name);
       if (e.isDirectory()) {
-        const sub = await copyDirRecursive(s, d, budget, base);
+        const sub = await copyDirRecursive(s, d, budget, base, depth + 1);
         files += sub.files;
         sizeBytes += sub.sizeBytes;
       } else if (e.isFile()) {
@@ -242,10 +244,19 @@ async function fingerprintOf(files: WalkedFile[]): Promise<string> {
 /** B14-M4: cheap unchanged-check fingerprint (rel+size+mtime). A
  * match means no file changed since the snapshot — no content hash
  * needed. A mismatch falls back to the full content fingerprint. */
-function cheapFingerprintOf(files: WalkedFile[]): string {
+async function cheapFingerprintOf(files: WalkedFile[]): Promise<string> {
   const hash = crypto.createHash('sha256');
   for (const f of [...files].sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0))) {
     hash.update(`${f.rel}\0${String(f.size)}\0${String(Math.round(f.mtimeMs))}\n`);
+    // Pass3 C22-L5: rel+size+mtime alone trusted a same-size edit
+    // with a restored mtime as "unchanged" and skipped the snapshot.
+    // Small files (the common source file) are content-hashed too;
+    // large files keep the cheap check and the full-fingerprint
+    // fallback on mismatch.
+    if (f.size <= 64 * 1024) {
+      try { hash.update(await fs.readFile(f.abs)); } catch { /* unreadable — size+mtime still identify */ }
+      hash.update('\0');
+    }
   }
   return hash.digest('hex');
 }
@@ -260,10 +271,19 @@ async function readMeta(sessionId: string, versionId: string): Promise<VersionMe
     // `../<other>/<ver>` meta make prune delete a foreign checkpoint.
     return {
       id: versionId,
-      createdAt: meta.createdAt,
+      // Pass3 C22-M7: meta numbers are attacker-writable file
+      // content and were trusted for global pruning — a crafted
+      // sizeBytes: 1e15 pruned every other project's versions, a
+      // future createdAt never aged out. Clamp to what a real
+      // snapshot can hold.
+      createdAt: Number.isFinite(meta.createdAt)
+        ? Math.min(Math.max(0, meta.createdAt), Date.now() + 5 * 60_000)
+        : 0,
       label: typeof meta.label === 'string' ? meta.label.slice(0, 200) : '',
-      files: typeof meta.files === 'number' && meta.files >= 0 ? meta.files : 0,
-      sizeBytes: typeof meta.sizeBytes === 'number' && meta.sizeBytes >= 0 ? meta.sizeBytes : 0,
+      files: typeof meta.files === 'number' && Number.isFinite(meta.files)
+        ? Math.min(Math.max(0, Math.floor(meta.files)), MAX_SNAPSHOT_FILES) : 0,
+      sizeBytes: typeof meta.sizeBytes === 'number' && Number.isFinite(meta.sizeBytes)
+        ? Math.min(Math.max(0, Math.floor(meta.sizeBytes)), MAX_SNAPSHOT_BYTES) : 0,
       fingerprint: typeof meta.fingerprint === 'string' ? meta.fingerprint : '',
       ...(typeof meta.cheapFingerprint === 'string' ? { cheapFingerprint: meta.cheapFingerprint } : {}),
     };
@@ -343,7 +363,18 @@ export async function pruneGlobalVersions(keepSessionId?: string, keepVersionId?
     globalTotalsCache = { count: all.length, bytes: totalBytes };
     // Oldest first (createdAt ascending; id breaks ties deterministically).
     // Iterate a snapshot — deleting from `all` mid-loop would skip entries.
-    const sorted = [...all].sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
+    // Pass3 C28-M7: evict the triggering owner's own oldest
+    // versions before other owners' — a churner rotating sessions
+    // used to evict the site owner's history first.
+    const keepOwner = keepSessionId ? getSessionOwner(keepSessionId) : null;
+    const ownerRank = (sessionId: string): number => {
+      if (!keepSessionId) return 0;
+      if (sessionId === keepSessionId) return 0;
+      return keepOwner !== null && getSessionOwner(sessionId) === keepOwner ? 0 : 1;
+    };
+    const sorted = [...all].sort((a, b) =>
+      ownerRank(a.sessionId) - ownerRank(b.sessionId)
+      || a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
     let remaining = all.length;
     let remainingBytes = totalBytes;
     const maxCount = opts?.maxCount ?? MAX_VERSIONS_GLOBAL;
@@ -391,13 +422,7 @@ async function createVersionUnlocked(rawSessionId: string, labelText?: string): 
     // outer catch turns the budget error into the usual null).
     const files = await walkDir(src, src, { entries: 0, files: 0, bytes: 0 });
     if (files.length === 0) return null;
-    const cheapFingerprint = cheapFingerprintOf(files);
-    // Pass2 B28-M7: charge the global budget BEFORE copying.
-    const incomingBytes = files.reduce((sum, f) => sum + f.size, 0);
-    await pruneGlobalVersions(undefined, undefined, {
-      maxBytes: Math.max(0, MAX_VERSIONS_GLOBAL_BYTES - incomingBytes),
-      maxCount: Math.max(0, MAX_VERSIONS_GLOBAL - 1),
-    }).catch(() => {});
+    const cheapFingerprint = await cheapFingerprintOf(files);
     const existing = await listVersions(sessionId);
     let fingerprint: string | null = null;
     if (existing.length > 0) {
@@ -407,81 +432,119 @@ async function createVersionUnlocked(rawSessionId: string, labelText?: string): 
       fingerprint = await fingerprintOf(files);
       if (newest && newest.fingerprint === fingerprint) return existing[0]; // unchanged — no duplicate
     }
-    let versionId = String(Date.now());
-    // S22-L1: claim the directory atomically — the old stat-then-create
-    // check-then-act let two same-millisecond snapshots both observe
-    // the dir as free and copy into it concurrently, interleaving files
-    // and overwriting each other's meta.json. mkdir without `recursive`
-    // is exclusive: EEXIST means taken, anything else is a real error.
-    await fs.mkdir(sessionVersionsDir(sessionId), { recursive: true });
-    let dest: string;
-    for (;;) {
-      dest = versionDir(sessionId, versionId);
-      if (!isPathInside(VERSIONS_DIR, dest)) return null;
-      try {
-        await fs.mkdir(dest);
-        break;
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code === 'EEXIST') {
-          versionId = String(Number(versionId) + 1);
-          continue;
-        }
-        throw e;
-      }
-    }
-    // R2P2-S22-L5: copy + fingerprint + meta are one unit — ANY
-    // failure after the exclusive mkdir removes dest. The old code
-    // only cleaned up a meta-write failure, so a copy failure left a
-    // meta-less orphan dir no pruner ever removed.
-    let meta: VersionMeta;
+    // Pass3 C22-M7: the make-room global prune used to run BEFORE
+    // the unchanged check — a no-op snapshot pruned other projects'
+    // versions and then returned. It runs only once a real copy is
+    // certain. Pass3 C28-M7: reserve the incoming bytes in-flight
+    // first, so concurrent snapshots cannot all prune against the
+    // same stale total and overshoot the global budget together.
+    const incomingBytes = files.reduce((sum, f) => sum + f.size, 0);
+    if (snapshotsInFlight >= MAX_CONCURRENT_SNAPSHOTS) return null;
+    snapshotsInFlight += 1;
+    snapshotReservedBytes += incomingBytes;
     try {
-      await copyDirRecursive(src, dest, { entries: 0, files: 0, bytes: 0 });
-      // S22-L2: fingerprint the COPIED snapshot, not the pre-copy walk —
-      // the old code fingerprinted the first walk and stored it with the
-      // second walk's bytes, so a file changed in between got a stored
-      // fingerprint describing content that is not in the snapshot. The
-      // file count and byte total come from the same snapshot walk, so
-      // the meta describes exactly what is on disk.
-      const snapshotFiles = await walkDir(dest, dest, { entries: 0, files: 0, bytes: 0 });
-      const snapshotCheap = cheapFingerprintOf(snapshotFiles);
-      // B14-M4: snapshot cheap-fingerprint matches the source walk
-      // (hardlink/utimes preserved mtimes) — the pre-copy content
-      // fingerprint already describes it; no full re-hash. Only a
-      // mismatch (file changed mid-copy) pays the content hash.
-      const snapshotFingerprint = snapshotCheap === cheapFingerprint && fingerprint !== null
-        ? fingerprint
-        : await fingerprintOf(snapshotFiles);
-      meta = {
-        id: versionId,
-        createdAt: Date.now(),
-        label: labelFrom(labelText),
-        files: snapshotFiles.length,
-        sizeBytes: snapshotFiles.reduce((sum, f) => sum + f.size, 0),
-        fingerprint: snapshotFingerprint,
-        cheapFingerprint: snapshotCheap,
-      };
-      if (globalTotalsCache) {
-        globalTotalsCache = { count: globalTotalsCache.count + 1, bytes: globalTotalsCache.bytes + meta.sizeBytes };
-      }
-      await atomicWriteFile(metaPath(sessionId, versionId), JSON.stringify(meta, null, 2));
-    } catch (e) {
-      await fs.rm(dest, { recursive: true, force: true }).catch(() => {});
-      throw e;
+      return await copySnapshot(sessionId, src, cheapFingerprint, fingerprint, labelText);
+    } finally {
+      snapshotsInFlight -= 1;
+      snapshotReservedBytes = Math.max(0, snapshotReservedBytes - incomingBytes);
     }
-    await pruneOldVersions(sessionId).catch(() => {});
-    await pruneGlobalVersions(sessionId, versionId).catch(() => {});
-    const pub: ProjectVersion = {
-      id: meta.id,
-      createdAt: meta.createdAt,
-      label: meta.label,
-      files: meta.files,
-      sizeBytes: meta.sizeBytes,
-    };
-    return pub;
   } catch {
     return null;
   }
 }
+
+// Pass3 C28-M7: in-flight snapshot reservation (see createVersionUnlocked).
+let snapshotsInFlight = 0;
+let snapshotReservedBytes = 0;
+const MAX_CONCURRENT_SNAPSHOTS = 4;
+
+async function copySnapshot(
+  sessionId: string,
+  src: string,
+  cheapFingerprint: string,
+  fingerprint: string | null,
+  labelText?: string,
+): Promise<ProjectVersion | null> {
+  // Charge the global budget BEFORE copying, including other
+  // in-flight reservations (snapshotReservedBytes already counts
+  // this snapshot's incomingBytes).
+  await pruneGlobalVersions(sessionId, undefined, {
+    maxBytes: Math.max(0, MAX_VERSIONS_GLOBAL_BYTES - snapshotReservedBytes),
+    maxCount: Math.max(0, MAX_VERSIONS_GLOBAL - snapshotsInFlight),
+  }).catch(() => {});
+  let versionId = String(Date.now());
+  // S22-L1: claim the directory atomically — the old stat-then-create
+  // check-then-act let two same-millisecond snapshots both observe
+  // the dir as free and copy into it concurrently, interleaving files
+  // and overwriting each other's meta.json. mkdir without `recursive`
+  // is exclusive: EEXIST means taken, anything else is a real error.
+  await fs.mkdir(sessionVersionsDir(sessionId), { recursive: true });
+  let dest: string;
+  for (;;) {
+    dest = versionDir(sessionId, versionId);
+    if (!isPathInside(VERSIONS_DIR, dest)) return null;
+    try {
+      await fs.mkdir(dest);
+      break;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'EEXIST') {
+        versionId = String(Number(versionId) + 1);
+        continue;
+      }
+      throw e;
+    }
+  }
+  // R2P2-S22-L5: copy + fingerprint + meta are one unit — ANY
+  // failure after the exclusive mkdir removes dest. The old code
+  // only cleaned up a meta-write failure, so a copy failure left a
+  // meta-less orphan dir no pruner ever removed.
+  let meta: VersionMeta;
+  try {
+    await copyDirRecursive(src, dest, { entries: 0, files: 0, bytes: 0 });
+    // S22-L2: fingerprint the COPIED snapshot, not the pre-copy walk —
+    // the old code fingerprinted the first walk and stored it with the
+    // second walk's bytes, so a file changed in between got a stored
+    // fingerprint describing content that is not in the snapshot. The
+    // file count and byte total come from the same snapshot walk, so
+    // the meta describes exactly what is on disk.
+    const snapshotFiles = await walkDir(dest, dest, { entries: 0, files: 0, bytes: 0 });
+    const snapshotCheap = await cheapFingerprintOf(snapshotFiles);
+    // B14-M4: snapshot cheap-fingerprint matches the source walk
+    // (hardlink/utimes preserved mtimes) — the pre-copy content
+    // fingerprint already describes it; no full re-hash. Only a
+    // mismatch (file changed mid-copy) pays the content hash.
+    const snapshotFingerprint = snapshotCheap === cheapFingerprint && fingerprint !== null
+      ? fingerprint
+      : await fingerprintOf(snapshotFiles);
+    meta = {
+      id: versionId,
+      createdAt: Date.now(),
+      label: labelFrom(labelText),
+      files: snapshotFiles.length,
+      sizeBytes: snapshotFiles.reduce((sum, f) => sum + f.size, 0),
+      fingerprint: snapshotFingerprint,
+      cheapFingerprint: snapshotCheap,
+    };
+    if (globalTotalsCache) {
+      globalTotalsCache = { count: globalTotalsCache.count + 1, bytes: globalTotalsCache.bytes + meta.sizeBytes };
+    }
+    await atomicWriteFile(metaPath(sessionId, versionId), JSON.stringify(meta, null, 2));
+  } catch (e) {
+    await fs.rm(dest, { recursive: true, force: true }).catch(() => {});
+    throw e;
+  }
+  await pruneOldVersions(sessionId).catch(() => {});
+  await pruneGlobalVersions(sessionId, versionId).catch(() => {});
+  const pub: ProjectVersion = {
+    id: meta.id,
+    createdAt: meta.createdAt,
+    label: meta.label,
+    files: meta.files,
+    sizeBytes: meta.sizeBytes,
+  };
+  return pub;
+}
+
 
 /** MEM-H1: collect the live entries a snapshot does NOT cover — the
  * entries the restore must preserve, not destroy. A snapshot skips
@@ -609,13 +672,20 @@ async function restoreVersionUnlocked(rawSessionId: string, versionId: string): 
   try {
     await fs.mkdir(tmpDir, { recursive: true });
     const entries = await fs.readdir(src, { withFileTypes: true });
+    // Pass3 C22-H1: the restore staging copy was unbudgeted — a
+    // crafted version dir could stage unbounded bytes. Same budget
+    // as snapshot creation.
+    const restoreBudget: SnapshotBudget = { entries: 0, files: 0, bytes: 0 };
     for (const e of entries) {
       if (e.name === META_FILENAME) continue;
       const s = path.join(src, e.name);
       const d = path.join(tmpDir, e.name);
       if (e.isDirectory()) {
-        await copyDirRecursive(s, d);
+        await copyDirRecursive(s, d, restoreBudget);
       } else if (e.isFile()) {
+        const st = await fs.stat(s);
+        chargeSnapshotEntry(restoreBudget);
+        chargeSnapshotFile(restoreBudget, st.size);
         await fs.copyFile(s, d);
       }
     }

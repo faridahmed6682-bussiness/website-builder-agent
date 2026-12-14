@@ -10,6 +10,8 @@
 // in-app preview; relative assets of a disk preview still resolve
 // because the iframe src is the real /projects/<id>/ URL.
 
+import { projectDirStem } from './projectStem';
+
 export const PREVIEW_SANDBOX = 'allow-scripts allow-forms allow-popups allow-modals allow-downloads';
 
 export type PreviewTarget = { html: string } | { url: string };
@@ -64,7 +66,8 @@ export function isSafeSessionPreviewUrl(
   }
   if (parsed.origin !== origin) return false;
   if (parsed.username || parsed.password) return false;
-  const prefix = `/projects/${encodeURIComponent(sessionId)}/`;
+  // Pass3 C22-M9: on-disk dir is the stem, not the raw id.
+  const prefix = `/projects/${projectDirStem(sessionId)}/`;
   return parsed.pathname.startsWith(prefix);
 }
 
@@ -101,4 +104,18 @@ export function parseModelPrefs<T extends string>(
     if (typeof model === 'string' && model) out[task] = model;
   }
   return out;
+}
+
+/** Pass3 C22-L2: merge a cache-buster into an existing query
+ * instead of appending a second '?' (which broke ?share=/?v=). */
+export function withCacheBuster(url: string, value: string | number): string {
+  try {
+    const parsed = new URL(url, 'http://placeholder.invalid');
+    parsed.searchParams.set('t', String(value));
+    return url.startsWith('http://') || url.startsWith('https://')
+      ? parsed.toString()
+      : `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    return url;
+  }
 }
