@@ -31,6 +31,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { canonicalInside, canonicalizePath } from './pathSafety.ts';
 import { scrubbedChildEnv } from './childEnv.ts';
+import { withScanBudgetSlot } from './childRamBudget.ts';
 import { isSecretPath } from './secretDenyList.ts';
 import { PROTECTED_FILES } from './planFile.ts';
 import type {
@@ -245,12 +246,12 @@ export async function runAstGrepSearch(opts: {
   }
   let stdout: string;
   try {
-    ({ stdout } = await execFilePromise(AST_GREP_BIN, astGrepArgs(pattern, opts.lang, opts.target), {
+    ({ stdout } = await withScanBudgetSlot(() => execFilePromise(AST_GREP_BIN, astGrepArgs(pattern, opts.lang, opts.target), {
       cwd: opts.cwd,
       timeout: AST_GREP_TIMEOUT_MS,
-      maxBuffer: 10 * 1024 * 1024,
+      maxBuffer: 2 * 1024 * 1024, // C14-L3
       env: scrubbedChildEnv(),
-    }));
+    })));
   } catch (err: unknown) {
     if (isEnoent(err)) {
       return {
@@ -358,12 +359,12 @@ export async function runAstGrepRewrite(opts: {
   }
   let stderr = '';
   try {
-    ({ stderr } = await execFilePromise(AST_GREP_BIN, astGrepArgs(pattern, opts.lang, opts.target, rewrite), {
+    ({ stderr } = await withScanBudgetSlot(() => execFilePromise(AST_GREP_BIN, astGrepArgs(pattern, opts.lang, opts.target, rewrite), {
       cwd: opts.cwd,
       timeout: AST_GREP_TIMEOUT_MS,
-      maxBuffer: 10 * 1024 * 1024,
+      maxBuffer: 2 * 1024 * 1024,
       env: scrubbedChildEnv(),
-    }));
+    })));
   } catch (err: unknown) {
     if (isEnoent(err)) {
       return {

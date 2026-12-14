@@ -76,14 +76,16 @@ test('tool-arg accumulation without budget is unchanged', () => {
   assert.strictEqual(Array.from(state.callsBySlot.values())[0].function.arguments, '{}');
 });
 
-test('preview coalescer: first immediate, then time-or-growth gated', () => {
+test('preview coalescer: first immediate, then time-AND-growth gated (C14-M4)', () => {
   const c = createStreamPreviewCoalescer(100, 16384);
   assert.strictEqual(c.shouldEmit(10, 1000), true); // first
   assert.strictEqual(c.shouldEmit(20, 1010), false); // coalesced
   assert.strictEqual(c.shouldEmit(30, 1099), false);
-  assert.strictEqual(c.shouldEmit(30, 1100), true); // interval elapsed
-  assert.strictEqual(c.shouldEmit(30 + 16384, 1110), true); // growth gate
+  assert.strictEqual(c.shouldEmit(30, 1100), false); // interval alone no longer emits
+  assert.strictEqual(c.shouldEmit(30 + 16384, 1110), true); // both gates pass
   assert.strictEqual(c.shouldEmit(30 + 16384 + 5, 1120), false);
+  assert.strictEqual(c.shouldEmit(30 + 16384 + 20000, 1150), false); // growth alone no longer emits
+  assert.strictEqual(c.shouldEmit(30 + 16384 + 20000, 1211), true);
 });
 
 // --- Behavioural: OpenAI-compatible loop with stubbed fetch ---------------

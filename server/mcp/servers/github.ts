@@ -46,7 +46,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getGitHubTokenWithError, normalizePairingId } from '../../agent/githubAuth.ts';
+import { getGitHubTokenWithError, getGitHubTokenWithTransientFlag, normalizePairingId } from '../../agent/githubAuth.ts';
+import { McpConfigTransientError } from '../types.ts';
 import type { GitHubTokenSource } from '../../agent/githubAuth.ts';
 import { getFirestoreDb } from '../../agent/durableMemory.ts';
 import { readMcpConfigDocStrict } from '../configRoutes.ts';
@@ -314,16 +315,16 @@ export function buildGitHubMcpEnv(token: string): Record<string, string> {
  */
 export async function resolveGitHubMcpToken(pairingId?: string | null): Promise<GitHubMcpToken | null> {
   if (normalizePairingId(pairingId ?? null) === null) return null;
-  try {
-    // Pass3 C10-L3: verified resolution (dead-slot fallthrough),
-    // not the unverified spawn walk — a dead own-slot token used
-    // to block legacy/env fallback for MCP spawns.
-    const resolved = await getGitHubTokenWithError(pairingId ?? null);
-    if (!resolved.token) return null;
-    return { token: resolved.token.token, source: resolved.token.source };
-  } catch {
-    return null;
+  // Pass3 merge (C10-L3 + C06-M4): verified resolution (dead-slot
+  // fallthrough); a transient token-store failure throws
+  // McpConfigTransientError instead of reading as revocation.
+  const resolved = await getGitHubTokenWithError(pairingId ?? null);
+  if (resolved.token) return { token: resolved.token.token, source: resolved.token.source };
+  if (resolved.error) {
+    const { transientError } = await getGitHubTokenWithTransientFlag(pairingId ?? null).catch(() => ({ transientError: false }));
+    if (transientError) throw new McpConfigTransientError('GitHub token store temporarily unreachable');
   }
+  return null;
 }
 
 /** Honest user-facing state when the GitHub MCP server cannot run

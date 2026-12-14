@@ -53,6 +53,7 @@ import { scrubKeyMaterial } from '../agent/keyScrub.ts';
 import { isSupabaseWriteTool, isSupabaseWriteEnabledForTurn } from './servers/supabase.ts';
 import { SENTRY_MCP_INSPECT_TOOLS, isSentryWriteTool } from './servers/sentry.ts';
 import { isStripeWriteTool, isStripeWriteEnabledForTurn } from './servers/stripe.ts';
+import { isDestructiveMcpExplicitlyRequested, sqlLooksDestructive } from './explicitAsk.ts';
 import {
   isRailwayDestructiveTool,
   isRailwayWriteTool,
@@ -705,27 +706,12 @@ export async function executeMcpTool(
     // B06-M3: key-material scan over EVERY string value in the args
     // for ALL GitHub write tools — issue/PR/comment bodies could
     // publish a secret into an allowed repo just as file content can.
-    {
-      const stack: unknown[] = [toolArgs];
-      let scanned = 0;
-      // Pass3 C10-M5: hitting the node cap with unscanned nodes
-      // left used to PASS (pad 512 benign nodes, hide the key
-      // after) — refuse instead.
-      while (stack.length > 0) {
-        if (scanned >= 4096) {
-          logMcpCall(pairingId, parsed.serverId, realToolName, false, 'refused=key-scan-cap');
-          return { error: 'MCP GitHub write refused: arguments too deeply nested to key-scan safely.' };
-        }
-        const cur = stack.pop();
-        scanned += 1;
-        if (typeof cur === 'string') {
-          if (containsKeyMaterial(cur)) {
-            logMcpCall(pairingId, parsed.serverId, realToolName, false, 'refused=key-material');
-            return { error: 'MCP GitHub write refused: the arguments contain key material (a private key or provider token shape) — remove it and use an env var/secret store.' };
-          }
-        } else if (Array.isArray(cur)) stack.push(...cur);
-        else if (cur && typeof cur === 'object') stack.push(...Object.values(cur as Record<string, unknown>));
-      }
+    // C06-M2: scan the WHOLE args JSON once (already 64 KB-bounded) —
+    // the old 512-node DFS was bypassable by filler padding and never
+    // scanned object keys.
+    if (containsKeyMaterial(argsJson)) {
+      logMcpCall(pairingId, parsed.serverId, realToolName, false, 'refused=key-material');
+      return { error: 'MCP GitHub write refused: the arguments contain key material (a private key or provider token shape) — remove it and use an env var/secret store.' };
     }
     // Pass1 A10-H2: the allowlist gate never looked at WHAT was being
     // written — push_files/create_or_update_file could publish .env,
@@ -790,6 +776,24 @@ export async function executeMcpTool(
     if (!writeEnabled) {
       logMcpCall(pairingId, parsed.serverId, realToolName, false, 'refused=stripe-read-only');
       return { error: 'Stripe is in read-only mode — enable writes in Keys → MCP Servers (Stripe) or STRIPE_MCP_ALLOW_WRITES=1 first.' };
+    }
+  }
+  // C06-M7: money-movement / destructive tools need the USER's own
+  // explicit ask THIS turn, not just the standing write toggle —
+  // prompt-injected content in an owner turn must not move money or
+  // drop data. Same matcher shape as the Railway gate.
+  {
+    const stripeMoney = parsed.serverId === 'stripe'
+      && ['send_money', 'transfer_money', 'setup_recipient', 'convert_currency', 'atlas_company_formation'].includes(realToolName);
+    const supabaseDestructive = parsed.serverId === 'supabase' && (
+      ['delete_branch', 'pause_project', 'reset_branch', 'merge_branch'].includes(realToolName)
+      || ((realToolName === 'execute_sql' || realToolName === 'apply_migration')
+        && sqlLooksDestructive((toolArgs as Record<string, unknown>).query ?? (toolArgs as Record<string, unknown>).sql))
+    );
+    if ((stripeMoney || supabaseDestructive)
+      && !isDestructiveMcpExplicitlyRequested(ctx.userMessage, realToolName)) {
+      logMcpCall(pairingId, parsed.serverId, realToolName, false, 'refused=needs-explicit-ask');
+      return { error: `MCP ${parsed.serverId} tool "${realToolName}" moves money or destroys data — it runs only when you explicitly ask for that action in your own message this turn. Please state the action plainly (for example: "send the money" / "delete the branch").` };
     }
   }
   // H3: Sentry write gate — always refused. The --skills inspect
@@ -862,7 +866,13 @@ export async function executeMcpTool(
   const forceLocal = parsed.serverId === 'railway' && realToolName === 'deploy';
   const result = deps?.manager || forceLocal
     ? await manager.callTool(def, realToolName, toolArgs, uid, pairingId)
-    : await callMcpToolWithWorkerFallback(def, realToolName, toolArgs, uid, pairingId, manager, undefined, { writesAllowed: true });
+    : await callMcpToolWithWorkerFallback(def, realToolName, toolArgs, uid, pairingId, manager, undefined, {
+        writesAllowed: true,
+        // C06-L6: per-class gate verdicts the worker re-checks.
+        gateProof: parsed.serverId === 'github' && isGitHubWriteTool(realToolName)
+          ? { repoAllowlistChecked: true, keyMaterialScanDone: true }
+          : undefined,
+      });
   logMcpCall(pairingId, parsed.serverId, realToolName, result.ok);
   if (!result.ok) return { error: result.error ?? `MCP tool "${name}" failed.` };
   // Pass3 C10-M3: scrub key material from GitHub read results

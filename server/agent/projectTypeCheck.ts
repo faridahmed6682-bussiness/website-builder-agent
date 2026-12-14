@@ -1953,19 +1953,21 @@ export function contentHashIfSmall(absPath: string): string | null {
  * every file up to 1 MiB with no bound stalled the event loop past
  * the 30 s check budget on large sessions. Past the cap, files fall
  * back to mtime/size (still change-sensitive, just not same-ms). */
-export const FINGERPRINT_TOTAL_HASH_MAX_BYTES = 32 * 1024 * 1024;
+export const FINGERPRINT_TOTAL_HASH_MAX_BYTES = 4 * 1024 * 1024; // C14-M2 (was 32MB sync)
 
-function fingerprintProjectFiles(
+async function fingerprintProjectFiles(
   ts: TsApi,
   resolvedDir: string,
   relFiles: string[],
   deadlineMs?: number,
-): string | null {
+): Promise<string | null> {
   let hashedBytes = 0;
   let hashCapped = false;
-  const hashWithBudget = (abs: string): string | null => {
+  // C14-M2: async ranged reads + periodic yields — up to 32MB of sync
+  // IO+SHA-256 used to stall every concurrent request/health check.
+  const hashWithBudget = async (abs: string): Promise<string | null> => {
     try {
-      const st = fsSync.statSync(abs);
+      const st = await fs.stat(abs);
       if (!st.isFile()) return null;
       // C19-L5: files >1MiB hash in chunks within the total budget
       // instead of falling back to mtime/size blind.
@@ -1974,22 +1976,35 @@ function fingerprintProjectFiles(
         return null;
       }
       hashedBytes += st.size;
-      if (st.size <= FINGERPRINT_CONTENT_HASH_MAX_BYTES) return contentHashIfSmall(abs);
-      const fd = fsSync.openSync(abs, 'r');
+      if (st.size <= FINGERPRINT_CONTENT_HASH_MAX_BYTES) {
+        const buf = await fs.readFile(abs);
+        return createHash('sha256').update(buf).digest('hex').slice(0, 16);
+      }
+      // C14-M2 + C19-L5: async ranged reads with periodic yields.
+      const handle = await fs.open(abs, 'r');
       try {
         const hash = createHash('sha256');
         const buf = Buffer.alloc(64 * 1024);
-        let read: number;
-        while ((read = fsSync.readSync(fd, buf, 0, buf.length, null)) > 0) {
-          hash.update(buf.subarray(0, read));
+        let position = 0;
+        let chunks = 0;
+        for (;;) {
+          const { bytesRead } = await handle.read(buf, 0, buf.length, position);
+          if (bytesRead <= 0) break;
+          hash.update(buf.subarray(0, bytesRead));
+          position += bytesRead;
+          chunks += 1;
+          if (chunks % 16 === 0) await new Promise((resolve) => { setImmediate(resolve); });
         }
         return hash.digest('hex').slice(0, 16);
       } finally {
-        fsSync.closeSync(fd);
+        await handle.close();
       }
     } catch {
       return null;
     }
+  };
+  const maybeYield = async (n: number): Promise<void> => {
+    if (n % 16 === 0) await new Promise((resolve) => { setImmediate(resolve); });
   };
   const parts: string[] = [];
   const seen = new Set<string>();
@@ -2000,15 +2015,16 @@ function fingerprintProjectFiles(
     // R2-P2-S12-M3: the deadline is enforced INSIDE the fingerprint,
     // not just before it — bail to a timeout verdict (null) instead
     // of hashing past the budget.
-    if (deadlineMs !== undefined && ++visitedFiles % 64 === 0 && Date.now() > deadlineMs) {
+    if (deadlineMs !== undefined && ++visitedFiles % 8 === 0 && Date.now() > deadlineMs) {
       return null;
     }
+    await maybeYield(visitedFiles);
     const abs = path.join(resolvedDir, rel);
     // R2-P1-S12-L1: mtime/size alone replays a stale verdict when a
     // file is rewritten with identical size inside the same
     // millisecond — content-hash small files so a same-size rewrite
     // still invalidates.
-    const hash = hashWithBudget(abs);
+    const hash = await hashWithBudget(abs);
     if (hash !== null) {
       parts.push(`${rel}:sha256:${hash}`);
       continue;
@@ -2029,7 +2045,7 @@ function fingerprintProjectFiles(
   for (const rel of ['package-lock.json', 'node_modules/.package-lock.json']) {
     // R2-P2-S12-L1: content-hash the lockfiles when small — mtime/size
     // alone missed a same-size/same-ms rewrite.
-    const lockHash = hashWithBudget(path.join(resolvedDir, rel));
+    const lockHash = await hashWithBudget(path.join(resolvedDir, rel));
     if (lockHash !== null) {
       parts.push(`${rel}:sha256:${lockHash}`);
       continue;
@@ -2527,7 +2543,7 @@ async function checkProjectImportsAndTypesInner(
       configError = `tsconfig.json: ${converted.errors.map((e) => ts.flattenDiagnosticMessageText(e.messageText, ' ')).join('; ')}`;
     }
   }
-  const fingerprint = fingerprintProjectFiles(
+  const fingerprint = await fingerprintProjectFiles(
     ts,
     resolvedDir,
     [...allRelFiles, ...extraTsConfigFiles],

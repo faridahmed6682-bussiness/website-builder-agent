@@ -22,6 +22,7 @@
 // (~1 token per 4 characters) and are labelled as estimates.
 
 import fs from 'fs/promises';
+import { atomicWriteFile } from './atomicFile.ts';
 import path from 'path';
 import { getSessionOwner, ownerMatches } from './sessionOwnership.ts';
 import { currentTurnIdentity } from './turnIdentity.ts';
@@ -792,9 +793,7 @@ export function resetPersistedUsageForTests(): void {
 
 async function savePersistedTurns(): Promise<void> {
   await fs.mkdir(DATA_DIR, { recursive: true });
-  const tmp = `${AGENT_USAGE_FILE}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
-  await fs.writeFile(tmp, JSON.stringify(persistedTurns, null, 2), 'utf-8');
-  await fs.rename(tmp, AGENT_USAGE_FILE);
+  await atomicWriteFile(AGENT_USAGE_FILE, JSON.stringify(persistedTurns, null, 2)); // C20-M12
 }
 
 /** Append one finished turn to the on-disk history (fire-and-forget from

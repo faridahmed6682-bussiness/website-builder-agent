@@ -2379,16 +2379,7 @@ async function setTaskModelPreferencesSerialised(
   // process.pid is identical for every save in the same server, so two
   // concurrent saves shared one temp path and could persist each
   // other's content (or fail the second rename with ENOENT).
-  const tmp = `${PREFERENCES_FILE}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 10)}`;
-  try {
-    const handle = await fs.open(tmp, 'w', 0o600);
-    try { await handle.writeFile(JSON.stringify(toSave, null, 2), 'utf-8'); await handle.sync(); }
-    finally { await handle.close(); }
-    await fs.rename(tmp, PREFERENCES_FILE);
-  } catch (err) {
-    await fs.unlink(tmp).catch(() => undefined);
-    throw err;
-  }
+  await atomicWriteFile(PREFERENCES_FILE, JSON.stringify(toSave, null, 2), { mode: 0o600 }); // C20-M12
   storedPreferences = toSave;
   return { ok: true, preferences: getTaskModelPreferences() };
 }

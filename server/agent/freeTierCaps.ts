@@ -458,6 +458,30 @@ function persistMirror(nowMs: number): void {
   run(snapshot, nowMs);
 }
 
+// C14-M3: coalesced async persistence — persist() used to do a
+// synchronous write+fsync+deep-copy stringify on every admission/
+// record, blocking the event loop several times per free turn.
+// Counters are metrics-only (no turn limit), so durability before
+// responding is not required; shutdown flush writes synchronously.
+let persistTimer: ReturnType<typeof setTimeout> | null = null;
+let persistDirty = false;
+let persistInFlight: Promise<void> | null = null;
+function writeStateFileSync(nowMs: number): void {
+  const s = loadState(nowMs);
+  try {
+    if (!stateFileError) {
+      const file = usageFilePath();
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const tmp = `${file}.tmp-${String(process.pid)}-${crypto.randomBytes(16).toString('hex')}`;
+      const fd = fs.openSync(tmp, 'wx');
+      try { fs.writeFileSync(fd, compactState(s)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+      fs.renameSync(tmp, file);
+      try { const dirFd = fs.openSync(path.dirname(file), 'r'); try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); } } catch { /* unsupported */ }
+    }
+  } catch {
+    console.error('[free-tier] Could not persist usage file (mirror/in-memory still bind).');
+  }
+}
 function persist(nowMs: number): void {
   const s = loadState(nowMs);
   for (const day of Object.values(s.days)) {
@@ -466,17 +490,21 @@ function persist(nowMs: number): void {
   }
   s.updatedAtMs = nowMs;
   pruneOldDays(s, nowMs);
-  try {
-    if (!stateFileError) {
-      const file = usageFilePath();
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      const tmp = `${file}.tmp-${String(process.pid)}-${crypto.randomBytes(4).toString('hex')}`;
-      const fd = fs.openSync(tmp, 'w');
-      try { fs.writeFileSync(fd, compactState(s)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-      fs.renameSync(tmp, file);
-    }
-  } catch {
-    console.error('[free-tier] Could not persist usage file (mirror/in-memory still bind).');
+  persistDirty = true;
+  if (!persistTimer) {
+    persistTimer = setTimeout(() => {
+      persistTimer = null;
+      if (!persistDirty) return;
+      persistDirty = false;
+      // Async write off the admission path; coalesce behind in-flight.
+      const run = async (): Promise<void> => {
+        const { atomicWriteFile } = await import('./atomicFile.ts');
+        if (!stateFileError) await atomicWriteFile(usageFilePath(), compactState(loadState(Date.now())));
+      };
+      persistInFlight = (persistInFlight ?? Promise.resolve()).catch(() => undefined).then(run)
+        .catch(() => console.error('[free-tier] Could not persist usage file (mirror/in-memory still bind).'));
+    }, 1000);
+    persistTimer.unref?.();
   }
   // A28-L6: mirror saves debounced/coalesced (metrics only).
   mirrorQueuedMs = nowMs;
@@ -490,6 +518,8 @@ function persist(nowMs: number): void {
 }
 
 export function flushFreeTierPersist(): void {
+  if (persistTimer) { clearTimeout(persistTimer); persistTimer = null; }
+  if (persistDirty) { persistDirty = false; writeStateFileSync(Date.now()); }
   if (mirrorTimer) {
     clearTimeout(mirrorTimer);
     mirrorTimer = null;
@@ -573,6 +603,7 @@ export async function ensureFreeTierCapsReady(nowMs: number = Date.now()): Promi
 /** Flush pending mirror save (tests / graceful shutdown). */
 export async function flushFreeTierCaps(): Promise<void> {
   flushFreeTierPersist();
+  if (persistInFlight) await persistInFlight;
   if (pendingMirrorSave) await pendingMirrorSave;
 }
 

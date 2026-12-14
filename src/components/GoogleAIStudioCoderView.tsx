@@ -161,6 +161,8 @@ interface ProjectFilesPayload {
   // CLI-M5: the server caps the file list (80 files / 1.5 MB) — when
   // true the preview/explorer hold only a partial file set.
   truncated?: boolean;
+  template?: string;
+  skippedFiles?: string[];
 }
 
 /** A26-C2: content signature for project-files payloads — identical
@@ -170,13 +172,22 @@ export function projectFilesSignature(pf: ProjectFilesPayload | null | undefined
   if (!pf) return 'null';
   const filePart = Object.keys(pf.files || {}).sort().map((k) => {
     const v = pf.files[k] || '';
-    let h = 2166136261;
-    for (let i = 0; i < v.length; i += 1) { h ^= v.charCodeAt(i); h = Math.imul(h, 16777619); }
-    return `${k}:${String(v.length)}:${(h >>> 0).toString(16)}`;
+    // C20-M11: two independent 32-bit hashes (64-bit combined).
+    let h = 2166136261; let d = 5381;
+    for (let i = 0; i < v.length; i += 1) {
+      const c = v.charCodeAt(i);
+      h ^= c; h = Math.imul(h, 16777619);
+      d = (Math.imul(d, 33) ^ c) >>> 0;
+    }
+    return `${k}:${String(v.length)}:${(h >>> 0).toString(16)}.${d.toString(16)}`;
   }).join('|');
+  // C20-M11: dependency VALUES, template, skippedFiles all count.
+  const depPart = Object.keys(pf.dependencies || {}).sort()
+    .map((k) => `${k}@${pf.dependencies[k]}`).join(',');
   return [pf.exists ? '1' : '0', pf.isReactProject ? '1' : '0', pf.entry || '',
-    Object.keys(pf.dependencies || {}).sort().join(','),
-    (pf.filePaths || []).join(','), pf.truncated ? 't' : '', filePart].join('::');
+    pf.template || '', depPart,
+    (pf.filePaths || []).join(','), pf.truncated ? 't' : '',
+    (pf.skippedFiles || []).join(','), filePart].join('::');
 }
 
 // ---- Unknown-JSON narrowing helpers -------------------------------------
@@ -672,9 +683,11 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   const applyProjectFiles = useCallback((nextPf: ProjectFilesPayload, notify: boolean) => {
     const sig = projectFilesSignature(nextPf);
     if (sig === projectFilesSigRef.current) return; // unchanged: keep identity, no parent churn
-    projectFilesSigRef.current = sig;
     setProjectFiles(nextPf);
+    // C20-M11: record signature only after parent notify succeeds —
+    // a failed save must not mark the payload as persisted.
     if (notify) onProjectFilesChangeRef.current?.(nextPf);
+    projectFilesSigRef.current = sig;
   }, []);
   // M5 (slice 26): restore-to-disk failure message — loadProjectFiles used
   // to claim in-memory files were on disk while the restore POST failed

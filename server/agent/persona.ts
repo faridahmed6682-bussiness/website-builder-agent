@@ -19,6 +19,7 @@
 // docs/CHAT_AGENT_SITE.md: isCloudEnabled(), readIdentityDoc(),
 // writeIdentityDoc(patch).
 import fs from 'fs/promises';
+import { atomicWriteFile } from './atomicFile.ts';
 import path from 'path';
 import { isOwnerKey, pairingFileStem } from './sessionOwnership.ts';
 
@@ -76,9 +77,7 @@ function legacyMemoryFileForOwner(ownerKey: string): string {
  * load silently reset the persona to defaults. */
 async function writeFileAtomic(file: string, text: string): Promise<void> {
   await fs.mkdir(DATA_DIR, { recursive: true });
-  const tmp = `${file}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
-  await fs.writeFile(tmp, text, 'utf-8');
-  await fs.rename(tmp, file);
+  await atomicWriteFile(file, text); // C20-M12
 }
 
 export type Personality = 'warm' | 'playful' | 'concise';

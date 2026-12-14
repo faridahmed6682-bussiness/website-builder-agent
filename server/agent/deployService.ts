@@ -11,6 +11,7 @@
 // Nothing here pretends: when Render is not wired up the job ends in
 // `setup-needed` with the exact one-time steps instead of a fake success.
 import fs from 'fs/promises';
+import { atomicWriteFile } from './atomicFile.ts';
 import { readCappedBodyText } from './cappedBody.ts';
 import { scrubKeyMaterial } from './keyScrub.ts';
 import { fetchAllowlisted } from './ssrfFetch.ts';
@@ -226,9 +227,7 @@ function capDeployJobs(records: Record<string, DeployJob>): Record<string, Deplo
 async function writeDeployJobsFile(records: Record<string, DeployJob>): Promise<void> {
   await fs.mkdir(path.dirname(DEPLOY_JOBS_FILE), { recursive: true });
   const capped = capDeployJobs(records);
-  const tmp = `${DEPLOY_JOBS_FILE}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
-  await fs.writeFile(tmp, JSON.stringify(capped, null, 2), 'utf-8');
-  await fs.rename(tmp, DEPLOY_JOBS_FILE);
+  await atomicWriteFile(DEPLOY_JOBS_FILE, JSON.stringify(capped, null, 2)); // C20-M12
 }
 
 /** R2-P2-S10-M3: strip undefined-valued keys before a Firestore
@@ -965,9 +964,7 @@ async function writeDeployServicesFile(records: Record<string, DeployServiceReco
   // the 200 most recently updated; the Firestore path is the primary
   // store and the file is only the outage fallback.
   const capped = capDeployServiceRecords(records);
-  const tmp = `${DEPLOY_SERVICES_FILE}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
-  await fs.writeFile(tmp, JSON.stringify(capped, null, 2), 'utf-8');
-  await fs.rename(tmp, DEPLOY_SERVICES_FILE);
+  await atomicWriteFile(DEPLOY_SERVICES_FILE, JSON.stringify(capped, null, 2)); // C20-M12
 }
 
 /** R4 F-06: keep the newest DEPLOY_SERVICES_MAX_RECORDS records by

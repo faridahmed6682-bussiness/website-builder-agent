@@ -49,9 +49,9 @@ export function atomicWriteFileSync(file: string, data: string | Buffer, opts?: 
   if (mode === undefined) {
     try { mode = fs.statSync(file).mode & 0o7777; } catch { /* new file */ }
   }
-  const tmp = `${file}.tmp-${String(process.pid)}-${crypto.randomBytes(4).toString('hex')}`;
+  const tmp = `${file}.tmp-${String(process.pid)}-${crypto.randomBytes(16).toString('hex')}`;
   try {
-    const fd = fs.openSync(tmp, 'w', mode ?? 0o666);
+    const fd = fs.openSync(tmp, 'wx', mode ?? 0o666); // C20-L6 O_EXCL: no pre-planted symlink tmp
     try { fs.writeFileSync(fd, data); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
     if (mode !== undefined) fs.chmodSync(tmp, mode);
     if (opts?.createOnly) {
@@ -97,9 +97,9 @@ async function atomicWriteFileLocked(file: string, data: string | Buffer, opts?:
   } else if (opts?.expectedMtimeMs !== undefined) {
     throw new Error(`File changed on disk since it was read (${path.basename(file)}) — re-read it and retry the edit.`);
   }
-  const tmp = `${file}.tmp-${String(process.pid)}-${crypto.randomBytes(4).toString('hex')}`;
+  const tmp = `${file}.tmp-${String(process.pid)}-${crypto.randomBytes(16).toString('hex')}`;
   try {
-    const handle = await fsp.open(tmp, 'w', mode ?? 0o666);
+    const handle = await fsp.open(tmp, 'wx', mode ?? 0o666); // C20-L6 O_EXCL
     try { await handle.writeFile(data); await handle.sync(); } finally { await handle.close(); }
     // B20-M7: mode must land before the rename (a restored secret file
     // was world-readable 0644); dir fsync so the rename itself is
@@ -181,6 +181,10 @@ export function loadJsonFilePreserving<T>(file: string, maxBytes = 4 * 1024 * 10
   try { raw = readFileSyncCapped(file, maxBytes); }
   catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    // C20-L6: an over-cap but possibly VALID file is not corrupt —
+    // preserving (renaming) it away stranded the real data in a
+    // backup nobody reads while callers created a fresh store.
+    if (err instanceof Error && err.message.startsWith('file too large:')) throw err;
     preserveCorruptFile(file);
     throw err;
   }

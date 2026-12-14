@@ -9,6 +9,7 @@
 // one whenever it finds + fixes an issue. The agent can also record one via
 // the save_lesson tool. The file is plain text — the user can read and edit it.
 import fs from 'fs/promises';
+import { atomicWriteFile } from './atomicFile.ts';
 import path from 'path';
 import { ownerKeyForPairing, pairingFileStem } from './sessionOwnership.ts';
 import { scrubKeyMaterial } from './keyScrub.ts';
@@ -181,38 +182,10 @@ async function recordLessonNow(error: string, fix: string, context?: string, own
   // name (pid + timestamp + random), like usage.ts — two concurrent saves
   // must never share one tmp path. The tmp sits beside the caller's own
   // lessons file (per-pairing), not the legacy file.
-  const tmp = `${file}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
-  // VER-L9: a failed persist must be LOUD, not swallowed — the old
-  // `.catch(() => {})` dropped lessons silently (a full disk or a
-  // permissions fault looked like "no lessons yet").
-  // Slice 17 M2: the old code caught the writeFile failure, logged it,
-  // and fell through to the rename unconditionally — a partial write
-  // (disk full / ENOSPC, the exact fault VER-L9 cites) was then
-  // promoted over the live lessons.md, destroying up to 64 KB of
-  // learned lessons while recordLesson returned normally. A failed
-  // write now aborts BEFORE the rename (best-effort tmp cleanup) and
-  // rethrows, so the caller sees the failure and the live file is
-  // untouched. The saveQueue chain logs it and keeps running.
   try {
-    await fs.writeFile(tmp, next, 'utf-8');
+    await atomicWriteFile(file, next); // C20-M12 fsync+dir fsync+cleanup
   } catch (err: unknown) {
     console.error('[lessons] Failed to persist lesson:', err instanceof Error ? err.message : String(err));
-    await fs.unlink(tmp).catch(() => {});
     throw err;
   }
-  // R2-P1-S17-L2: a failed rename must be LOUD like a failed write
-  // (same VER-L9 / slice-17-M2 rule) — the old code caught it, logged
-  // it, and returned normally, so recordLesson resolved, the
-  // save_lesson tool reported success, and the lesson was silently
-  // lost. Rethrow so the caller sees the rejection, and unlink the
-  // orphaned tmp file (the write-failure path already does this) so
-  // repeated rename failures do not accumulate lessons*.tmp-* files.
-  try {
-    await fs.rename(tmp, file);
-  } catch (err: unknown) {
-    console.error('[lessons] Failed to persist lesson:', err instanceof Error ? err.message : String(err));
-    await fs.unlink(tmp).catch(() => {});
-    throw err;
-  }
-
 }

@@ -85,11 +85,11 @@ const PAIRING = 'a1'.repeat(16);
 // back silently).
 // ---------------------------------------------------------------------------
 
-await check('constants: TTL 180s, cap 4, sweep 60s, child heap 96MB, cache bounds', () => {
+await check('constants: TTL 180s, cap 4, sweep 60s, child heap 64MB (C14-M1), cache bounds', () => {
   assert.strictEqual(MCP_IDLE_TTL_MS, 180_000);
   assert.strictEqual(MCP_MAX_LIVE_RUNTIMES, 4);
   assert.strictEqual(MCP_IDLE_SWEEP_MS, 60_000);
-  assert.strictEqual(MCP_CHILD_MAX_OLD_SPACE_MB, 96);
+  assert.strictEqual(MCP_CHILD_MAX_OLD_SPACE_MB, 64);
   assert.strictEqual(MCP_DECLARATION_CACHE_MAX_ENTRIES, 64);
   assert.ok(MCP_DECLARATION_CACHE_TTL_MS >= 60 * 60_000, 'cache TTL is a long backstop, not the idle TTL');
 });
@@ -423,7 +423,7 @@ await check('cache: handed-out arrays are copies; caller mutation cannot poison 
 });
 
 // Live spawn through the real buildTransport (no factory): proves
-// the --max-old-space-size=96 argv still initializes + lists a real
+// the --max-old-space-size=64 argv still initializes + lists a real
 // bundled server, and that the second list is a cache hit.
 await check('live: real sequential-thinking spawns with heap cap, then cache-serves', async () => {
   const def = { ...getServerDef('sequential-thinking')!, env: [], resolveCredentials: undefined };

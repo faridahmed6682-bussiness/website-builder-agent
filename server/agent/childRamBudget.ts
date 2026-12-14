@@ -58,6 +58,15 @@ function fireHeavyListeners(active: boolean): void {
 export async function enterHeavyChildMode(): Promise<void> {
   heavyRefCount += 1;
   if (heavyRefCount !== 1) return;
+  // C14-M1: admission is no longer admission-only for already-running
+  // children — wait (bounded) for excess daemons/scans to drain to
+  // the heavy-mode caps before the heavy child spawns. New daemon/
+  // scan spawns are already capped by heavy mode, so this converges;
+  // a long-lived daemon delays admission at most the bound.
+  const drainDeadline = Date.now() + 10_000;
+  while ((daemonActive > 1 || scanActive > 1) && Date.now() < drainDeadline) {
+    await new Promise((resolve) => { setTimeout(resolve, 250).unref?.(); });
+  }
   const pending: Array<Promise<void>> = [];
   for (const listener of [...heavyListeners]) {
     try {
@@ -71,7 +80,7 @@ export async function enterHeavyChildMode(): Promise<void> {
   // (closeRuntime is itself time-bounded; this is the outer guard).
   await Promise.race([
     Promise.allSettled(pending),
-    new Promise((resolve) => { setTimeout(resolve, 6_000).unref?.(); }),
+    new Promise((resolve) => { setTimeout(resolve, 12_000).unref?.(); }), // C06-L1 aligned with parallel close bound
   ]);
 }
 
@@ -86,6 +95,39 @@ export function scanChildCapForBudget(): number {
   return isHeavyChildModeActive() ? 1 : 2;
 }
 
+/** C14-L3: shared scan-child slot (ast-grep etc.) under the same
+ * budget as grep/find scans. Bounded queue + wait timeout + abort. */
+const scanWaiters: Array<() => void> = [];
+export async function withScanBudgetSlot<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (scanActive >= scanChildCapForBudget() || scanWaiters.length > 0) {
+    if (scanWaiters.length >= 16) throw new Error('Too many file scans are already queued — retry in a moment.');
+    await new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) { reject(new Error('File scan cancelled.')); return; }
+      const waiter = (): void => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); resolve(); };
+      const onAbort = (): void => {
+        const at = scanWaiters.indexOf(waiter);
+        if (at >= 0) scanWaiters.splice(at, 1);
+        clearTimeout(timer);
+        reject(new Error('File scan cancelled.'));
+      };
+      const timer = setTimeout(() => {
+        const at = scanWaiters.indexOf(waiter);
+        if (at >= 0) scanWaiters.splice(at, 1);
+        reject(new Error('Timed out waiting for a file-scan slot — retry in a moment.'));
+      }, 30_000);
+      timer.unref?.();
+      signal?.addEventListener('abort', onAbort, { once: true });
+      scanWaiters.push(waiter);
+    });
+  } else {
+    scanActive += 1;
+  }
+  try { return await fn(); } finally {
+    const next = scanWaiters.shift();
+    if (next && scanActive <= scanChildCapForBudget()) next();
+    else { scanActive = Math.max(0, scanActive - 1); if (next) scanWaiters.unshift(next); }
+  }
+}
 export function noteScanChildStarted(): void { scanActive += 1; }
 export function noteScanChildFinished(): void { scanActive = Math.max(0, scanActive - 1); }
 
@@ -93,7 +135,7 @@ export function noteScanChildFinished(): void { scanActive = Math.max(0, scanAct
  * (min 2) while a heavy child runs — daemons already running are
  * never killed, only new spawns are refused past the reduced cap. */
 export function daemonCapForBudget(normalCap: number): number {
-  return isHeavyChildModeActive() ? Math.max(2, Math.floor(normalCap / 2)) : normalCap;
+  return isHeavyChildModeActive() ? 1 : normalCap; // C14-M1
 }
 
 export function noteDaemonStarted(): void { daemonActive += 1; }

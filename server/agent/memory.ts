@@ -566,6 +566,19 @@ export async function deleteLocalChatFiles(sessionId: string): Promise<boolean> 
   if (sessionId === safeSessionId(sessionId)) {
     await fs.rm(legacyChatPath(sessionId), { force: true }).catch(() => { ok = false; });
   }
+  // C20-M5: also the chat's images and .corrupt-*/tmp backups.
+  try {
+    const stem = projectDirStem(sessionId);
+    for (const name of await fs.readdir(CHAT_IMAGES_DIR).catch(() => [] as string[])) {
+      if (name.startsWith(`${stem}-`)) await fs.rm(path.join(CHAT_IMAGES_DIR, name), { force: true }).catch(() => { ok = false; });
+    }
+    const base = path.basename(chatPath(sessionId));
+    for (const name of await fs.readdir(CHATS_DIR).catch(() => [] as string[])) {
+      if (name.startsWith(`${base}.corrupt-`) || name.startsWith(`${base}.tmp-`)) {
+        await fs.rm(path.join(CHATS_DIR, name), { force: true }).catch(() => { ok = false; });
+      }
+    }
+  } catch { ok = false; }
   return ok;
 }
 

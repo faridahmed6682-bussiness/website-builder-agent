@@ -63,6 +63,7 @@ export interface McpRpcRequest {
   tool?: string;
   args?: Record<string, unknown>;
   writesAllowed?: boolean;
+  gateProof?: { repoAllowlistChecked: boolean; keyMaterialScanDone: boolean };
 }
 
 export type McpRpcListBody =
@@ -303,16 +304,22 @@ function validateRequest(
  * object never keeps token values alive. A later retry passes a
  * fresh clone (each RPC builds one), so clearing cannot strand a
  * restart without credentials. */
-function defWithRequestCredentials(req: ValidatedRequest): McpServerDef {
+function defWithRequestCredentials(req: ValidatedRequest): { def: McpServerDef; clear: () => void } {
   let pending: McpSpawnCredentials | null = { env: req.env, args: req.spawnArgs };
   return {
-    ...req.def,
-    env: [],
-    resolveCredentials: async () => {
-      const creds = pending;
-      pending = null;
-      return creds;
+    def: {
+      ...req.def,
+      env: [],
+      resolveCredentials: async () => {
+        const creds = pending;
+        pending = null;
+        return creds;
+      },
     },
+    // C06-M5: clear in a finally after EVERY RPC settles — cap
+    // refusal / entry-missing / retry-after / queue-timeout paths
+    // never reach the hook, and the runtime retains this def clone.
+    clear: () => { pending = null; },
   };
 }
 
@@ -334,12 +341,9 @@ export async function handleMcpList(
   const validated = validateRequest(body, baseDefs);
   if (!validated.ok) return refuse(validated.error);
   const { req } = validated;
+  const credDef = defWithRequestCredentials(req);
   try {
-    const tools = await manager.listTools(
-      defWithRequestCredentials(req),
-      req.managerUid,
-      req.pairingId,
-    );
+    const tools = await manager.listTools(credDef.def, req.managerUid, req.pairingId);
     return { status: 200, body: { ok: true, tools } };
   } catch {
     // Manager methods are designed not to throw for per-server
@@ -347,7 +351,7 @@ export async function handleMcpList(
     // shape (empty list = server contributes no tools this turn).
     console.warn(`[mcp-rpc] worker list failed server=${req.def.id}`);
     return { status: 200, body: { ok: true, tools: [] } };
-  }
+  } finally { credDef.clear(); }
 }
 
 /** POST /internal/mcp/call — call one tool on the worker. Tool-level
@@ -392,6 +396,16 @@ export async function handleMcpCall(
   if (isMcpWriteTool(req.def.id, tool)) {
     if (req.def.id === 'supabase' && req.spawnArgs.includes('--read-only')) return refuse('supabase is read-only');
     if ((raw as Record<string, unknown>).writesAllowed !== true) return refuse('write tool refused without API write gate');
+    // C06-L6: github writes need the per-class gate verdicts AND pass
+    // a worker-side key-material re-scan of the whole args JSON.
+    if (req.def.id === 'github') {
+      const gp = (raw as Record<string, unknown>).gateProof as { repoAllowlistChecked?: unknown; keyMaterialScanDone?: unknown } | undefined;
+      if (gp?.repoAllowlistChecked !== true || gp?.keyMaterialScanDone !== true) {
+        return refuse('github write refused without gate proof');
+      }
+      KEY_MATERIAL_RE.lastIndex = 0;
+      if (KEY_MATERIAL_RE.test(argsJson)) return refuse('github write refused: key material in arguments');
+    }
   }
   // Pass3 C10-L9: worker-side GitHub write re-check beyond
   // create/fork — secret paths and key material in args refuse
@@ -430,9 +444,10 @@ export async function handleMcpCall(
     const pth = (args as Record<string, unknown>).path;
     if (typeof pth === 'string' && isSecretPath(pth)) return refuse('github read refused: secret path');
   }
+  const credDef = defWithRequestCredentials(req);
   try {
     const result = await manager.callTool(
-      defWithRequestCredentials(req),
+      credDef.def,
       tool,
       args as Record<string, unknown>,
       req.managerUid,
@@ -445,7 +460,7 @@ export async function handleMcpCall(
       status: 200,
       body: { ok: true, result: { ok: false, error: `MCP tool ${req.def.id}/${tool} failed on the worker.` } },
     };
-  }
+  } finally { credDef.clear(); }
 }
 
 /** Adapter for S05's registerMcpHandler hook: McpHandler is

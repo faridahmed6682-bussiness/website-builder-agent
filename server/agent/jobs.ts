@@ -14,6 +14,7 @@
 // (termux-wake-lock). For reliable overnight builds, Termux is the better
 // host; Render is fine for short jobs while the service is awake.
 import crypto from 'crypto';
+import { atomicWriteFile } from './atomicFile.ts';
 import { scrubKeyMaterial } from './keyScrub.ts';
 import fs from 'fs/promises';
 import path from 'path';
@@ -573,9 +574,7 @@ async function saveJobs(): Promise<void> {
 
 async function saveJobsNow(): Promise<void> {
   await fs.mkdir(DATA_DIR, { recursive: true });
-  const tmp = `${JOBS_FILE}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
-  await fs.writeFile(tmp, JSON.stringify(jobs, null, 2), 'utf-8');
-  await fs.rename(tmp, JOBS_FILE);
+  await atomicWriteFile(JOBS_FILE, JSON.stringify(jobs, null, 2)); // C20-M12
   // A09-M5: mirror every save to Firestore (best-effort, never throws).
   mirrorJobsToCloud();
 }
@@ -726,6 +725,16 @@ export async function getJob(id: string): Promise<Job | null> {
   await loadJobs();
   const found = jobs.find((j) => j.id === id);
   return found ? { ...found } : null; // A09-L6 copy
+}
+
+/** C20-M5/H2: remove every job referencing a deleted session (prompt+
+ * history in jobs.json + cloud mirror, re-runnable) and persist. */
+export async function deleteJobsForSession(sessionId: string): Promise<boolean> {
+  await loadJobs();
+  const before = jobs.length;
+  jobs = jobs.filter((j) => j.sessionId !== sessionId);
+  if (jobs.length === before) return true;
+  try { await saveJobs(); return true; } catch { return false; }
 }
 
 export async function cancelJob(id: string): Promise<boolean> {

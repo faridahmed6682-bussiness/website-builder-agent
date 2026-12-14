@@ -3,11 +3,24 @@ import type { NextFunction, Request, Response } from 'express';
 import http from 'http';
 import path from 'path';
 import fs from 'fs/promises';
-import { createReadStream, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'fs';
+import { createReadStream, lstatSync, readFileSync, statSync } from 'fs';
 import crypto from 'crypto';
-import { createGzip, gzipSync, gzip as gzipAsyncCb } from 'zlib';
+import { createGzip, gzip as gzipAsync } from 'zlib';
+/** C14-L1: honour q=0 — `gzip;q=0` means NOT acceptable. */
+function acceptsGzip(header: string | string[] | undefined): boolean {
+  const h = Array.isArray(header) ? header.join(',') : (header ?? '');
+  for (const part of h.split(',')) {
+    const [name, ...params] = part.trim().split(';').map((x) => x.trim());
+    if (name.toLowerCase() !== 'gzip' && name !== '*') continue;
+    const q = params.find((x) => x.startsWith('q='));
+    if (q && Number.parseFloat(q.slice(2)) === 0) continue;
+    return true;
+  }
+  return false;
+}
 import { exec, execFile } from 'child_process';
 import { promisify } from 'util';
+const gzipPromise = promisify(gzipAsync);
 import { pathToFileURL } from 'url';
 import dotenv from 'dotenv';
 import { loadOctokit } from './server/agent/lazyDeps.ts';
@@ -44,7 +57,9 @@ import { getGitHubConnection, getGitHubToken, getGitHubTokenWithError, isOAuthCo
 import { isGoogleSignInConfigured, verifyFirebaseIdToken, storeFirebaseIdentity, getGoogleConnection, disconnectFirebaseIdentity, getGoogleIdentity, isGoogleIdentityReadError, GOOGLE_IDENTITY_READ_FAILED, adoptLegacyIdentityForPairing, isDeployedEnvironment, roleForEmail, readLegacyIdentity } from './server/agent/googleSignIn.ts';
 import { canRestoreServerKeys, isKeyPoolReadFailed, isKeyPoolDocInvalid, isPoolStoreAvailable, probeKeyPoolStore } from './server/agent/userKeyPools.ts';
 import { listCloudSessions, getCloudSession, saveCloudSession, deleteCloudSession } from './server/agent/cloudSessions.ts';
-import { claimSession, projectDirStem, countSessionsForOwner, hasSessionAccessNoClaim, listSessionIdsForOwner, withProjectDirLock } from './server/agent/sessionOwnership.ts';
+import { claimSession, projectDirStem, countSessionsForOwner, hasSessionAccessNoClaim, listSessionIdsForOwner, withProjectDirLock, releaseSessionClaim } from './server/agent/sessionOwnership.ts';
+import { isSessionTombstoned, markSessionTombstoned } from './server/agent/sessionTombstones.ts';
+import { atomicWriteFileSync } from './server/agent/atomicFile.ts';
 import { decodeStaticPath, isLoopbackAddress, validPort, trustProxyEnabled, isCrossSiteMutation, mintShareToken, verifyShareToken, shareTokenExpiry, normalizeRoutePath, throttleIpKey, makeLogLimiter, SlidingWindowBuckets, checkTwoBucketSets, normalizeStaticSegment, verifiedShareBucketKey, apiGuardFamily, ReservationLedger } from './server/agent/auditPass1Guards.ts';
 import { startDeploy, getDeployJob, deployStatus, restoreDeployJobs, cancelDeployJob, flushDeployJobPersists, stopDeployProducers } from './server/agent/deployService.ts';
 import { deployHtmlFile, refreshBlogRssForSessionDir } from './server/agent/websiteDeployer.ts';
@@ -79,7 +94,7 @@ import { ensureSessionAccess, ensureSessionOwnersReady, flushSessionOwnersToClou
 import { isSecretBasename, isArchiveExcludedPath, hasSecretDirSegment, isSecretPath } from './server/agent/secretDenyList.ts';
 import { gitHardenedEnv, installChildEnv } from './server/agent/childEnv.ts';
 import { canonicalizePath, canonicalInside } from './server/agent/pathSafety.ts';
-import { createJob, listJobs, getJob, cancelJob, cancelJobsForPairing, startJobWorker, stopJobWorker, flushJobsToCloud, JOB_QUEUE_FULL_MESSAGE, JOB_PAIRING_QUOTA_MESSAGE, MAX_JOB_PROMPT_CHARS, JobDeferredError, referencedJobPairingIds, type Job } from './server/agent/jobs.ts';
+import { createJob, listJobs, getJob, cancelJob, cancelJobsForPairing, deleteJobsForSession, startJobWorker, stopJobWorker, flushJobsToCloud, JOB_QUEUE_FULL_MESSAGE, JOB_PAIRING_QUOTA_MESSAGE, MAX_JOB_PROMPT_CHARS, JobDeferredError, referencedJobPairingIds, type Job } from './server/agent/jobs.ts';
 import { mountRouter, routerStatus, routerUsageSummary, flushRouterUsage } from './server/router/index.ts';
 import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion, flushPersistedUsage } from './server/agent/usage.ts';
 import { addRouterKey, addRouterKeysBulk, isRouterKeyDuplicate, invalidatePoolDuplicateCache, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo, hasAnyRouterKey, hasOwnRouterKey, type RouterProvider } from './server/router/keys.ts';
@@ -127,6 +142,7 @@ import {
   interruptStaleRunningCheckpoint,
   listActiveTurnsForOwner,
   listRunningTurnIds,
+  listRunningTurnSessionIds,
   forceFinalizeStuckTurn,
   flushTurnCheckpointWrites,
   deleteTurnCheckpoint,
@@ -1500,7 +1516,7 @@ export async function startServer() {
       // B14-M2: gzip large JSON responses (project-files captures,
       // session lists) — previously only static text assets were
       // compressed. Small bodies and non-gzip clients untouched.
-      if (req.method === 'GET' && res.statusCode !== 429 && /\bgzip\b/.test(String(req.headers['accept-encoding'] ?? '')) && !res.headersSent && !res.getHeader('Content-Encoding')) {
+      if (req.method === 'GET' && res.statusCode !== 429 && acceptsGzip(req.headers['accept-encoding']) && !res.headersSent && !res.getHeader('Content-Encoding')) {
         try {
           const text = JSON.stringify(body) ?? 'null';
           if (text.length > 8192) {
@@ -1528,22 +1544,17 @@ export async function startServer() {
                 jsonGzipCacheBytes += gz.length;
               }
             };
-            if (text.length <= 256 * 1024) {
-              const gz = gzipSync(text);
-              storeGz(gz);
-              sendGz(gz);
-              return res;
-            }
+            // C14-L1: async gzip off the event loop (bounded in-flight).
             if (jsonGzipInFlight < 4) {
               jsonGzipInFlight += 1;
-              gzipAsyncCb(text, (err, gz) => {
+              void gzipPromise(text).then((gz) => {
                 jsonGzipInFlight -= 1;
-                if (err || res.headersSent || res.writableEnded) {
-                  if (!res.headersSent && !res.writableEnded) origJson(body);
-                  return;
-                }
+                if (res.headersSent || res.writableEnded) return;
                 storeGz(gz);
                 sendGz(gz);
+              }).catch(() => {
+                jsonGzipInFlight -= 1;
+                if (!res.headersSent && !res.writableEnded) origJson(body);
               });
               return res;
             }
@@ -2444,8 +2455,7 @@ export async function startServer() {
     } catch { /* generate below */ }
     const generated = crypto.randomBytes(32).toString('hex');
     try {
-      mkdirSync(path.dirname(file), { recursive: true });
-      writeFileSync(file, generated + '\n', { mode: 0o600 });
+      atomicWriteFileSync(file, generated + '\n', { mode: 0o600 }); // C20-M12
     } catch { /* in-memory secret still binds this boot */ }
     shareTokenSecretCache = generated;
     return generated;
@@ -5656,6 +5666,7 @@ export async function startServer() {
           if (isForbiddenProjectFile(rel) || isForbiddenToolFile(rel)) { noteSkippedOnce(rel); continue; }
           const full = path.join(dir, entry.name);
           if (!isPathInside(projectDir, full)) continue;
+          if (entry.isSymbolicLink()) { noteSkippedOnce(rel); continue; } // C20-M7
           if (entry.isDirectory()) {
             await collect(full, rel, depth + 1);
           } else if (entry.isFile()) {
@@ -5818,8 +5829,9 @@ export async function startServer() {
       );
       if (total > MAX_OWNER_PROJECT_BYTES) break;
     }
-    if (ownerProjectBytesCache.size > 1000) ownerProjectBytesCache.clear();
+    ownerProjectBytesCache.delete(owner);
     ownerProjectBytesCache.set(owner, { bytes: total, at: Date.now() });
+    while (ownerProjectBytesCache.size > 500) ownerProjectBytesCache.delete(ownerProjectBytesCache.keys().next().value as string); // C14-L4
     return total;
   }
   type ProjectReservation =
@@ -5897,6 +5909,7 @@ export async function startServer() {
       if (!rawId || rawId === '.' || rawId.includes('/') || rawId.includes('\\') || rawId.includes('..')) {
         return res.status(400).json({ error: 'Invalid project id.' });
       }
+      if (isSessionTombstoned(rawId)) return res.status(410).json({ error: 'This chat was deleted.' }); // C20-H2
       const callerOwner = ownerKeyForPairing(resolvePairingId(req));
       const existingOwner = getSessionOwner(rawId);
       if (existingOwner && !ownerMatches(existingOwner, callerOwner)) {
@@ -7936,7 +7949,9 @@ service cloud.firestore {
         modifiedFiles: Array.isArray(body.modifiedFiles) ? body.modifiedFiles : [],
         actionSteps: Array.isArray(body.actionSteps) ? body.actionSteps : [],
         projectFiles: isRecord(body.projectFiles) ? (body.projectFiles as any) : undefined,
+        expectedVersion: typeof body.expectedVersion === 'number' ? body.expectedVersion : undefined,
       };
+      if (isSessionTombstoned(rawId)) return res.status(409).json({ success: false, stale: true, deleted: true, id: rawId }); // C20-H2
 
       const result = await saveCloudSession(uid, sessionDoc);
       // B20-H4: stale snapshot rejected — 409 so the client knows a
@@ -7960,6 +7975,7 @@ service cloud.firestore {
       const rawId = req.params.id || '';
       if (!rawId) return res.status(400).json({ error: 'Session ID is required.' });
 
+      await markSessionTombstoned(rawId); // C20-H2 server registry tombstone
       const ok = await deleteCloudSession(uid, rawId);
       // B20-L3: failure is a real HTTP failure, not 200 {success:false}.
       if (!ok) return res.status(502).json({ success: false, error: 'Cloud session delete failed.' });
@@ -7984,8 +8000,18 @@ service cloud.firestore {
     }
     const parts: Record<string, boolean> = {};
     const run = async (name: string, fn: () => Promise<unknown>): Promise<void> => {
-      try { const r = await fn(); parts[name] = r !== false; } catch { parts[name] = false; }
+      // C20-M5: per-part timeout — a hung Firestore delete must not
+      // hang the sidebar action forever.
+      try {
+        const r = await Promise.race([fn(), new Promise<never>((_r, reject) => setTimeout(() => reject(new Error('delete timeout')), 10_000))]);
+        parts[name] = r !== false;
+      } catch { parts[name] = false; }
     };
+    // C20-H2: tombstone FIRST + cancel any in-flight turn so writers
+    // racing the delete are refused instead of resurrecting the chat.
+    await run('tombstone', () => markSessionTombstoned(rawId));
+    try { cancelTurn(rawId); } catch { /* no live turn */ }
+    await run('jobs', () => deleteJobsForSession(rawId));
     await run('chatFile', () => deleteLocalChatFiles(rawId));
     await run('perChatMemory', () => deletePerChatMemory(rawId));
     await run('durableConversation', () => deleteCloudConversation(rawId));
@@ -8004,6 +8030,12 @@ service cloud.firestore {
       if (!isPathInside(versionsDir, sessionVersionsDir)) return false;
       await fs.rm(sessionVersionsDir, { recursive: true, force: true });
       return true;
+    });
+    // C20-M5: drop the session-owner registry entry last (ownership
+    // was already verified above).
+    await run('sessionOwner', async () => {
+      releaseSessionClaim(rawId, ownerKeyForPairing(resolvePairingId(req)));
+      return getSessionOwner(rawId) === null;
     });
     const success = Object.values(parts).every(Boolean);
     return res.status(success ? 200 : 502).json({ success, parts });
@@ -10501,9 +10533,10 @@ service cloud.firestore {
     // Union B28-H4/B14-M2: throttled (above) + precompressed cache
     // bounded 8 MB total, ETag/304, stat revalidated every 30 s.
     const gzipCache = new Map<string, { etag: string; mtimeMs: number; size: number; checkedAt: number; body: Buffer }>();
+    const gzipInflight = new Map<string, Promise<Buffer>>();
     let gzipCacheBytes = 0;
     app.use((req, res, next) => {
-      if (req.method !== 'GET' || !/\bgzip\b/.test(String(req.headers['accept-encoding'] ?? ''))) { next(); return; }
+      if (req.method !== 'GET' || !acceptsGzip(req.headers['accept-encoding'])) { next(); return; }
       // B15-L5: no .map (sourcemaps must not be served if a future
       // build emits them into dist).
       if (!/\.(?:js|css|html|json|svg|txt)$/.test(req.path)) { next(); return; }
@@ -10531,29 +10564,49 @@ service cloud.firestore {
       appendVary(res, 'Accept-Encoding');
       const cached = gzipCache.get(filePath);
       if (cached && cached.etag === etag) {
+        // C14-L1: touch-on-hit LRU.
+        gzipCache.delete(filePath); gzipCache.set(filePath, cached);
         res.setHeader('Content-Length', String(cached.body.length));
         res.end(cached.body);
         return;
       }
       if (st && st.size <= 2 * 1024 * 1024) {
-        try {
-          const body = gzipSync(readFileSync(filePath));
-          if (cached) { gzipCacheBytes -= cached.body.length; gzipCache.delete(filePath); }
-          while (gzipCacheBytes + body.length > 8 * 1024 * 1024 && gzipCache.size > 0) {
-            const oldest = gzipCache.keys().next().value as string;
-            gzipCacheBytes -= gzipCache.get(oldest)?.body.length ?? 0;
-            gzipCache.delete(oldest);
-          }
-          if (body.length <= 8 * 1024 * 1024) {
-            gzipCache.set(filePath, { etag, mtimeMs: st.mtimeMs, size: st.size, checkedAt: nowMs, body });
-            gzipCacheBytes += body.length;
+        // C14-L1: async gzip + in-flight dedupe (N cold hits, one gzip).
+        const inflight = gzipInflight.get(filePath);
+        const job = inflight ?? (async (): Promise<Buffer> => {
+          const raw = await fs.readFile(filePath);
+          return gzipPromise(raw);
+        })();
+        if (!inflight) {
+          gzipInflight.set(filePath, job);
+          void job.catch(() => undefined).finally(() => gzipInflight.delete(filePath));
+        }
+        void job.then((body) => {
+          if (res.writableEnded) return;
+          const cur = gzipCache.get(filePath);
+          if (!cur || cur.etag !== etag) {
+            if (cur) { gzipCacheBytes -= cur.body.length; gzipCache.delete(filePath); }
+            while (gzipCacheBytes + body.length > 8 * 1024 * 1024 && gzipCache.size > 0) {
+              const oldest = gzipCache.keys().next().value as string;
+              gzipCacheBytes -= gzipCache.get(oldest)?.body.length ?? 0;
+              gzipCache.delete(oldest);
+            }
+            if (body.length <= 8 * 1024 * 1024) {
+              gzipCache.set(filePath, { etag, mtimeMs, size, checkedAt: nowMs, body });
+              gzipCacheBytes += body.length;
+            }
           }
           res.setHeader('Content-Length', String(body.length));
           res.end(body);
-          return;
-        } catch { /* fall through to streaming */ }
+        }).catch(() => { if (!res.headersSent) next(); });
+        return;
       }
-      createReadStream(filePath).pipe(createGzip()).pipe(res);
+      const srcStream = createReadStream(filePath);
+      const gzStream = createGzip();
+      srcStream.on('error', () => { gzStream.destroy(); if (!res.headersSent) next(); else res.destroy(); });
+      gzStream.on('error', () => { srcStream.destroy(); res.destroy(); });
+      res.on('close', () => { srcStream.destroy(); gzStream.destroy(); });
+      srcStream.pipe(gzStream).pipe(res);
     });
     app.use(express.static(distPath, { setHeaders: distStaticSetHeaders(distPath) }));
     app.get('*', (req, res) => {
@@ -10779,22 +10832,23 @@ service cloud.firestore {
     // Pass2 B01-L5: unique sentinel — a void flush resolving
     // undefined used to read as a timeout and log a false failure.
     const SHUTDOWN_TIMEOUT = Symbol('shutdown-timeout');
-    // Pass3 merge (C01-M8 + C09-M4): per-phase budgets sum inside the
-    // 10 s grace (final phase reserved for file-store mirrors), and
-    // each flush is also capped by the time actually remaining
-    // before the forced-exit deadline (1.5 s reserve).
-    const PHASE_BUDGETS_MS = [2500, 4500, 1500];
-    const withTimeout = async <T>(p: Promise<T>, label: string, budgetMs: number): Promise<T | typeof SHUTDOWN_TIMEOUT> => {
-      const remainingMs = Math.max(250, 10_000 - (Date.now() - shutdownStartedAt) - 1500);
+    // Pass3 merge (C01-M8 + C09-M4 + C20-H4): ONE global 9 s deadline
+    // budgeted per phase; final phase reserved for file-store
+    // mirrors. Three phases post-F3a (mirrors share phase 2).
+    const shutdownDeadline = Date.now() + 9000;
+    const phaseBudgetsMs = [2500, 4500, 1500];
+    let phaseDeadline = shutdownDeadline;
+    const withTimeout = async <T>(p: Promise<T>, label: string): Promise<T | typeof SHUTDOWN_TIMEOUT> => {
       let timer: NodeJS.Timeout | undefined;
+      const budget = Math.max(100, Math.min(phaseDeadline, shutdownDeadline) - Date.now());
       try {
         return await Promise.race([
           p,
           new Promise<typeof SHUTDOWN_TIMEOUT>((resolve) => {
             timer = setTimeout(() => {
-              console.error(`[shutdown] ${label} timed out — continuing shutdown.`);
+              console.error(`[shutdown] ${label} timed out after ${String(budget)}ms — continuing shutdown.`);
               resolve(SHUTDOWN_TIMEOUT);
-            }, Math.min(budgetMs, remainingMs));
+            }, budget);
           }),
         ]);
       } finally {
@@ -10815,7 +10869,10 @@ service cloud.firestore {
         ['voice live sessions', () => closeAllVoiceLiveSessions()],
         ['MCP servers', () => getMcpManager().closeAll()],
         ['nexus scheduler', () => stopNexusSchedulerAndFlush()],
-        ['background daemons', () => stopAllBackgroundTasks(5000)],
+        ['background daemons', () => stopAllBackgroundTasks(2000)],
+        // C20-H4: stop turn producers in phase 1 so they cannot keep
+        // writing after their flush phase ran.
+        ['live turns', async () => { for (const id of listRunningTurnSessionIds()) { try { cancelTurn(id); } catch { /* ignore */ } } }],
       ],
       [
         ['nexus store', () => flushStoreSave()],
@@ -10846,11 +10903,20 @@ service cloud.firestore {
         ['file store mirrors', () => flushFileStoreMirrors()],
       ],
     ];
-    for (let phaseIndex = 0; phaseIndex < phases.length; phaseIndex += 1) {
-      const phase = phases[phaseIndex];
+    for (let pi = 0; pi < phases.length; pi++) {
+      const phase = phases[pi];
+      phaseDeadline = Math.min(shutdownDeadline, Date.now() + (phaseBudgetsMs[pi] ?? 1500));
       const results = await Promise.allSettled(phase.map(async ([label, fn]) => {
-        const r = await withTimeout(fn(), label, PHASE_BUDGETS_MS[phaseIndex] ?? 2000);
+        const r = await withTimeout(fn(), label);
         if (r === SHUTDOWN_TIMEOUT) throw new Error('timed out');
+        // C20-H4: inspect flush statuses — 'failed'/'timed-out'/'gated'
+        // and non-empty failure lists are logged, never silent.
+        if (typeof r === 'string' && r !== 'saved' && r !== 'idle') {
+          console.error(`[shutdown] flush ${label} finished with status: ${r}`);
+        }
+        if (Array.isArray(r) && r.length > 0) {
+          console.error(`[shutdown] flush ${label} failed for: ${r.join(', ')}`);
+        }
         return label;
       }));
       results.forEach((r, i) => {

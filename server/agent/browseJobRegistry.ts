@@ -26,6 +26,7 @@
 // fail closed on the missing record.
 
 import fs from 'fs';
+import { atomicWriteFile } from './atomicFile.ts';
 import path from 'path';
 import { CoalescingMirrorSaver, type CloudMirror, type MirrorFlushStatus } from './cloudMirror.ts';
 
@@ -238,10 +239,7 @@ async function doSaveBrowseJobs(): Promise<boolean> {
   const snapshot: Record<string, BrowseJobRecord> = {};
   for (const [id, rec] of browseJobs) snapshot[id] = rec;
   try {
-    await fs.promises.mkdir(path.dirname(file), { recursive: true });
-    const tmp = `${file}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
-    await fs.promises.writeFile(tmp, JSON.stringify(snapshot, null, 2), 'utf-8');
-    await fs.promises.rename(tmp, file);
+    await atomicWriteFile(file, JSON.stringify(snapshot, null, 2)); // C20-M12
     if (browseJobsMirror) browseJobsSaver.enqueue(browseJobsMirror, snapshot, Date.now());
     return true;
   } catch (err: unknown) {

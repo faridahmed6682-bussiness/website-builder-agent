@@ -246,12 +246,17 @@ try {
     assert.equal(leaked.length, 0, `token value appeared in console output: ${leaked.join(' | ')}`);
   });
 
-  await check('a corrupt stored-token file resolves to null, never a crash', async () => {
+  await check('a corrupt stored-token file is transient (C06-M4), not revocation', async () => {
     // Corrupt the PAIRED file (the legacy file is unreachable from the
     // MCP path since F3, so corrupting it would prove nothing here).
     await fs.writeFile(path.join(TMP_DIR, 'data', `github-token-${TEST_PAIRING_ID}.enc.json`), '{not json', 'utf-8');
-    const resolved = await githubMcp.resolveGitHubMcpToken(TEST_PAIRING_ID);
-    assert.equal(resolved, null, 'an unreadable token file must read as null, not throw');
+    // C06-M4: a token-store read failure must NOT read as "not
+    // connected" (that purged declarations / looked like revocation);
+    // it throws the transient marker the registry stale-serves on.
+    await assert.rejects(
+      () => githubMcp.resolveGitHubMcpToken(TEST_PAIRING_ID),
+      /temporarily unreachable/,
+    );
   });
 } finally {
   console.log = realLog;

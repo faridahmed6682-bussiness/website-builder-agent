@@ -692,7 +692,7 @@ async function serverStatus(
     // B06-L1: EFFECTIVE values (doc ?? env / doc ∪ env), mirroring
     // the resolvers — the UI must not show read-only/no-repos while
     // spawn is writable, nor hide that a doc save flips env writes.
-    ...(serverId === 'github' ? { allowedRepos: [...new Set([...(doc?.allowedRepos ?? []), ...mcpEnvAllowedRepos()])] } : {}),
+    ...(serverId === 'github' ? { allowedRepos: configError ? [] : [...new Set([...(doc?.allowedRepos ?? []), ...mcpEnvAllowedRepos()])] } : {}), // C06-L3
     ...(serverId === 'supabase' || serverId === 'stripe' || serverId === 'railway'
       ? { writeEnabled: configError ? false : doc ? doc.writeEnabled === true : mcpEnvWriteEnabled(serverId) }
       : {}),

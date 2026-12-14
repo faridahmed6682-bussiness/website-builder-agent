@@ -178,7 +178,7 @@ import {
   shouldDeferCloudPull,
   templateFailureNote,
 } from './lib/frontendCore';
-import { STATIC_TEMPLATES, type StaticTemplate } from './lib/templates';
+import type { StaticTemplate } from './lib/templates'; // C14-L2: data lazy-loaded
 import { newSessionId } from './lib/sessionId';
 import { ActionStep } from './types/secrets';
 import { 
@@ -195,6 +195,7 @@ import {
   type ChatSession,
   type PersistedProjectFiles,
   parseActionSteps,
+  onSessionsChangedElsewhere,
 } from './lib/db';
 import {
   syncSessionToCloud,
@@ -745,7 +746,43 @@ export default function App() {
   // only the profile (name/email/picture/role) — the ID token is POSTed
   // once for the server exchange and never stored.
   const googleAuth = useGoogleAuth();
-  useEffect(() => { setDraftAccountScope(googleAuth.user?.uid ?? null); }, [googleAuth.user]);
+  useEffect(() => {
+    setDraftAccountScope(googleAuth.user?.uid ?? null);
+    // C20-L1: reload composer draft for the new account scope when
+    // the composer is untouched/empty.
+    setInput((cur) => (cur ? cur : loadDraftFor(currentSessionIdRef.current)));
+  }, [googleAuth.user]);
+  // C20-M7/M8: surface cloud truncation, storage failure, cloud
+  // conflicts; reload session list on cross-tab changes.
+  useEffect(() => {
+    const onTruncated = (): void => { setActionLog('⚠ ক্লাউড কপি আকারের সীমায় ছোট করা হয়েছে — কিছু ফাইল/বার্তা ক্লাউডে নেই।'); };
+    const onStorage = (): void => { setActionLog('⚠ ব্রাউজার স্টোরেজে লেখা যাচ্ছে না — সেটিংস/ড্রাফট সংরক্ষিত নাও হতে পারে।'); };
+    const onConflict = (ev: Event): void => {
+      const detail = (ev as CustomEvent<{ deleted?: boolean }>).detail;
+      setActionLog(detail?.deleted
+        ? '⚠ এই চ্যাট অন্য ট্যাব/ডিভাইস থেকে মুছে ফেলা হয়েছে।'
+        : '⚠ অন্য ট্যাব/ডিভাইসে নতুন কপি আছে — সেটাই রাখা হয়েছে।');
+    };
+    window.addEventListener('nexus-cloud-truncated', onTruncated);
+    window.addEventListener('nexus-storage-unavailable', onStorage);
+    window.addEventListener('nexus-cloud-conflict', onConflict);
+    const off = onSessionsChangedElsewhere((id) => {
+      try { window.dispatchEvent(new CustomEvent('nexus-sessions-changed-elsewhere', { detail: { id } })); } catch { /* no window */ }
+    });
+    return () => {
+      window.removeEventListener('nexus-cloud-truncated', onTruncated);
+      window.removeEventListener('nexus-storage-unavailable', onStorage);
+      window.removeEventListener('nexus-cloud-conflict', onConflict);
+      off();
+    };
+  }, []);
+  // C14-L2: templates chunk loads only when home/empty state shows.
+  const [staticTemplates, setStaticTemplates] = useState<StaticTemplate[]>([]);
+  useEffect(() => {
+    let live = true;
+    void import('./lib/templates').then((m) => { if (live) setStaticTemplates(m.STATIC_TEMPLATES); }).catch(() => undefined);
+    return () => { live = false; };
+  }, []);
   // B14-M7: render only the newest messages by default — a long
   // history re-rendered in full on every streaming preview tick.
   const [visibleMessageCount, setVisibleMessageCount] = useState(60);
@@ -4613,7 +4650,7 @@ export default function App() {
                   তৈরি করা ডিজাইন এক ক্লিকে বসিয়ে নিন — মডেলের জন্য অপেক্ষা নেই, কোটা খরচ নেই। পরে চ্যাটে বললেই এডিট করা যাবে।
                 </p>
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 w-full">
-                  {STATIC_TEMPLATES.map((item) => (
+                  {staticTemplates.map((item) => (
                     <button
                       key={item.id}
                       onClick={() => void handleUseTemplate(item)}

@@ -53,6 +53,7 @@ import {
   MCP_IDLE_SWEEP_MS,
   MCP_IDLE_TTL_MS,
   MCP_MAX_LIVE_RUNTIMES,
+  isMcpConfigTransientError,
   type McpListedTool,
   type McpServerDef,
   type McpServerId,
@@ -160,6 +161,10 @@ interface ServerRuntime {
    * cached, never declared, never called). */
   capRefused: boolean;
   tmpDir?: string;
+  /** C06-L5: transport closed while starting. */
+  exitedDuringStart?: boolean;
+  /** C06-M6: retire after last in-flight call settles. */
+  retireAfterInFlight?: boolean;
 }
 
 function runtimeKey(uid: string, serverId: string, pairingId?: string | null): string {
@@ -250,37 +255,41 @@ export class McpClientManager {
   // B06-H1/B14-H1: a manager first created DURING a verify/heavy job
   // starts capped at 1 — the refcount lives in childRamBudget, not
   // only in whoever happened to exist when the job started.
-  private verifyRamMode = isHeavyChildModeActive();
+  /** C06-M1: explicit verify flag only — effective mode is DERIVED
+   * (explicit || heavy-child mode) so verify exit cannot uncap MCP
+   * beside a still-running heavy child, nor vice versa. */
+  private explicitVerifyRamMode = false;
   private budgetAttached = false;
+  private budgetUnregister: (() => void) | null = null;
+  /** C06-M3: runtimes whose close timed out — counted against the
+   * cap until process exit is observed. */
+  private readonly orphanRuntimes = new Set<ServerRuntime>();
   /** Join the joint child-RAM budget (B14-H1): heavy-child admission
    * evicts idle MCP children + caps at 1; heavy exit restores cap.
    * Idempotent; called for the process-wide managers (API + worker). */
   attachToChildRamBudget(): void {
     if (this.budgetAttached) return;
     this.budgetAttached = true;
-    if (isHeavyChildModeActive()) this.setVerifyRamMode(true);
-    onHeavyChildModeChange(async (active) => {
+    this.budgetUnregister = onHeavyChildModeChange(async (active) => {
       if (active) await this.evictIdleForVerify();
-      else this.setVerifyRamMode(false);
+      // C06-M1: no explicit uncap on heavy exit — derived mode
+      // recomputes from explicit-verify || heavy.
     });
   }
   /** Test/observability: is the cap-1 RAM mode currently on? */
-  verifyRamModeActive(): boolean { return this.verifyRamMode; }
-  /** A06-H2: while a verify job runs on this worker, MCP cap drops
-   * to 1 live child (joint 512MB budget). */
-  setVerifyRamMode(on: boolean): void { this.verifyRamMode = on; }
-  private effectiveCap(): number { return this.verifyRamMode ? Math.min(1, this.maxLiveRuntimes) : this.maxLiveRuntimes; }
+  verifyRamModeActive(): boolean { return this.explicitVerifyRamMode || isHeavyChildModeActive(); }
+  setVerifyRamMode(on: boolean): void { this.explicitVerifyRamMode = on; }
+  private effectiveCap(): number { return this.verifyRamModeActive() ? Math.min(1, this.maxLiveRuntimes) : this.maxLiveRuntimes; }
   /** Evict every idle (non-busy, non-starting) child; declarations
    * stay cached. Used before verify admission. */
   async evictIdleForVerify(): Promise<void> {
-    this.setVerifyRamMode(true);
     const toClose: ServerRuntime[] = [];
     for (const [key, rt] of [...this.runtimes.entries()]) {
       if (rt.status === 'starting' || rt.startPromise || rt.inFlight > 0) continue;
       if (!rt.client) continue;
       this.runtimes.delete(key); toClose.push(rt);
     }
-    for (const rt of toClose) { await this.closeRuntime(rt).catch(() => undefined); rt.status = 'down'; }
+    await Promise.all(toClose.map(async (rt) => { await this.closeRuntime(rt).catch(() => undefined); rt.status = 'down'; })); // C06-L1 parallel
   }
 
   constructor(opts: McpClientManagerOptions = {}) {
@@ -439,6 +448,16 @@ export class McpClientManager {
         inFlight: 0,
         capRefused: false,
       };
+      // C06-M5: cap the runtimes map — drop oldest down/failed
+      // entries (credential-rotation churn grew it unboundedly).
+      if (this.runtimes.size >= 64) {
+        for (const [k, old] of [...this.runtimes.entries()].sort((a, b) => a[1].lastUsedMs - b[1].lastUsedMs)) {
+          if (this.runtimes.size < 64) break;
+          if ((old.status === 'down' || old.status === 'failed') && !old.client && !old.startPromise && old.inFlight === 0) {
+            this.runtimes.delete(k);
+          }
+        }
+      }
       this.runtimes.set(key, rt);
     }
     return rt;
@@ -469,10 +488,7 @@ export class McpClientManager {
       this.runtimes.delete(key);
       toClose.push(rt);
     }
-    for (const rt of toClose) {
-      await this.closeRuntime(rt).catch(() => undefined);
-      rt.status = 'down';
-    }
+    await Promise.all(toClose.map(async (rt) => { await this.closeRuntime(rt).catch(() => undefined); rt.status = 'down'; }));
   }
 
   /** R2-P2-S21-M2: bound live children across all users. Beyond the
@@ -485,7 +501,7 @@ export class McpClientManager {
    * no longer all spawn before enforcement runs. */
   private async enforceRuntimeCap(except: ServerRuntime): Promise<void> {
     for (;;) {
-      const live = [...this.runtimes.entries()].filter(([, r]) => r.client || r.startPromise);
+      const live = [...this.runtimes.entries()].filter(([, r]) => r.client || r.startPromise || this.orphanRuntimes.has(r));
       if (live.length <= this.effectiveCap()) return;
       const victim = live
         .filter(([, r]) => r !== except && !r.startPromise && r.status !== 'starting' && r.inFlight === 0)
@@ -510,7 +526,7 @@ export class McpClientManager {
    * to close (possibly empty). */
   private reserveStartSlot(rt: ServerRuntime): ServerRuntime[] | null {
     const live = [...this.runtimes.entries()]
-      .filter(([, r]) => r !== rt && (r.client || r.startPromise));
+      .filter(([, r]) => r !== rt && (r.client || r.startPromise || this.orphanRuntimes.has(r)));
     if (live.length < this.effectiveCap()) return [];
     const victims: ServerRuntime[] = [];
     const candidates = live
@@ -553,18 +569,44 @@ export class McpClientManager {
     rt.closing = true;
     const tmpDir = rt.tmpDir; rt.tmpDir = undefined;
     const client = rt.client;
+    const transport = rt.transport;
     rt.client = null;
     rt.transport = null;
     rt.tools = null;
     if (client) {
-      // B06-M4: EVERY close is time-bounded, not just cap victims — a
-      // wedged child whose transport close never settles must not
-      // stall verify admission or every later list/call. The runtime
-      // is already out of (or leaving) the map; a late close is
-      // harmless.
-      await withTimeout(client.close(), 5_000, `MCP server ${rt.def.id} close`).catch(() => undefined);
+      const closed = await withTimeout(client.close(), 5_000, `MCP server ${rt.def.id} close`)
+        .then(() => true).catch(() => false);
+      if (!closed) {
+        // C06-M3: escalate — transport close, then SIGTERM/SIGKILL the
+        // stdio pid; keep the runtime counted as an orphan against
+        // the cap until exit is observed. Never abandon a live
+        // credential-holding child outside all accounting.
+        this.orphanRuntimes.add(rt);
+        if (transport) await withTimeout(transport.close(), 2_000, 'MCP transport close').catch(() => undefined);
+        const pid = transport instanceof StdioClientTransport ? transport.pid : null;
+        if (pid) {
+          try { process.kill(pid, 'SIGTERM'); } catch { /* already gone */ }
+          setTimeout(() => { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }, 2_000).unref?.();
+          const poll = setInterval(() => {
+            try { process.kill(pid, 0); } catch { this.orphanRuntimes.delete(rt); clearInterval(poll); }
+          }, 1_000);
+          poll.unref?.();
+          setTimeout(() => { clearInterval(poll); this.orphanRuntimes.delete(rt); }, 60_000).unref?.();
+        } else {
+          setTimeout(() => this.orphanRuntimes.delete(rt), 30_000).unref?.();
+        }
+      }
     }
-    if (tmpDir) await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+    // C06-L1: bounded rm (rename-aside + async delete on timeout).
+    if (tmpDir) {
+      const removed = await withTimeout(fs.rm(tmpDir, { recursive: true, force: true }), 3_000, 'MCP tmp rm')
+        .then(() => true).catch(() => false);
+      if (!removed) {
+        const aside = `${tmpDir}.deleting-${String(Date.now())}`;
+        await fs.rename(tmpDir, aside).catch(() => undefined);
+        void fs.rm(aside, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
     rt.closing = false;
   }
 
@@ -584,7 +626,7 @@ export class McpClientManager {
     if (rt.transport === artifacts.transport) rt.transport = null;
     const tmpDir = artifacts.tmpDir ?? rt.tmpDir;
     if (rt.tmpDir === tmpDir) rt.tmpDir = undefined;
-    if (tmpDir) await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+    if (tmpDir) await withTimeout(fs.rm(tmpDir, { recursive: true, force: true }), 3_000, 'MCP tmp rm').catch(() => undefined);
   }
 
   /** Start (or reuse) one user's server. Single-flight: concurrent
@@ -633,6 +675,12 @@ export class McpClientManager {
           startTimeout + 5_000,
           `MCP server ${def.id} start`,
         );
+        if (ok && rt.exitedDuringStart) {
+          rt.exitedDuringStart = false;
+          await this.closeRuntime(rt).catch(() => undefined);
+          this.markFailed(rt, `MCP server ${def.id} exited during start.`);
+          return false;
+        }
         if (ok) {
           rt.status = 'ready';
           rt.lastError = null;
@@ -652,12 +700,17 @@ export class McpClientManager {
         if (rt.client || rt.tmpDir) await this.closeRuntime(rt).catch(() => undefined);
         return false;
       } catch (err) {
-        // R2-P2-S21-M3: abandon the in-flight startInner — it checks
-        // the token after each await and closes what it built, so a
-        // late-finishing start cannot orphan a child.
         token.abandoned = true;
         await this.closeRuntime(rt).catch(() => undefined);
-        this.markFailed(rt, `MCP server ${def.id} failed to start: ${err instanceof Error ? err.message : 'unknown error'}`);
+        if (isMcpConfigTransientError(err)) {
+          // C06-M4: transient credential/config failure is no-fail —
+          // no declaration-cache purge, no 60 s retry-after.
+          rt.status = 'down';
+          rt.lastError = `MCP server ${def.id} temporarily unavailable (credential store unreachable) — retry shortly.`;
+          rt.retryAfterMs = 0;
+        } else {
+          this.markFailed(rt, `MCP server ${def.id} failed to start: ${err instanceof Error ? err.message : 'unknown error'}`);
+        }
         if (rt.closePending) return await this.retireClosePending(rt);
         return false;
       } finally {
@@ -760,6 +813,7 @@ export class McpClientManager {
       });
     }
     transport.onclose = () => {
+      if (rt.transport === transport && rt.status === 'starting') rt.exitedDuringStart = true; // C06-L5
       if (!rt.closing && rt.status === 'ready' && rt.transport === transport) {
         this.markFailed(rt, `MCP server ${def.id} exited.`);
         // B06-M2: exited child leaves client/transport/tmpDir behind;
@@ -914,12 +968,28 @@ export class McpClientManager {
       // explicit close during the listing already retired it, and
       // markFailed on the orphan would resurrect stale state (L5).
       if (this.runtimes.get(runtimeKey(rt.uid, rt.def.id, rt.pairingId)) === rt) {
-        await this.closeRuntime(rt).catch(() => undefined);
-        this.markFailed(rt, `MCP server ${def.id} failed to list tools: ${err instanceof Error ? err.message : 'unknown error'}`);
+        // C06-M6: don't close under sibling in-flight calls.
+        if (rt.inFlight > 1) rt.retireAfterInFlight = true;
+        else {
+          await this.closeRuntime(rt).catch(() => undefined);
+          this.markFailed(rt, `MCP server ${def.id} failed to list tools: ${err instanceof Error ? err.message : 'unknown error'}`);
+        }
       }
       return [];
     } finally {
       rt.inFlight -= 1;
+      await this.maybeRetireAfterInFlight(rt);
+    }
+  }
+
+  /** C06-M6: retire a runtime marked down-pending once its last
+   * in-flight call settles. */
+  private async maybeRetireAfterInFlight(rt: ServerRuntime): Promise<void> {
+    if (!rt.retireAfterInFlight || rt.inFlight > 0) return;
+    rt.retireAfterInFlight = false;
+    if (this.runtimes.get(runtimeKey(rt.uid, rt.def.id, rt.pairingId)) === rt) {
+      await this.closeRuntime(rt).catch(() => undefined);
+      this.markFailed(rt, `MCP server ${rt.def.id} transport failed during a concurrent call.`);
     }
   }
 
@@ -974,13 +1044,17 @@ export class McpClientManager {
       // mark it down. Only when this runtime is still the mapped
       // one — an explicit close mid-call already retired it (L5).
       if (this.runtimes.get(runtimeKey(rt.uid, rt.def.id, rt.pairingId)) === rt) {
-        await this.closeRuntime(rt).catch(() => undefined);
-        this.markFailed(rt, `MCP server ${def.id} failed during call to ${toolName}: ${err instanceof Error ? err.message : 'unknown error'}`);
+        if (rt.inFlight > 1) rt.retireAfterInFlight = true; // C06-M6
+        else {
+          await this.closeRuntime(rt).catch(() => undefined);
+          this.markFailed(rt, `MCP server ${def.id} failed during call to ${toolName}: ${err instanceof Error ? err.message : 'unknown error'}`);
+        }
       }
       return { ok: false, error: scrubKeyMaterial(`MCP tool ${def.id}/${toolName} failed: ${err instanceof Error ? err.message : 'unknown error'}`).slice(0, 500) };
     } finally {
       rt.inFlight -= 1; this.globalInFlightCalls -= 1;
       rt.lastUsedMs = this.nowFn();
+      await this.maybeRetireAfterInFlight(rt);
     }
   }
 
@@ -1006,15 +1080,16 @@ export class McpClientManager {
         this.declarationCache.delete(key);
       }
     }
+    const closes: Array<Promise<void>> = [];
     for (const [key, rt] of [...this.runtimes.entries()]) {
       if (rt.uid !== uid) continue;
       if (serverId && rt.def.id !== serverId) continue;
       this.declarationCache.delete(key);
       if (rt.status === 'starting' || rt.startPromise) { rt.closePending = true; continue; }
       this.runtimes.delete(key);
-      await this.closeRuntime(rt).catch(() => undefined);
-      rt.status = 'down';
+      closes.push(this.closeRuntime(rt).catch(() => undefined).then(() => { rt.status = 'down'; }));
     }
+    await Promise.all(closes); // C06-L1 parallel closes
   }
 
   /** R2-P3-S21-M2: close every runtime spawned for one pairing
@@ -1051,15 +1126,16 @@ export class McpClientManager {
         this.declarationCache.delete(key);
       }
     }
+    const closes: Array<Promise<void>> = [];
     for (const [key, rt] of [...this.runtimes.entries()]) {
       if (rt.pairingId !== clean) continue;
       if (serverId && rt.def.id !== serverId) continue;
       this.declarationCache.delete(key);
       if (rt.status === 'starting' || rt.startPromise) { rt.closePending = true; continue; }
       this.runtimes.delete(key);
-      await this.closeRuntime(rt).catch(() => undefined);
-      rt.status = 'down';
+      closes.push(this.closeRuntime(rt).catch(() => undefined).then(() => { rt.status = 'down'; }));
     }
+    await Promise.all(closes); // C06-L1 parallel closes
   }
 
   /** Close every runtime spawned under one uid (optionally one
@@ -1086,15 +1162,16 @@ export class McpClientManager {
       }
       this.declarationCache.delete(key);
     }
+    const closes: Array<Promise<void>> = [];
     for (const [key, rt] of [...this.runtimes.entries()]) {
       if (rt.uid !== clean && !rt.uid.startsWith(`${clean}::`)) continue;
       if (serverId && rt.def.id !== serverId) continue;
       this.declarationCache.delete(key);
       if (rt.status === 'starting' || rt.startPromise) { rt.closePending = true; continue; }
       this.runtimes.delete(key);
-      await this.closeRuntime(rt).catch(() => undefined);
-      rt.status = 'down';
+      closes.push(this.closeRuntime(rt).catch(() => undefined).then(() => { rt.status = 'down'; }));
     }
+    await Promise.all(closes); // C06-L1 parallel closes
   }
 
   /** Close every runtime + purge every cached declaration + stop
@@ -1103,14 +1180,20 @@ export class McpClientManager {
    * runtimes retire via closePending when their start settles. */
   async closeAll(): Promise<void> {
     this.stopIdleSweepTimer();
+    // C06-L4: unregister from the child-RAM budget (listener leak
+    // across manager recreation).
+    this.budgetUnregister?.();
+    this.budgetUnregister = null;
+    this.budgetAttached = false;
+    const closes: Array<Promise<void>> = [];
     this.declarationCache.clear();
     for (const [key, rt] of [...this.runtimes.entries()]) {
       this.declarationCache.delete(key);
       if (rt.status === 'starting' || rt.startPromise) { rt.closePending = true; continue; }
       this.runtimes.delete(key);
-      await this.closeRuntime(rt).catch(() => undefined);
-      rt.status = 'down';
+      closes.push(this.closeRuntime(rt).catch(() => undefined).then(() => { rt.status = 'down'; }));
     }
+    await Promise.all(closes); // C06-L1 parallel closes
   }
 }
 
