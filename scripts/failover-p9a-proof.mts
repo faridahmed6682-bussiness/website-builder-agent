@@ -227,7 +227,7 @@ try {
     assert.ok(s1.cooldownUntil >= t429Before + 64_000 && s1.cooldownUntil <= Date.now() + 66_000,
       `cooldownUntil ${String(s1.cooldownUntil)} is not ~65 s after the 429 (t429Before ${String(t429Before)})`);
   });
-  const status1 = (await routerKeyStatus()).find((k) => k.name === 'gemini key 1 (env)');
+  const status1 = (await routerKeyStatus(undefined, undefined, { unfiltered: true }) /* C03-L8: unscoped status fails closed; internal listing is explicit */).find((k) => k.name === 'gemini key 1 (env)');
   const poolAfter429 = await listRouterKeys('gemini', { unfiltered: true });
   const poolKey1 = poolAfter429.find((k) => k.key === KEY_ONE);
   const poolKey2 = poolAfter429.find((k) => k.key === KEY_TWO);

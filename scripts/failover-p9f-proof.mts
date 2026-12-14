@@ -212,7 +212,7 @@ try {
   });
 
   const keyOneId = await routerKeyIdFor(KEY_ONE);
-  const status1 = (await routerKeyStatus()).find((k) => k.id === keyOneId);
+  const status1 = (await routerKeyStatus(undefined, undefined, { unfiltered: true }) /* C03-L8: unscoped status fails closed; internal listing is explicit */).find((k) => k.id === keyOneId);
   assert.ok(status1, 'expected a router status row for key ONE');
   console.log('  case 1 key ONE router status:', status1.status, '| limitKind:', status1.limitKind, '| retryInSec:', status1.retryInSec);
   ok('429 RPM Retry-After 120: router parks key ONE ~120 s as cooldown (not limited/disabled)', () => {
@@ -286,7 +286,7 @@ try {
   });
 
   const keyTwoId = await routerKeyIdFor(KEY_TWO);
-  const status2 = (await routerKeyStatus()).find((k) => k.id === keyTwoId);
+  const status2 = (await routerKeyStatus(undefined, undefined, { unfiltered: true }) /* C03-L8: unscoped status fails closed; internal listing is explicit */).find((k) => k.id === keyTwoId);
   assert.ok(status2, 'expected a router status row for key TWO');
   console.log('  case 2 key TWO router status:', status2.status, '| limitKind:', status2.limitKind, '| retryInSec:', status2.retryInSec);
   ok('Retry-After 30: router parks key TWO ~65 s (clamped up from 30), not ~30 s', () => {

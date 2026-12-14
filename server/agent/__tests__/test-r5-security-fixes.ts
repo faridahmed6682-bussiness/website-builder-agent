@@ -80,6 +80,9 @@ const { streamOpenAICompatible } = await import('../apiOrchestrator.ts');
 const { routeChatCompletion, mountRouter } = await import('../../router/index.ts');
 const { chatOnce } = await import('../llmClient.ts');
 const express = (await import('express')).default;
+// C03-C1: mount is identity-scoped; env keys belong to the owner pairing.
+const { registerPairing } = await import('../pairingRegistry.ts');
+registerPairing('r5-security-owner');
 
 const failures: string[] = [];
 let checks = 0;
@@ -227,7 +230,7 @@ try {
       const res = await realFetch(`http://127.0.0.1:${String(port)}/v1/chat/completions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ROUTER_KEY_R5}` },
-        body: JSON.stringify({ model: 'gemini-3.5-flash-lite', messages: [{ role: 'user', content: 'hi' }] }),
+        body: JSON.stringify({ model: 'gemini-3.5-flash-lite', messages: [{ role: 'user', content: 'hi' }], ownerKey: 'r5-security-owner' }), // C03-C1 identity-scoped mount
       });
       assert.strictEqual(res.status, 502, 'the mount must answer 502 for the upstream 500');
       const body: unknown = await res.json();

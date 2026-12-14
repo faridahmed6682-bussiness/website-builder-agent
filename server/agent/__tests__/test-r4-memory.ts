@@ -190,7 +190,7 @@ await check('M-2 router summary keeps a real uncatalogued model id visible', asy
   try {
     recordRouterUsageForTests('r4-visible-model', 10, 5);
     recordRouterUsageForTests('r4-visible-model', 10, 5);
-    const summary = await routerUsageSummary();
+    const summary = await routerUsageSummary(true) /* C03-M11: byModel is owner-only */;
     const row = summary.byModel.find((m) => m.model === 'r4-visible-model');
     assert.ok(row, 'the real uncatalogued id must appear in routerUsageSummary byModel');
     assert.strictEqual(row.requests, 2, `expected 2 requests for the real id, got ${String(row.requests)}`);

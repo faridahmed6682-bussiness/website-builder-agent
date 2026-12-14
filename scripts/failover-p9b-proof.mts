@@ -281,7 +281,7 @@ try {
   const idxOne = routerKeys.findIndex((k) => k.key === KEY_ONE);
   const idxTwo = routerKeys.findIndex((k) => k.key === KEY_TWO);
   const routerOne = routerKeys[idxOne];
-  const statuses = await routerKeyStatus();
+  const statuses = await routerKeyStatus(undefined, undefined, { unfiltered: true }) /* C03-L8: unscoped status fails closed; internal listing is explicit */;
   const statusOne = statuses.find((s) => s.id === routerOne.id);
   const statusTwo = statuses.find((s) => s.id === routerKeys[idxTwo].id);
   console.log('  router order:', routerKeys.map((k) => `${k.key.slice(0, 16)}:${k.limitKind ?? 'live'}`).join(' -> '));

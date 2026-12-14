@@ -3785,7 +3785,9 @@ export async function runOmoCoordinate(
       signal: plannerAbort.signal,
       // R1 M2: the planner runs on the calling pairing's own keys (+
       // shared env keys), like every other turn-scoped router call.
-      ownerKey: modelToolOwnerKey(execCtx),
+      // C03-M2: no pairing = absent owner (internal grant / ALS scope),
+      // never the bare 'legacy' stamp, which owns nothing.
+      ownerKey: execCtx?.pairingId ?? undefined,
       // 2026-12-06: without googleSub the router sees only env + JSON
       // keys (both empty after env removal) and throws NO_PROVIDER_KEYS.
       googleSub: execCtx?.googleSub ?? undefined,

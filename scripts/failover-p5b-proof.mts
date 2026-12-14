@@ -317,10 +317,10 @@ try {
     const absent = normalizeProjectId(undefined);
     assert.equal(absent.ok, true);
     if (absent.ok) assert.equal(absent.projectId, undefined);
-    const maxLen = normalizeProjectId('x'.repeat(64));
+    const maxLen = normalizeProjectId('x'.repeat(40)); // C02-L4: unified 40-char label limit
     assert.equal(maxLen.ok, true);
-    if (maxLen.ok) assert.equal(maxLen.projectId, 'x'.repeat(64));
-    assert.equal(normalizeProjectId('x'.repeat(65)).ok, false);
+    if (maxLen.ok) assert.equal(maxLen.projectId, 'x'.repeat(40));
+    assert.equal(normalizeProjectId('x'.repeat(41)).ok, false);
     assert.equal(normalizeProjectId('has space').ok, false);
     assert.equal(normalizeProjectId(42).ok, false);
   });
