@@ -60,7 +60,6 @@ const PAIRING_B = 'bb'.repeat(16);
 // grants nothing; pairing ids below are seeded straight into the
 // child's data/pairings.json instead of via POST /api/auth/pair,
 // which cannot succeed without a server token anymore.
-const TOKEN = 'r2-shell-test-server-token-0123456789abcdef';
 /** OS-assigned free port via listen(0) (R2-P3-S29-L2): no random
  * range, so no collision with a stale/other test server. */
 async function pickFreePort(): Promise<number> {

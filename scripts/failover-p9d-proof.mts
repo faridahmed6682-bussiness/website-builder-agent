@@ -212,7 +212,7 @@ try {
     await routed.response.text();
     const served = chatCalls();
     assert.ok(served.length > 0, 'expected provider calls');
-    assert.ok([KEY_A, KEY_B, KEY_C].includes(served[0].key), `first call must use a selectable key at 499 (least-used first), got ${String(served[0].key)}`);
+    assert.ok([KEY_A, KEY_B, KEY_C].includes(served[0].key ?? ''), `first call must use a selectable key at 499 (least-used first), got ${String(served[0].key)}`);
   });
 
   // (a) One more use on B makes the project 300 + 200 = 500 — both A and
