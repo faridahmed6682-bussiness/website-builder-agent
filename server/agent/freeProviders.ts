@@ -2253,12 +2253,19 @@ function scrubFreeChatBody(body: Record<string, unknown>, laneKey: string): Reco
 const FREE_CHAT_SSE_LINE_CAP = 1024 * 1024;
 
 type FreeChatSseChannelKind = 'content' | 'reasoning' | 'toolArgs' | 'functionArgs' | 'text'
-  | 'toolName' | 'functionName' | 'reasoningDetail' | 'audioTranscript';
+  | 'toolName' | 'functionName' | 'reasoningDetail' | 'audioTranscript'
+  | 'reasoningSummary' | 'reasoningObjectSummary' | 'reasoningDetailData'
+  | 'audioData' | 'logprobToken';
 interface FreeChatSseChannel {
   id: string;
   choiceIndex: number;
   kind: FreeChatSseChannelKind;
   toolIndex: number;
+  /** Entry index inside an array-shaped summary, when present. */
+  subIndex?: number;
+  /** Shape discriminator (e.g. reasoning_summary vs reasoning.summary,
+   * logprobs content vs refusal, part vs delta audio data). */
+  variant?: string;
 }
 interface FreeChatSseHeld {
   text: string;
@@ -2284,6 +2291,16 @@ function appendHeldToSseEvent(
     choice.text = `${typeof choice.text === 'string' ? choice.text : ''}${held.text}`;
     return;
   }
+  if (held.channel.kind === 'logprobToken') {
+    if (!isRecord(choice.logprobs)) choice.logprobs = {};
+    const logprobs = choice.logprobs as Record<string, unknown>;
+    const field = held.channel.variant === 'refusal' ? 'refusal' : 'content';
+    if (!Array.isArray(logprobs[field])) logprobs[field] = [];
+    (logprobs[field] as unknown[]).push(
+      { token: held.text, logprob: null, bytes: null },
+    );
+    return;
+  }
   if (!isRecord(choice.delta)) choice.delta = {};
   const delta = choice.delta as Record<string, unknown>;
   if (held.channel.kind === 'content' || held.channel.kind === 'reasoning') {
@@ -2298,23 +2315,70 @@ function appendHeldToSseEvent(
     fn[field] = `${typeof fn[field] === 'string' ? fn[field] : ''}${held.text}`;
     return;
   }
-  if (held.channel.kind === 'reasoningDetail') {
+  if (held.channel.kind === 'reasoningDetail'
+    || held.channel.kind === 'reasoningSummary'
+    || held.channel.kind === 'reasoningDetailData') {
     if (!Array.isArray(delta.reasoning_details)) delta.reasoning_details = [];
     const details = delta.reasoning_details as unknown[];
     let detail = details.find(
       (d) => isRecord(d) && d.index === held.channel.toolIndex,
     ) as Record<string, unknown> | undefined;
     if (!detail) {
-      detail = { type: 'reasoning.text', text: '', index: held.channel.toolIndex };
+      detail = {
+        type: held.channel.kind === 'reasoningSummary'
+          ? 'reasoning.summary'
+          : held.channel.kind === 'reasoningDetailData'
+            ? 'reasoning.encrypted' : 'reasoning.text',
+        index: held.channel.toolIndex,
+      };
       details.push(detail);
     }
-    detail.text = `${typeof detail.text === 'string' ? detail.text : ''}${held.text}`;
+    if (held.channel.kind === 'reasoningDetail') {
+      detail.text = `${typeof detail.text === 'string' ? detail.text : ''}${held.text}`;
+    } else if (held.channel.kind === 'reasoningDetailData') {
+      detail.data = `${typeof detail.data === 'string' ? detail.data : ''}${held.text}`;
+    } else if (held.channel.subIndex === undefined) {
+      detail.summary = `${typeof detail.summary === 'string' ? detail.summary : ''}${held.text}`;
+    } else {
+      if (!Array.isArray(detail.summary)) detail.summary = [];
+      const entries = detail.summary as unknown[];
+      while (entries.length <= held.channel.subIndex) {
+        entries.push({ type: 'summary_text', text: '' });
+      }
+      const entry = entries[held.channel.subIndex] as Record<string, unknown>;
+      entry.text = `${typeof entry.text === 'string' ? entry.text : ''}${held.text}`;
+    }
     return;
   }
-  if (held.channel.kind === 'audioTranscript') {
+  if (held.channel.kind === 'reasoningObjectSummary') {
+    let container: Record<string, unknown>;
+    let field: string;
+    if (held.channel.variant === 'reasoning_summary') {
+      container = delta;
+      field = 'reasoning_summary';
+    } else {
+      if (!isRecord(delta.reasoning)) delta.reasoning = {};
+      container = delta.reasoning as Record<string, unknown>;
+      field = 'summary';
+    }
+    if (held.channel.subIndex === undefined) {
+      container[field] = `${typeof container[field] === 'string' ? container[field] as string : ''}${held.text}`;
+    } else {
+      if (!Array.isArray(container[field])) container[field] = [];
+      const entries = container[field] as unknown[];
+      while (entries.length <= held.channel.subIndex) {
+        entries.push({ type: 'summary_text', text: '' });
+      }
+      const entry = entries[held.channel.subIndex] as Record<string, unknown>;
+      entry.text = `${typeof entry.text === 'string' ? entry.text : ''}${held.text}`;
+    }
+    return;
+  }
+  if (held.channel.kind === 'audioTranscript' || held.channel.kind === 'audioData') {
     if (!isRecord(delta.audio)) delta.audio = {};
     const audio = delta.audio as Record<string, unknown>;
-    audio.transcript = `${typeof audio.transcript === 'string' ? audio.transcript : ''}${held.text}`;
+    const field = held.channel.kind === 'audioTranscript' ? 'transcript' : 'data';
+    audio[field] = `${typeof audio[field] === 'string' ? audio[field] : ''}${held.text}`;
     return;
   }
   if (!Array.isArray(delta.tool_calls)) delta.tool_calls = [];
@@ -2341,15 +2405,30 @@ function appendHeldToSseEvent(
  * (data payloads are parsed, so \uXXXX spellings decode before
  * the exact/encoded scrub), and delta-aware: streamed text
  * fields (delta content/reasoning, tool-call name/arguments,
- * reasoning_details text, audio transcript) hold
- * back any suffix that is a proper prefix of an encoded key
- * spelling until the next delta on that channel proves it
- * innocent or completes it (then it is redacted whole). Held
- * text flushes into the finishing event, or in a synthesised
- * chunk before [DONE] / stream end, so legitimate content is
- * preserved in order. The route relay adds the generic
- * key-material scrub as a second layer. An over-cap line errors
- * the stream instead of buffering unboundedly. */
+ * reasoning_details text/summary/encrypted data, reasoning
+ * summary string or summary_text entries, audio transcript/data,
+ * logprobs tokens) hold back any suffix that is a proper prefix
+ * of an encoded key spelling until the next delta on that
+ * channel proves it innocent or completes it (then it is
+ * redacted whole). Held text flushes into the finishing event,
+ * or in a synthesised chunk before [DONE] / stream end, so
+ * legitimate content is preserved in order. The route relay
+ * adds the generic key-material scrub as a second layer. An
+ * over-cap line errors the stream instead of buffering
+ * unboundedly.
+ *
+ * F2c audit of the remaining delta/message text fields:
+ * annotations (url_citation url/title), citations,
+ * search_results, content-part image_url.url, ids / role /
+ * type / format, logprobs top_logprobs alternatives, and
+ * error.message are delivered as whole objects/strings with
+ * replacement or collect semantics — no client concatenates
+ * fragments of them across events, so a key split across
+ * entries does not reassemble, and the per-event deep scrub
+ * above catches a whole key in any one entry. Registering
+ * them as held delta channels would instead corrupt innocent
+ * replacement-semantics values that end in a key-prefix
+ * suffix, so they are deliberately not held. */
 function scrubFreeChatSseStream(
   source: ReadableStream<Uint8Array>,
   laneKey: string,
@@ -2413,15 +2492,44 @@ function scrubFreeChatSseStream(
         field: string,
         kind: FreeChatSseChannelKind,
         toolIndex = 0,
+        subIndex?: number,
+        variant?: string,
       ): void => {
         if (typeof holder[field] !== 'string') return;
         entries.push({
           channel: {
-            id: `${String(choiceIndex)}:${kind}:${String(toolIndex)}`,
-            choiceIndex, kind, toolIndex,
+            id: `${String(choiceIndex)}:${kind}:${String(toolIndex)}`
+              + `:${subIndex === undefined ? '' : String(subIndex)}:${variant ?? ''}`,
+            choiceIndex, kind, toolIndex, subIndex, variant,
           },
           get: () => holder[field] as string,
           set: (v: string) => { holder[field] = v; },
+        });
+      };
+      // A summary may be a plain string fragment or an array of
+      // summary_text entries (or bare strings); each entry index
+      // is its own held channel.
+      const addSummaryField = (
+        holder: Record<string, unknown>,
+        field: string,
+        kind: FreeChatSseChannelKind,
+        toolIndex = 0,
+        variant?: string,
+      ): void => {
+        if (typeof holder[field] === 'string') {
+          addStringField(holder, field, kind, toolIndex, undefined, variant);
+          return;
+        }
+        if (!Array.isArray(holder[field])) return;
+        holder[field].forEach((entry, entryIndex) => {
+          if (isRecord(entry)) {
+            addStringField(entry, 'text', kind, toolIndex, entryIndex, variant);
+          } else if (typeof entry === 'string') {
+            addStringField(
+              holder[field] as Record<string, unknown>,
+              String(entryIndex), kind, toolIndex, entryIndex, variant,
+            );
+          }
         });
       };
       // Content may arrive as text parts instead of a string;
@@ -2432,13 +2540,19 @@ function scrubFreeChatSseStream(
         for (const part of holder.content) {
           if (!isRecord(part)) continue;
           addStringField(part, 'text', 'content');
-          // Audio content parts carry transcript fragments.
+          addStringField(part, 'refusal', 'content');
+          // Audio content parts carry transcript/data fragments.
           addStringField(part, 'transcript', 'audioTranscript');
+          if (isRecord(part.audio)) {
+            addStringField(part.audio, 'transcript', 'audioTranscript');
+            addStringField(part.audio, 'data', 'audioData', 0, undefined, 'part');
+          }
         }
       };
       // Every delta-split text channel, not just content/args:
       // a key split across tool-call NAME fragments,
-      // reasoning_details text, or audio transcript fragments
+      // reasoning_details text/summary/data, reasoning summary
+      // entries, audio transcript/data, or logprobs tokens
       // reassembles client-side exactly like split content.
       const addToolCalls = (holder: Record<string, unknown>): void => {
         if (!Array.isArray(holder.tool_calls)) return;
@@ -2462,19 +2576,45 @@ function scrubFreeChatSseStream(
           const detailIndex = typeof detailRaw.index === 'number'
             ? detailRaw.index : detailPosition;
           addStringField(detailRaw, 'text', 'reasoningDetail', detailIndex);
+          // reasoning.summary details stream summary fragments
+          // (string or summary_text entries) per detail index;
+          // reasoning.encrypted details stream data fragments
+          // the client concatenates to pass back.
+          addSummaryField(detailRaw, 'summary', 'reasoningSummary', detailIndex);
+          addStringField(detailRaw, 'data', 'reasoningDetailData', detailIndex);
         });
+      };
+      // reasoning as an object: { summary: string | entries },
+      // plus text/content spellings riding the reasoning
+      // channel; and the flat reasoning_summary spelling.
+      const addReasoningObject = (holder: Record<string, unknown>): void => {
+        if (isRecord(holder.reasoning)) {
+          addStringField(holder.reasoning, 'text', 'reasoning');
+          addStringField(holder.reasoning, 'content', 'reasoning');
+          addSummaryField(holder.reasoning, 'summary', 'reasoningObjectSummary');
+        }
+        addSummaryField(
+          holder, 'reasoning_summary', 'reasoningObjectSummary', 0, 'reasoning_summary',
+        );
       };
       const addAudioTranscript = (holder: Record<string, unknown>): void => {
         if (isRecord(holder.audio)) {
           addStringField(holder.audio, 'transcript', 'audioTranscript');
+          addStringField(holder.audio, 'data', 'audioData');
         }
+      };
+      const addReasoningStrings = (holder: Record<string, unknown>): void => {
+        addStringField(holder, 'reasoning_content', 'reasoning');
+        addStringField(holder, 'reasoning', 'reasoning');
+        addStringField(holder, 'thinking', 'reasoning');
+        addStringField(holder, 'thinking_content', 'reasoning');
       };
       if (isRecord(choice.delta)) {
         const delta = choice.delta;
         addContentField(delta);
         addStringField(delta, 'refusal', 'content');
-        addStringField(delta, 'reasoning_content', 'reasoning');
-        addStringField(delta, 'reasoning', 'reasoning');
+        addReasoningStrings(delta);
+        addReasoningObject(delta);
         addToolCalls(delta);
         addFunctionCall(delta);
         addReasoningDetails(delta);
@@ -2482,14 +2622,33 @@ function scrubFreeChatSseStream(
       }
       if (isRecord(choice.message)) {
         addContentField(choice.message);
+        addStringField(choice.message, 'refusal', 'content');
+        addReasoningStrings(choice.message);
+        addReasoningObject(choice.message);
         addToolCalls(choice.message);
         addFunctionCall(choice.message);
         addReasoningDetails(choice.message);
         addAudioTranscript(choice.message);
       }
+      addReasoningStrings(choice);
+      addReasoningObject(choice);
       addReasoningDetails(choice);
       addAudioTranscript(choice);
       addStringField(choice, 'text', 'text');
+      // Logprobs tokens concatenate into the generated text;
+      // top_logprobs are per-event alternatives (not held, see
+      // the audit note on scrubFreeChatSseStream).
+      if (isRecord(choice.logprobs)) {
+        for (const field of ['content', 'refusal']) {
+          const tokens = choice.logprobs[field];
+          if (!Array.isArray(tokens)) continue;
+          for (const tokenRaw of tokens) {
+            if (isRecord(tokenRaw)) {
+              addStringField(tokenRaw, 'token', 'logprobToken', 0, undefined, field);
+            }
+          }
+        }
+      }
     });
     // A finishing event may carry several parts on ONE channel
     // (content parts, repeated detail/tool entries): forcing

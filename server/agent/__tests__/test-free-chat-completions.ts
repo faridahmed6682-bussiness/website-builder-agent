@@ -1416,6 +1416,239 @@ await check('core stream scrub F2b: truncation, name/detail/transcript channels,
   fp.resetFreeProvidersForTests();
 });
 
+// --- core: SSE scrub F2c summary channels + delta-field audit -----------------------
+await check('core stream scrub F2c: reasoning summary channels, logprobs/audio-data/encrypted, whole-object fields', async () => {
+  const laneKey = 'plainlanevalue123456';
+  const env = { ...KILL_KEYLESS, ZAI_API_KEY: laneKey };
+  const streamText = async (sse: string): Promise<string> => {
+    fp.resetFreeProvidersForTests();
+    const fetchFn = (async () => new Response(sse, {
+      status: 200, headers: { 'Content-Type': 'text/event-stream' },
+    })) as typeof fetch;
+    const out = await fp.freeProviderChatCompletion(
+      { messages: MESSAGES, stream: true }, { env, fetchFn },
+    );
+    assert.equal(out.kind, 'stream');
+    if (out.kind !== 'stream') return '';
+    const text = await out.response.text();
+    out.settle('success');
+    return text;
+  };
+  interface F2cDelta {
+    reasoning_details?: Array<{ summary?: string; data?: string; index?: number }>;
+    reasoning?: { summary?: string | Array<{ text?: string }> };
+    reasoning_summary?: string;
+    audio?: { data?: string };
+    annotations?: Array<{ url_citation?: { url?: string } }>;
+  }
+  interface F2cEvent {
+    citations?: string[];
+    choices?: Array<{
+      delta?: F2cDelta;
+      logprobs?: { content?: Array<{ token?: string }> };
+    }>;
+  }
+  const events = (text: string): F2cEvent[] => text
+    .split('\n')
+    .filter((line) => line.startsWith('data: ') && !line.includes('[DONE]'))
+    .map((line) => JSON.parse(line.slice('data: '.length)) as F2cEvent);
+  const collect = (text: string, pick: (delta: F2cDelta) => string): string => events(text)
+    .map((e) => pick(e.choices?.[0]?.delta ?? {})).join('');
+  const summaryEvent = (
+    summary: string, finish: string | null = null, index = 0,
+  ): string => (
+    `data: ${JSON.stringify({
+      choices: [{
+        index: 0,
+        delta: {
+          reasoning_details: [{ type: 'reasoning.summary', summary, index }],
+        },
+        finish_reason: finish,
+      }],
+    })}\n\n`
+  );
+  const collectSummary = (text: string, index = 0): string => collect(text, (d) => (
+    (d.reasoning_details ?? [])
+      .filter((x) => (x.index ?? 0) === index)
+      .map((x) => x.summary ?? '').join('')
+  ));
+
+  // (1) Key split across reasoning_details[].summary fragments.
+  let text = await streamText(
+    summaryEvent('think plainlane') + summaryEvent('value123456 done', 'stop')
+    + 'data: [DONE]\n\n',
+  );
+  assert.ok(!collectSummary(text).includes(laneKey),
+    'delta-split reasoning_details summary redacted');
+  assert.ok(collectSummary(text).includes('[key-redacted] done'), collectSummary(text));
+  // Innocent held summary suffix flushes intact at finish and [DONE].
+  text = await streamText(
+    summaryEvent('plainlane') + summaryEvent('Xyz', 'stop') + 'data: [DONE]\n\n',
+  );
+  assert.equal(collectSummary(text), 'plainlaneXyz',
+    'innocent held summary prefix flushes intact');
+  text = await streamText(`${summaryEvent('hello p')}data: [DONE]\n\n`);
+  assert.equal(collectSummary(text), 'hello p',
+    'held innocent summary suffix flushes before [DONE]');
+  // Per-index channels: fragments on different detail indexes
+  // never combine, so neither half is redacted or lost.
+  text = await streamText(
+    summaryEvent('plainlane', null, 0) + summaryEvent('value123456', 'stop', 1)
+    + 'data: [DONE]\n\n',
+  );
+  assert.equal(collectSummary(text, 0), 'plainlane', 'summary index 0 preserved');
+  assert.equal(collectSummary(text, 1), 'value123456', 'summary index 1 preserved');
+  // Finishing event, repeated same-index summary entries split.
+  text = await streamText(
+    `data: ${JSON.stringify({
+      choices: [{
+        index: 0,
+        delta: {
+          reasoning_details: [
+            { type: 'reasoning.summary', summary: 'think plainlane', index: 0 },
+            { type: 'reasoning.summary', summary: 'value123456 done', index: 0 },
+          ],
+        },
+        finish_reason: 'stop',
+      }],
+    })}\n\ndata: [DONE]\n\n`,
+  );
+  assert.ok(!collectSummary(text).includes(laneKey),
+    'finishing-event summary-split key redacted');
+  assert.ok(collectSummary(text).includes('[key-redacted] done'), collectSummary(text));
+
+  // (2) reasoning.summary entries (summary_text array) split.
+  const reasoningSummaryEvent = (entryText: string, finish: string | null = null): string => (
+    `data: ${JSON.stringify({
+      choices: [{
+        index: 0,
+        delta: { reasoning: { summary: [{ type: 'summary_text', text: entryText }] } },
+        finish_reason: finish,
+      }],
+    })}\n\n`
+  );
+  const collectReasoningSummary = (sseText: string): string => collect(sseText, (d) => (
+    Array.isArray(d.reasoning?.summary)
+      ? d.reasoning.summary.map((x) => x.text ?? '').join('')
+      : ''
+  ));
+  text = await streamText(
+    reasoningSummaryEvent('think plainlane')
+    + reasoningSummaryEvent('value123456 done', 'stop') + 'data: [DONE]\n\n',
+  );
+  assert.ok(!collectReasoningSummary(text).includes(laneKey),
+    'delta-split reasoning.summary entry redacted');
+  assert.ok(collectReasoningSummary(text).includes('[key-redacted] done'),
+    collectReasoningSummary(text));
+  text = await streamText(`${reasoningSummaryEvent('hello p')}data: [DONE]\n\n`);
+  assert.equal(collectReasoningSummary(text), 'hello p',
+    'held innocent reasoning.summary suffix flushes before [DONE]');
+  // (2b) reasoning.summary as a plain string, and reasoning_summary.
+  const reasoningStringEvent = (summary: string, finish: string | null = null): string => (
+    `data: ${JSON.stringify({
+      choices: [{
+        index: 0, delta: { reasoning: { summary } }, finish_reason: finish,
+      }],
+    })}\n\n`
+  );
+  text = await streamText(
+    reasoningStringEvent('plainlane') + reasoningStringEvent('value123456', 'stop')
+    + 'data: [DONE]\n\n',
+  );
+  const reasoningString = collect(text, (d) => (
+    typeof d.reasoning?.summary === 'string' ? d.reasoning.summary : ''
+  ));
+  assert.ok(!reasoningString.includes(laneKey), 'delta-split reasoning.summary string redacted');
+  assert.ok(reasoningString.includes('[key-redacted]'), reasoningString);
+  const flatSummaryEvent = (summary: string, finish: string | null = null): string => (
+    `data: ${JSON.stringify({
+      choices: [{
+        index: 0, delta: { reasoning_summary: summary }, finish_reason: finish,
+      }],
+    })}\n\n`
+  );
+  text = await streamText(
+    flatSummaryEvent('plainlane') + flatSummaryEvent('value123456', 'stop')
+    + 'data: [DONE]\n\n',
+  );
+  const flatSummary = collect(text, (d) => d.reasoning_summary ?? '');
+  assert.ok(!flatSummary.includes(laneKey), 'delta-split reasoning_summary redacted');
+  assert.ok(flatSummary.includes('[key-redacted]'), flatSummary);
+
+  // (3) Audit fixes, same fragment-concatenation class:
+  // logprobs tokens, audio data chunks, encrypted detail data.
+  const logprobEvent = (token: string, finish: string | null = null): string => (
+    `data: ${JSON.stringify({
+      choices: [{
+        index: 0,
+        delta: {},
+        logprobs: { content: [{ token, logprob: -0.1, bytes: null }] },
+        finish_reason: finish,
+      }],
+    })}\n\n`
+  );
+  text = await streamText(
+    logprobEvent('plainlane') + logprobEvent('value123456', 'stop') + 'data: [DONE]\n\n',
+  );
+  const tokens = events(text)
+    .map((e) => (e.choices?.[0]?.logprobs?.content ?? []).map((x) => x.token ?? '').join(''))
+    .join('');
+  assert.ok(!tokens.includes(laneKey), 'delta-split logprobs token redacted');
+  assert.ok(tokens.includes('[key-redacted]'), tokens);
+  const audioDataEvent = (data: string, finish: string | null = null): string => (
+    `data: ${JSON.stringify({
+      choices: [{ index: 0, delta: { audio: { data } }, finish_reason: finish }],
+    })}\n\n`
+  );
+  text = await streamText(
+    audioDataEvent('plainlane') + audioDataEvent('value123456', 'stop') + 'data: [DONE]\n\n',
+  );
+  const audioData = collect(text, (d) => d.audio?.data ?? '');
+  assert.ok(!audioData.includes(laneKey), 'delta-split audio data redacted');
+  assert.ok(audioData.includes('[key-redacted]'), audioData);
+  const encryptedEvent = (data: string, finish: string | null = null): string => (
+    `data: ${JSON.stringify({
+      choices: [{
+        index: 0,
+        delta: {
+          reasoning_details: [{ type: 'reasoning.encrypted', data, index: 0 }],
+        },
+        finish_reason: finish,
+      }],
+    })}\n\n`
+  );
+  text = await streamText(
+    encryptedEvent('plainlane') + encryptedEvent('value123456', 'stop') + 'data: [DONE]\n\n',
+  );
+  const encrypted = collect(text, (d) => (
+    (d.reasoning_details ?? []).map((x) => x.data ?? '').join('')
+  ));
+  assert.ok(!encrypted.includes(laneKey), 'delta-split encrypted detail data redacted');
+  assert.ok(encrypted.includes('[key-redacted]'), encrypted);
+
+  // (4) Whole-object fields (annotations/citations) are not
+  // fragment channels, but a whole key in one entry is still
+  // deep-scrubbed per event.
+  text = await streamText(
+    `data: ${JSON.stringify({
+      citations: [laneKey],
+      choices: [{
+        index: 0,
+        delta: {
+          content: 'hi',
+          annotations: [{
+            type: 'url_citation',
+            url_citation: { url: laneKey, title: laneKey, start_index: 0, end_index: 2 },
+          }],
+        },
+        finish_reason: 'stop',
+      }],
+    })}\n\ndata: [DONE]\n\n`,
+  );
+  assert.ok(!text.includes(laneKey), 'whole key in annotation/citation deep-scrubbed');
+  fp.resetFreeProvidersForTests();
+});
+
 // --- body-limit seam ----------------------------------------------------------------
 await check('body seam: byte caps fit scoped parser; >2MB validator-legal body parses', async () => {
   assert.ok(
