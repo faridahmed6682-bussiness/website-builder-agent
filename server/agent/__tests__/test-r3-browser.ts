@@ -27,7 +27,7 @@
 //     worker import (static order check).
 //   L2 — isWorkerPausedError is structural-first (409 + paused code /
 //     text counts; a structured 409 naming something else does not;
-//     a 502 never counts); the 13 pause-gated routes answer the typed
+//     a 502 never counts); the 14 pause-gated routes answer the typed
 //     409; the panel no longer regex-tests worker text for "paused";
 //     the agent drive tools report the typed pause.
 //   L3 — browser_screenshot is in BROWSER_DRIVE_TOOLS.
@@ -364,9 +364,17 @@ await check('L2: isWorkerPausedError is structural-first (409 + paused code/text
   assert.strictEqual(isWorkerPausedError(new Error('paused')), false, 'a bare error with no status must never count');
 });
 
-await check('L2 static: the 13 pause-gated routes answer the typed 409; the panel and tools branch on the flag', () => {
+await check('L2 static: the 14 pause-gated routes answer the typed 409; the panel and tools branch on the flag', () => {
   const calls = serverSrc.match(/if \(pausedResponse\(res, err\)\) return;/g) || [];
-  assert.strictEqual(calls.length, 13, `expected 13 pausedResponse calls in the live routes, got ${String(calls.length)}`);
+  // 14th route: POST /api/browser/live/third-party-cookies (per-tab
+  // toggle, added with the device-mode/cookie work) — a mutating
+  // worker call like adblock/viewport, so it is pause-gated too.
+  assert.strictEqual(calls.length, 14, `expected 14 pausedResponse calls in the live routes, got ${String(calls.length)}`);
+  const thirdPartyCookies = serverSrc.slice(
+    serverSrc.indexOf("app.post('/api/browser/live/third-party-cookies'"),
+    serverSrc.indexOf("app.get('/api/browser/live/stream'"),
+  );
+  assert.ok(thirdPartyCookies.includes('if (pausedResponse(res, err)) return;'), 'the third-party-cookies route must answer the typed pause');
   assert.ok(!panelSrc.includes('/paused/i'), 'the panel must no longer regex-test worker text for "paused"');
   assert.ok(panelSrc.includes('isPausedError(err)'), 'the panel must branch on the typed postLive pause flag');
   assert.ok(panelSrc.includes('isPausedJson(json)'), 'the panel must branch on the typed JSON pause flag');
