@@ -20,7 +20,7 @@ import { isRealNpmProject } from "./npmProjectSignal.ts";
 import { canonicalizeToolArgs } from "./agentLoop.ts";
 import { runAstGrepSearch, runAstGrepRewrite, renameSymbol, moveTsFile } from "./preciseEdit.ts";
 import { getSkillByName, suggestSkills, listAllSkillsSummary, CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
-import { nexusTools, executeNexusTool, NEXUS_TOOL_NAMES } from "./nexusTools.ts";
+import { nexusTools, executeNexusTool, NEXUS_TOOL_NAMES, GOOGLE_WORKSPACE_TOOL_NAMES } from "./nexusTools.ts";
 import { searchWeb, formatSearchResults } from "./webSearch.ts";
 import { addFirebaseToProject, deployFirebaseHosting } from "./firebaseConnect.ts";
 import { readUserMemory, appendUserMemory } from "./memory.ts";
@@ -1985,6 +1985,18 @@ export const LEGACY_EXECUTOR_TOOL_NAMES: ReadonlySet<string> = new Set([
   'schedule',
 ]);
 
+/** Audit pass3 HIGH: the ONLY core tools exempt from declared-set
+ * enforcement — the orchestrator's programmatic verify dispatch
+ * (apiOrchestrator verifyBuiltSite / verifyProjectBuildAndTests),
+ * never a model-chosen call. Everything else the turn was not
+ * offered is refused at the executor. */
+export const DECLARED_SET_PROGRAMMATIC_EXEMPTIONS: ReadonlySet<string> = new Set([
+  'compile_applet',
+  'verify_live_preview',
+  'run_build',
+  'run_tests',
+]);
+
 /** Alias → canonical name, for the declared-set check (M10). */
 const TOOL_NAME_ALIASES: Record<string, string> = {
   fileRead: 'view_file',
@@ -2031,10 +2043,7 @@ const BROWSER_DOMAIN_TOOL_NAMES = new Set([
   'browser_reader', 'browser_translate', 'browser_viewport',
 ]);
 
-const WORKSPACE_DOMAIN_TOOL_NAMES = new Set([
-  'gmail_list', 'gmail_search', 'gmail_send', 'gmail_draft',
-  'calendar_list', 'calendar_create', 'drive_list', 'docs_create', 'docs_read',
-]);
+const WORKSPACE_DOMAIN_TOOL_NAMES = GOOGLE_WORKSPACE_TOOL_NAMES;
 
 const IMAGE_DOMAIN_TOOL_NAMES = new Set([
   'generate_image', 'generate_image_pollinations',
@@ -3079,6 +3088,19 @@ export function execTimedOut(err: unknown): boolean {
   return code === 'ETIMEDOUT' || killed || signal === 'SIGTERM' || signal === 'SIGKILL' || /timed out/i.test(message);
 }
 
+/** Audit pass3 HIGH: the repo's own pinned tsc binary — never a
+ * project-local `node_modules/.bin/tsc` and never `npx tsc` resolved
+ * inside a session project. A non-owner pairing can plant an executable
+ * `node_modules/.bin/tsc` in its own project; running it (via npx or a
+ * local-bin preference) is arbitrary code execution as the server user
+ * from a tool that looks like a read-only diagnostic. The explicit
+ * @typescript/native path is the same pin runTscNoEmit uses (C25-M2:
+ * `.bin/tsc` is a bin-collision winner), resolved under the repo root
+ * (process.cwd() by the site's convention), never under the project. */
+export function pinnedRepoTscBin(repoRoot: string = process.cwd()): string {
+  return path.join(repoRoot, 'node_modules', '@typescript', 'native', 'bin', 'tsc');
+}
+
 /** M7: does this error/target plausibly involve TypeScript? The debug
  * and lazy-codex paths used to run a full `tsc --noEmit` for every
  * error — including plain HTML/runtime failures — and reported the
@@ -3119,7 +3141,11 @@ export async function runDebugErrorAnalysis(
     try {
       // RAM S04/P19-H1: heavy child — global slot + scrubbed env
       // (was shell `npx tsc` with full process.env, unslotted).
-      const { stdout } = await execHeavyChild('npx', ['tsc', '--noEmit'], { cwd: tscCwd, timeout: 15000, env: tscChildEnv(), label: 'debug tsc --noEmit' });
+      // Audit pass3 HIGH: pinned repo tsc for EVERY caller (owner,
+      // non-owner, and the POST /api/tools/debug-analyze route that
+      // delegates here) — `npx tsc` with cwd inside a session project
+      // executes that project's planted node_modules/.bin/tsc.
+      const { stdout } = await execHeavyChild(pinnedRepoTscBin(), ['--noEmit'], { cwd: tscCwd, timeout: 15000, env: tscChildEnv(), label: 'debug tsc --noEmit' });
       tscOutput = stdout.trim() || 'No TypeScript compiler errors.';
     } catch (err: unknown) {
       // M12: a timeout (or a missing/broken tsc) is a failed CHECK, not
@@ -3470,16 +3496,28 @@ export async function projectHasTsconfig(projectDir: string): Promise<boolean> {
   return fs.stat(path.join(projectDir, 'tsconfig.json')).then((s) => s.isFile()).catch(() => false);
 }
 
-/** Prefer a local tsc binary over `npx tsc` so a cold machine does not
- * pay the npx resolution cost: the session project's own
- * `node_modules/.bin/tsc` first, then the repo's own. A candidate must
- * be a file AND executable — a non-executable binary would fail in the
- * shell with exit 126 / "Permission denied", so it is skipped and the
- * next candidate (or `npx tsc`) is tried instead. Returns null when
- * neither exists (caller falls back to `npx tsc --noEmit`). */
-export async function resolveLocalTscBin(projectDir: string, repoRoot: string = process.cwd()): Promise<string | null> {
+/** Resolve the tsc binary for a session-project check.
+ * Audit pass3 HIGH: the session project's own `node_modules/.bin/tsc`
+ * is project-authored code — it is a candidate ONLY when the caller
+ * passes `allowProjectLocal` (an owner turn; the owner may run their
+ * own project's toolchain). For a non-owner turn it is never even
+ * stat-selected: the candidates are the repo's pinned
+ * @typescript/native bin, then the repo's own `.bin/tsc` (both under
+ * the repo root, which a non-owner cannot write). There is NO `npx`
+ * fallback — npx with cwd in the project resolves the planted local
+ * bin, and npx elsewhere fetches from the registry. A candidate must
+ * be a file AND executable — a non-executable binary would fail with
+ * exit 126 / "Permission denied", so it is skipped. Returns null when
+ * no candidate exists (caller runs the pinned path anyway and reports
+ * the honest unavailable verdict on ENOENT). */
+export async function resolveLocalTscBin(
+  projectDir: string,
+  repoRoot: string = process.cwd(),
+  opts?: { allowProjectLocal?: boolean },
+): Promise<string | null> {
   for (const candidate of [
-    path.join(projectDir, 'node_modules', '.bin', 'tsc'),
+    ...(opts?.allowProjectLocal ? [path.join(projectDir, 'node_modules', '.bin', 'tsc')] : []),
+    pinnedRepoTscBin(repoRoot),
     path.join(repoRoot, 'node_modules', '.bin', 'tsc'),
   ]) {
     const isFile = await fs.stat(candidate).then((s) => s.isFile()).catch(() => false);
@@ -3520,15 +3558,16 @@ export type BaselineTscExecFn = (command: string, opts: { cwd: string; timeout: 
  * when the project has TypeScript but no `tsconfig.json` — without a
  * config the repo's local tsc (TypeScript Native 7.x) prints its help
  * text and exits non-zero, which is not a type error. Otherwise runs
- * the local tsc binary when one exists, else `npx tsc`, with `cwd`
- * set to the project dir. A timeout or missing tsc is reported
- * honestly (status `timeout` / `unavailable`, no baseline) — never as
+ * the resolved tsc binary (project-local only for an owner turn via
+ * `allowProjectLocalTsc`; otherwise the pinned repo tsc — never
+ * `npx`), with `cwd` set to the project dir. A timeout or missing
+ * tsc is reported honestly (status `timeout` / `unavailable`, no baseline) — never as
  * "ISSUES FOUND". Never throws: any unexpected failure degrades to
  * the honest `unavailable` result, so the Reviewer step always
  * resolves promptly with status `done`. */
 export async function runReviewerBaselineTsc(
   projectDir: string | null,
-  opts: { execFn?: BaselineTscExecFn; timeoutMs?: number; repoRoot?: string } = {},
+  opts: { execFn?: BaselineTscExecFn; timeoutMs?: number; repoRoot?: string; allowProjectLocalTsc?: boolean } = {},
 ): Promise<BaselineTscResult> {
   const skipped = (detail: string): BaselineTscResult => ({
     status: 'skipped',
@@ -3556,16 +3595,20 @@ export async function runReviewerBaselineTsc(
       };
     }
     const repoRoot = opts.repoRoot ?? process.cwd();
-    const localBin = await resolveLocalTscBin(projectDir, repoRoot);
-    const command = localBin ? `"${localBin}" --noEmit` : 'npx tsc --noEmit';
+    // Audit pass3 HIGH: default is the pinned repo tsc; project-local
+    // only when the caller proved an owner turn.
+    const localBin = await resolveLocalTscBin(projectDir, repoRoot, {
+      allowProjectLocal: opts.allowProjectLocalTsc === true,
+    }) ?? pinnedRepoTscBin(repoRoot);
+    const command = `"${localBin}" --noEmit`;
     const timeout = opts.timeoutMs ?? BASELINE_TSC_TIMEOUT_MS;
     // RAM S04/P19-H1: production path is a heavy child — global slot,
     // scrubbed env + GOMEMLIMIT, process-group kill, argv (no shell).
     // The injectable execFn seam (tests) keeps its command-string shape.
     const execFn = opts.execFn ?? (async (_command: string, o: { cwd: string; timeout: number }) =>
       execHeavyChild(
-        localBin ?? 'npx',
-        localBin ? ['--noEmit'] : ['tsc', '--noEmit'],
+        localBin,
+        ['--noEmit'],
         { cwd: o.cwd, timeout: o.timeout, env: tscChildEnv(), label: 'baseline tsc --noEmit' },
       ));
     try {
@@ -3915,7 +3958,12 @@ export async function runOmoCoordinate(
   // unavailable when it has TypeScript but no tsconfig.json, and a
   // timeout is reported honestly — never as "ISSUES FOUND".
   const baselineDir = await resolveBaselineProjectDir(execCtx?.sessionId);
-  const baseline = await runReviewerBaselineTsc(baselineDir);
+  // Audit pass3 HIGH: only an owner turn (incl. the legacy slot) may
+  // run the session project's own tsc; a non-owner turn gets the
+  // pinned repo tsc, so a planted node_modules/.bin/tsc never runs.
+  const baseline = await runReviewerBaselineTsc(baselineDir, {
+    allowProjectLocalTsc: isOwnerKey(modelToolOwnerKey(execCtx)),
+  });
   const planMentionsTs = /\.(?:ts|tsx)\b|\breact\b|\btypescript\b/i.test(`${task}\n${planText ?? ''}`);
   const hasExistingWebFiles = baselineDir
     ? await fs.readdir(baselineDir).then((entries) => entries.some((e) => /\.(?:html?|css|js|jsx|mjs)$/i.test(e))).catch(() => false)
@@ -4118,7 +4166,10 @@ export async function runLazyCodex(task: string, targetFiles: string[] = [], max
     } else {
       try {
         // RAM S04/P19-H1: heavy child — global slot + scrubbed env.
-        const { stdout } = await execHeavyChild('npx', ['tsc', '--noEmit'], { cwd: projectDir, timeout: 15000, env: tscChildEnv(), label: 'lazy-codex tsc --noEmit' });
+        // Audit pass3 HIGH (same shape as debug): pinned repo tsc —
+        // never `npx tsc` resolved inside the session project, whose
+        // node_modules/.bin/tsc may be planted/imported code.
+        const { stdout } = await execHeavyChild(pinnedRepoTscBin(), ['--noEmit'], { cwd: projectDir, timeout: 15000, env: tscChildEnv(), label: 'lazy-codex tsc --noEmit' });
         tscResult = { clean: true, output: stdout.trim() || 'No compiler errors' };
         status = 'clean';
       } catch (err: unknown) {
@@ -4504,6 +4555,14 @@ export const OWNER_ONLY_CORE_TOOLS: ReadonlySet<string> = new Set([
   'code_execution_sandbox',
   'run_command',
   'cloudsql_execute_sql',
+  // Audit pass3 HIGH: Google Workspace tools act on the owner's
+  // connected Google account (mail read/send, calendar, drive, docs).
+  ...GOOGLE_WORKSPACE_TOOL_NAMES,
+  // Audit pass3 HIGH: Firebase setup/deploy wire the OWNER's connected
+  // Firebase config into a project and deploy with the owner's
+  // FIREBASE_TOKEN — a second pairing must not spend either.
+  'set_up_firebase',
+  'deploy_firebase',
 ]);
 
 /** Refusal string when this turn may not use an owner-only model tool,
@@ -9271,14 +9330,39 @@ export async function executeServerTool(
     if (!CORE_TOOL_NAMES.has(name) && !LEGACY_EXECUTOR_TOOL_NAMES.has(name) && !NEXUS_TOOL_NAMES.has(name)) {
       return { error: `Unknown tool: ${name}` };
     }
-    // compile_applet / verify_live_preview are also invoked
-    // programmatically by the orchestrator's own verify loop — they
-    // must not depend on the model's declared set.
+    // Audit pass3 HIGH: the declared-set check used to exempt EVERY
+    // core tool (`!CORE_TOOL_NAMES.has(name)`), so selectTurnTools'
+    // per-turn narrowing (and the owner-only declaration withholding)
+    // was advisory — a prompt-injected/hallucinated call to any core
+    // tool the turn was never offered still dispatched. Now core
+    // tools are enforced too. Narrow exemptions only:
+    //  - the explicit legacy set (text-JSON fallback names them
+    //    deliberately; owner gates below still apply), and
+    //  - the orchestrator's own programmatic verify dispatch
+    //    (compile_applet / verify_live_preview / run_build /
+    //    run_tests via verifyBuiltSite + verifyProjectBuildAndTests),
+    //    which must not depend on the model's declared set. Each of
+    //    those keeps its own executor gates (run_build/run_tests are
+    //    owner-gated inside runProjectScript's caller).
     if (execCtx?.declaredToolNames && !LEGACY_EXECUTOR_TOOL_NAMES.has(name)
-      && !CORE_TOOL_NAMES.has(name)) {
+      && !DECLARED_SET_PROGRAMMATIC_EXEMPTIONS.has(name)) {
       const canonical = TOOL_NAME_ALIASES[name] ?? name;
       if (!execCtx.declaredToolNames.has(canonical) && !execCtx.declaredToolNames.has(name)) {
         return { error: `Tool ${name} was not declared for this turn and cannot be called.` };
+      }
+    }
+    // Audit pass3 HIGH: central owner gate for owner-only core tools
+    // (run_command / sandbox / cloudsql / Google Workspace /
+    // set_up_firebase / deploy_firebase) — declaration withholding
+    // alone is not the boundary, and the nexus delegation below must
+    // never reach the Google executors for a non-owner. Case-level
+    // refusals stay as defence in depth. Legacy slot = owner
+    // (SEC-H1 owner-open posture unchanged).
+    if (OWNER_ONLY_CORE_TOOLS.has(name)) {
+      const ownerRefusal = modelToolOwnerRefusal(execCtx);
+      if (ownerRefusal) {
+        // Keep run_command's long-standing refusal shape.
+        return { error: name === 'run_command' ? `Command refused: run_command is ${ownerRefusal}` : `${name} is ${ownerRefusal}` };
       }
     }
     // Pass1 A05-M10: the claw harness tools inspect/dispatch against

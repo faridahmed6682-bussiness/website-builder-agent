@@ -353,7 +353,7 @@ await check('real type errors still report ISSUES FOUND with a baseline', async 
 });
 
 // (g) local binary preference -------------------------------------------------------
-await check('project-local tsc binary is preferred over npx', async () => {
+await check('OWNER turn: project-local tsc binary is preferred (audit pass3: owner only)', async () => {
   const dir = await makeProject('local_bin', {
     'tsconfig.json': '{"compilerOptions":{"strict":true,"noEmit":true,"target":"es2020","module":"esnext","moduleResolution":"bundler"},"include":["src"]}\n',
     'src/app.ts': 'export const x: number = 1;\n',
@@ -364,26 +364,28 @@ await check('project-local tsc binary is preferred over npx', async () => {
   // and, with a mocked exec, silently masked the H1 bug.
   await fs.chmod(path.join(dir, 'node_modules', '.bin', 'tsc'), 0o755);
   const mock = makeMockExec({});
-  const result = await runReviewerBaselineTsc(dir, { execFn: mock.fn, repoRoot: NO_TSC_ROOT });
+  const result = await runReviewerBaselineTsc(dir, { execFn: mock.fn, repoRoot: NO_TSC_ROOT, allowProjectLocalTsc: true });
   assert.strictEqual(mock.calls.length, 1);
   assert.ok(mock.calls[0].command.startsWith(`"${path.join(dir, 'node_modules', '.bin', 'tsc')}"`), `must run the project-local binary: ${mock.calls[0].command}`);
   assert.ok(!mock.calls[0].command.startsWith('npx'), 'must not use npx when a local binary exists');
   assert.strictEqual(result.status, 'clean');
 });
 
-await check('repo-local tsc binary is used when the project has none', async () => {
+await check('pinned repo tsc binary is used when the project has none', async () => {
+  const pinned = path.join(REPO_ROOT, 'node_modules', '@typescript', 'native', 'bin', 'tsc');
   const bin = await resolveLocalTscBin(TS_DIR, REPO_ROOT);
-  assert.strictEqual(bin, path.join(REPO_ROOT, 'node_modules', '.bin', 'tsc'));
+  assert.strictEqual(bin, pinned);
   const mock = makeMockExec({});
   await runReviewerBaselineTsc(TS_DIR, { execFn: mock.fn, repoRoot: REPO_ROOT });
-  assert.ok(mock.calls[0].command.startsWith(`"${path.join(REPO_ROOT, 'node_modules', '.bin', 'tsc')}"`), `must run the repo binary: ${mock.calls[0].command}`);
+  assert.ok(mock.calls[0].command.startsWith(`"${pinned}"`), `must run the pinned repo binary: ${mock.calls[0].command}`);
 });
 
-await check('npx fallback when no local tsc exists anywhere', async () => {
+await check('NO npx fallback when no tsc exists anywhere (audit pass3: pinned path, honest unavailable)', async () => {
   assert.strictEqual(await resolveLocalTscBin(TS_DIR, NO_TSC_ROOT), null);
   const mock = makeMockExec({});
   await runReviewerBaselineTsc(TS_DIR, { execFn: mock.fn, repoRoot: NO_TSC_ROOT });
-  assert.strictEqual(mock.calls[0].command, 'npx tsc --noEmit');
+  assert.strictEqual(mock.calls[0].command, `"${path.join(NO_TSC_ROOT, 'node_modules', '@typescript', 'native', 'bin', 'tsc')}" --noEmit`);
+  assert.ok(!mock.calls[0].command.startsWith('npx'), 'npx must never resolve a project-local tsc');
 });
 
 await check('non-executable project-local tsc is skipped by resolveLocalTscBin', async () => {
@@ -392,8 +394,8 @@ await check('non-executable project-local tsc is skipped by resolveLocalTscBin',
     'node_modules/.bin/tsc': '#!/bin/sh\necho fake-tsc\n',
   });
   await fs.chmod(path.join(dir, 'node_modules', '.bin', 'tsc'), 0o644);
-  assert.strictEqual(await resolveLocalTscBin(dir, NO_TSC_ROOT), null, 'a non-executable binary must not be selected');
-  assert.strictEqual(await resolveLocalTscBin(dir, REPO_ROOT), path.join(REPO_ROOT, 'node_modules', '.bin', 'tsc'), 'must fall through to the repo binary');
+  assert.strictEqual(await resolveLocalTscBin(dir, NO_TSC_ROOT, { allowProjectLocal: true }), null, 'a non-executable binary must not be selected');
+  assert.strictEqual(await resolveLocalTscBin(dir, REPO_ROOT, { allowProjectLocal: true }), path.join(REPO_ROOT, 'node_modules', '@typescript', 'native', 'bin', 'tsc'), 'must fall through to the pinned repo binary');
 });
 
 // (j) H1, real exec — the non-executable project-local binary is never
@@ -412,7 +414,7 @@ await check('real exec: non-executable project-local tsc falls through to the re
   });
   await fs.chmod(path.join(dir, 'node_modules', '.bin', 'tsc'), 0o644);
   const result = await runReviewerBaselineTsc(dir, { repoRoot: REPO_ROOT });
-  assert.ok(result.command !== null && result.command.startsWith(`"${path.join(REPO_ROOT, 'node_modules', '.bin', 'tsc')}"`), `must run the repo binary, not the non-executable local one: ${result.command ?? 'null'}`);
+  assert.ok(result.command !== null && result.command.startsWith(`"${path.join(REPO_ROOT, 'node_modules', '@typescript', 'native', 'bin', 'tsc')}"`), `must run the pinned repo binary, not the non-executable local one: ${result.command ?? 'null'}`);
   assert.strictEqual(result.status, 'clean', `expected clean, got ${result.status}: ${result.output}`);
   assert.ok(!result.output.includes('ISSUES FOUND'), `must never report ISSUES FOUND for a skipped non-executable binary: ${result.output}`);
 });

@@ -405,8 +405,11 @@ await check('every npm install exec site goes through the heavy-child slot; tsc 
   for (const line of npmLines) {
     assert.ok(line.includes('env:'), `npm spawn without env (full process.env leak): ${line.trim()}`);
   }
-  // Baseline/debug/lazy tsc: slotted npx + baseline label, no shell npx tsc left.
-  assert.ok((src.split("execHeavyChild('npx'").length - 1) >= 2, 'debug/lazy tsc must go through the slot');
+  // Baseline/debug/lazy tsc: slotted pinned repo tsc + baseline label,
+  // no npx tsc left (audit pass3: npx in a session project executes a
+  // planted project-local bin).
+  assert.ok((src.split('execHeavyChild(pinnedRepoTscBin()').length - 1) >= 2, 'debug/lazy tsc must go through the slot with the pinned bin');
+  assert.ok(!src.includes("execHeavyChild('npx'"), 'an npx tsc site resolves project-local bins');
   assert.ok(src.includes("label: 'baseline tsc --noEmit'"), 'reviewer baseline tsc must go through the slot');
   assert.ok(!src.includes("execPromise('npx tsc"), 'a shell npx tsc bypasses slot + env scrub');
   const tscEnvSites = src.split('env: tscChildEnv()').length - 1;

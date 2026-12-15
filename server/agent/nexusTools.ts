@@ -1401,6 +1401,17 @@ export const nexusTools: FunctionDeclaration[] = [
 
 export const NEXUS_TOOL_NAMES = new Set(nexusTools.map((t) => t.name));
 
+/** Audit pass3 HIGH: Google Workspace tools act on the OWNER's connected
+ * Google account (server-side GOOGLE_OAUTH_* refresh token) — reading
+ * mail, sending mail, calendar/drive/docs. Owner-only at declaration
+ * (geminiService filterCoreTools via OWNER_ONLY_CORE_TOOLS) AND at this
+ * executor, so a non-owner pairing can neither see nor call them. The
+ * legacy slot (no pairing) is the owner (SEC-H1 owner-open posture). */
+export const GOOGLE_WORKSPACE_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'gmail_list', 'gmail_search', 'gmail_send', 'gmail_draft',
+  'calendar_list', 'calendar_create', 'drive_list', 'docs_create', 'docs_read',
+]);
+
 // ---------------------------------------------------------------------------
 // Executors
 // ---------------------------------------------------------------------------
@@ -5105,8 +5116,15 @@ export async function executeNexusTool(
       case 'browser_viewport': return await execBrowserViewport(args, execCtx);
       case 'gmail_list': case 'gmail_search': case 'gmail_send': case 'gmail_draft':
       case 'calendar_list': case 'calendar_create':
-      case 'drive_list': case 'docs_create': case 'docs_read':
+      case 'drive_list': case 'docs_create': case 'docs_read': {
+        // Audit pass3 HIGH: owner-only executor gate (see
+        // GOOGLE_WORKSPACE_TOOL_NAMES) — these run on the owner's
+        // connected Google account, never a second pairing's behalf.
+        if (!isOwnerKey(ownerKeyForPairing(execCtx?.pairingId ?? null))) {
+          return { error: `${name} is available only to the owner browser — Google Workspace tools act on the owner's connected Google account.` };
+        }
         return await execGoogle(args, name);
+      }
       case 'remind': return await execRemind(args, execCtx);
       case 'goals': return await execGoals(args, execCtx);
       case 'scheduled_browse': return await execScheduledBrowse(args, execCtx);

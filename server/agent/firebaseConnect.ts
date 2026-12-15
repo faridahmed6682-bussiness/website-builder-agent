@@ -724,6 +724,42 @@ export async function addFirebaseToProject(sessionId?: string): Promise<{
 // ---------------------------------------------------------------------------
 // Deploy to Firebase Hosting (real deploy — only with FIREBASE_TOKEN)
 // ---------------------------------------------------------------------------
+
+/** Audit pass3 HIGH: validate the project-authored firebase.json before
+ * firebase-tools runs with FIREBASE_TOKEN in its env. A planted
+ * `predeploy`/`postdeploy` hook (hosting or any other target) is
+ * arbitrary shell executed by firebase-tools with the token in env —
+ * refuse the deploy outright. A hosting `public` dir resolving outside
+ * the session project would upload foreign files to Hosting — refuse
+ * that too. Pure + exported for tests; returns a refusal or null. */
+export function firebaseDeployConfigRefusal(parsed: unknown, projectDir: string): string | null {
+  if (!isRecord(parsed)) return 'firebase.json is not a JSON object — refusing to deploy.';
+  const stack: unknown[] = [parsed];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (Array.isArray(cur)) { stack.push(...cur); continue; }
+    if (!isRecord(cur)) continue;
+    for (const [key, value] of Object.entries(cur)) {
+      if (key === 'predeploy' || key === 'postdeploy') {
+        return `firebase.json declares a ${key} hook — refusing to deploy: hooks run as shell commands with the deploy token in env. Remove the hook and deploy again.`;
+      }
+      stack.push(value);
+    }
+  }
+  const hosting = parsed.hosting;
+  const targets = Array.isArray(hosting) ? hosting : hosting === undefined ? [] : [hosting];
+  for (const target of targets) {
+    if (!isRecord(target)) continue;
+    const pub = typeof target.public === 'string' && target.public ? target.public : '.';
+    const resolved = canonicalizePath(path.resolve(projectDir, pub));
+    const root = canonicalizePath(path.resolve(projectDir));
+    if (resolved !== root && !resolved.startsWith(root + path.sep)) {
+      return 'firebase.json hosting.public resolves outside the session project — refusing to deploy foreign files.';
+    }
+  }
+  return null;
+}
+
 export async function deployFirebaseHosting(sessionId?: string): Promise<
   | { status: 'live'; url: string; projectId: string; output: string }
   | { status: 'setup-needed'; projectId: string; steps: string[] }
@@ -751,6 +787,20 @@ export async function deployFirebaseHosting(sessionId?: string): Promise<
     return { status: 'error', projectId: config.projectId, error: resolvedDir.error };
   }
   const { dir } = resolvedDir;
+  // Audit pass3 HIGH: firebase.json is project-authored — validate it
+  // (no deploy hooks, hosting.public inside the project) BEFORE any
+  // child runs with the token in env.
+  try {
+    const rawConfig = await fs.readFile(path.join(dir, 'firebase.json'), 'utf-8');
+    let parsedConfig: unknown;
+    try { parsedConfig = JSON.parse(rawConfig); } catch {
+      return { status: 'error', projectId: config.projectId, error: 'firebase.json is not valid JSON — refusing to deploy. Run set_up_firebase to rewrite it.' };
+    }
+    const refusal = firebaseDeployConfigRefusal(parsedConfig, dir);
+    if (refusal) return { status: 'error', projectId: config.projectId, error: refusal };
+  } catch {
+    return { status: 'error', projectId: config.projectId, error: 'No firebase.json in the session project — run set_up_firebase first, then deploy.' };
+  }
   try {
     // R-LOW-1: argv array via execFile — the token used to be interpolated
     // into a shell string (only quotes stripped), so a crafted token could
@@ -761,18 +811,43 @@ export async function deployFirebaseHosting(sessionId?: string): Promise<
     // slot + capped heap env (dynamic import avoids a static cycle
     // with geminiService).
     const { withHeavyChildSlot, projectScriptChildEnv } = await import('./geminiService.ts');
+    // Audit pass3 HIGH: the child used to be `npx -y firebase-tools`
+    // with cwd INSIDE the session project and FIREBASE_TOKEN in env —
+    // npx resolves a planted project-local node_modules/.bin first and
+    // reads the project's .npmrc, so project-authored code ran with
+    // the owner's deploy token. Now: cwd is the repo root (project
+    // bins/.npmrc never consulted), the package is named explicitly
+    // via --package, the registry is pinned, install scripts are
+    // ignored, npm user/global config is /dev/null, and the project
+    // is aimed with explicit --config/--project (a planted
+    // .firebaserc cannot redirect the deploy).
     const { stdout, stderr } = await withHeavyChildSlot('firebase deploy', () => execFileAsync(
-      'npx',
-      ['-y', 'firebase-tools@latest', 'deploy', '--only', 'hosting', '--non-interactive'],
-      { cwd: dir, timeout: 300000, maxBuffer: 1024 * 1024, env: { ...projectScriptChildEnv(), FIREBASE_TOKEN: token } },
+      'npm',
+      ['exec', '--yes', '--package=firebase-tools@latest', '--',
+        'firebase', 'deploy', '--only', 'hosting', '--non-interactive',
+        '--config', path.join(dir, 'firebase.json'),
+        '--project', config.projectId],
+      {
+        cwd: process.cwd(), timeout: 300000, maxBuffer: 1024 * 1024,
+        env: {
+          ...projectScriptChildEnv(),
+          FIREBASE_TOKEN: token,
+          npm_config_registry: 'https://registry.npmjs.org/',
+          npm_config_ignore_scripts: 'true',
+          npm_config_userconfig: '/dev/null',
+          npm_config_globalconfig: '/dev/null.npmrc',
+        },
+      },
     ));
-    const out = `${stdout}\n${stderr}`.slice(-3000);
+    // The token must never ride back out in tool output.
+    const out = `${stdout}\n${stderr}`.split(token).join('[token hidden]').slice(-3000);
     const urlMatch = out.match(/https:\/\/[a-z0-9-]+\.web\.app/g);
     const url = urlMatch?.[0] || `https://${config.projectId}.web.app`;
     return { status: 'live', url, projectId: config.projectId, output: out };
   } catch (err: unknown) {
     const errRecord = isRecord(err) ? err : undefined;
-    const out = coerceToString(errRecord?.stdout || '') + coerceToString(errRecord?.stderr || '') + coerceToString(errRecord?.message || '');
+    const out = (coerceToString(errRecord?.stdout || '') + coerceToString(errRecord?.stderr || '') + coerceToString(errRecord?.message || ''))
+      .split(token).join('[token hidden]');
     return { status: 'error', projectId: config.projectId, error: `Firebase Hosting deploy failed: ${out.slice(-800)}` };
   }
 }

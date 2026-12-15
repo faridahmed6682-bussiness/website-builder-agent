@@ -453,7 +453,12 @@ await check('filterCoreTools withholds owner-only tools from B, keeps them for A
   assert.equal(namesB.has('verify_live_preview'), true, 'B keeps verify_live_preview');
   // C16-M5: generate_image (shared backend) is also withheld from B.
   assert.equal(namesB.has('generate_image'), false, 'B must not be offered generate_image');
-  assert.equal(namesB.size, 98, `B should see 102-3-1=98 core tools, saw ${String(namesB.size)}`);
+  // Audit pass3 HIGH: Google Workspace (9) + set_up/deploy_firebase (2)
+  // are owner-only declarations too.
+  for (const t of ['gmail_list', 'gmail_send', 'calendar_create', 'drive_list', 'docs_create', 'set_up_firebase', 'deploy_firebase']) {
+    assert.equal(namesB.has(t), false, `B must not be offered ${t}`);
+  }
+  assert.equal(namesB.size, 87, `B should see 102-3-1-9-2=87 core tools, saw ${String(namesB.size)}`);
   // C16-M5: generate_image is declared only when the shared backend
   // is configured — owner counts follow the env.
   const imgConfigured = Boolean((process.env.FREE_LLM_API_KEY || '').trim()

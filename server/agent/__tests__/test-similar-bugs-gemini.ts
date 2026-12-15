@@ -20,17 +20,20 @@ delete process.env.GEMINI_API_KEY;
 delete process.env.GROQ_API_KEY;
 delete process.env.OPENROUTER_API_KEY;
 
-// Fake `tsc` on PATH via tmpRoot/node_modules/.bin so the npx tsc runs in
-// runDebugErrorAnalysis / runLazyCodex are fast and deterministic: it exits
-// 0 and records the cwd it ran in, proving which directory was checked.
+// Fake pinned `tsc` at tmpRoot/node_modules/@typescript/native/bin/tsc
+// (audit pass3: runDebugErrorAnalysis / runLazyCodex run the pinned
+// repo tsc, never npx/project-local) so the runs are fast and
+// deterministic: it exits 0 and records the cwd it ran in, proving
+// which directory was checked.
 const tscCwdLog = path.join(tmpRoot, 'tsc-cwd.log');
-fs.mkdirSync(path.join(tmpRoot, 'node_modules', '.bin'), { recursive: true });
+const fakeTscDir = path.join(tmpRoot, 'node_modules', '@typescript', 'native', 'bin');
+fs.mkdirSync(fakeTscDir, { recursive: true });
 fs.writeFileSync(
-  path.join(tmpRoot, 'node_modules', '.bin', 'tsc'),
+  path.join(fakeTscDir, 'tsc'),
   `#!/bin/sh\npwd > "${tscCwdLog}"\nexit 0\n`,
   'utf-8',
 );
-fs.chmodSync(path.join(tmpRoot, 'node_modules', '.bin', 'tsc'), 0o755);
+fs.chmodSync(path.join(fakeTscDir, 'tsc'), 0o755);
 
 const { checkProjectImportsAndTypes, clearProjectCheckCache } = await import('../projectTypeCheck.ts');
 const { executeServerTool, runDebugErrorAnalysis, runLazyCodex, runOmoCoordinate, execTimedOut, installedVersionSatisfies, normalizePackageSpecs, clearTscRunCache } = await import('../geminiService.ts');
