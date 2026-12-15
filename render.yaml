@@ -227,6 +227,11 @@ services:
         sync: false
       - key: FREE_TIER_CONCURRENCY
         sync: false
+      # Parse-phase concurrency bound for POST
+      # /api/free/chat/completions (default 4, clamped 2..8);
+      # API service only, like the free-tier vars around it.
+      - key: FREE_CHAT_PARSE_MAX_CONCURRENT
+        sync: false
       # Durable pairing/auth token (R2-P2-S30-M1): without it the token
       # regenerates on redeploy (browsers must re-pair) and the keys
       # derived from it (GitHub-token / key-pool encryption fallbacks)

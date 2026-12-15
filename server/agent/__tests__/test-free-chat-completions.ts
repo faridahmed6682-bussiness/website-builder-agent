@@ -1176,6 +1176,246 @@ await check('core stream scrub: encoded spellings and delta-split key never leav
   fp.resetFreeProvidersForTests();
 });
 
+// --- core: SSE scrub F2b blockers ---------------------------------------------------
+await check('core stream scrub F2b: truncation, name/detail/transcript channels, finishing parts, model ids', async () => {
+  const laneKey = 'plainlanevalue123456';
+  const env = { ...KILL_KEYLESS, ZAI_API_KEY: laneKey };
+  const streamText = async (sse: string, useEnv: Record<string, string> = env): Promise<string> => {
+    fp.resetFreeProvidersForTests();
+    const fetchFn = (async () => new Response(sse, {
+      status: 200, headers: { 'Content-Type': 'text/event-stream' },
+    })) as typeof fetch;
+    const out = await fp.freeProviderChatCompletion(
+      { messages: MESSAGES, stream: true }, { env: useEnv, fetchFn },
+    );
+    assert.equal(out.kind, 'stream');
+    if (out.kind !== 'stream') return '';
+    assert.ok(!out.model.includes(laneKey), 'result.model (X-Free-Model) never carries the lane key');
+    const text = await out.response.text();
+    out.settle('success');
+    return text;
+  };
+  interface SseDelta {
+    content?: string | Array<{ text?: string }>;
+    tool_calls?: Array<{ function?: { name?: string; arguments?: string } }>;
+    reasoning_details?: Array<{ text?: string }>;
+    audio?: { transcript?: string };
+  }
+  const events = (text: string): Array<{ choices?: Array<{ delta?: SseDelta }> }> => text
+    .split('\n')
+    .filter((line) => line.startsWith('data: ') && !line.includes('[DONE]'))
+    .map((line) => JSON.parse(line.slice('data: '.length)) as { choices?: Array<{ delta?: SseDelta }> });
+  const collect = (text: string, pick: (delta: SseDelta) => string): string => events(text)
+    .map((e) => pick(e.choices?.[0]?.delta ?? {})).join('');
+
+  // (1) Deep truncation: key buried past depth 32 must not ride
+  // the original line out verbatim (changed must be set).
+  let nest: Record<string, unknown> = { leak: laneKey };
+  for (let i = 0; i < 40; i += 1) nest = { a: nest };
+  let text = await streamText(
+    `data: ${JSON.stringify({
+      choices: [{ index: 0, delta: { content: 'hi' }, finish_reason: 'stop' }],
+      extra: nest,
+    })}\n\ndata: [DONE]\n\n`,
+  );
+  assert.ok(!text.includes(laneKey), 'deep-truncated subtree never emits the original line');
+  assert.ok(text.includes('[truncated]'), 'truncation is visible in the emitted event');
+  // (1b) Budget truncation: key after >200k nodes, same rule.
+  text = await streamText(
+    `data: ${JSON.stringify({
+      choices: [{ index: 0, delta: { content: 'hi' }, finish_reason: 'stop' }],
+      extra: [...Array.from({ length: 200_010 }, () => 0), laneKey],
+    })}\n\ndata: [DONE]\n\n`,
+  );
+  assert.ok(!text.includes(laneKey), 'budget-truncated subtree never emits the original line');
+  assert.ok(text.includes('[truncated]'), 'budget truncation is visible in the emitted event');
+
+  // (2) Delta-split tool-call function NAME.
+  const nameEvent = (name: string, finish: string | null = null): string => (
+    `data: ${JSON.stringify({
+      choices: [{
+        index: 0,
+        delta: { tool_calls: [{ index: 0, type: 'function', function: { name, arguments: '' } }] },
+        finish_reason: finish,
+      }],
+    })}\n\n`
+  );
+  text = await streamText(nameEvent('plainlane') + nameEvent('value123456', 'tool_calls') + 'data: [DONE]\n\n');
+  const names = collect(text, (d) => d.tool_calls?.[0]?.function?.name ?? '');
+  assert.ok(!names.includes(laneKey), 'delta-split tool name redacted');
+  assert.ok(names.includes('[key-redacted]'), names);
+  text = await streamText(nameEvent('plainlane') + nameEvent('Xyz', 'tool_calls') + 'data: [DONE]\n\n');
+  assert.equal(collect(text, (d) => d.tool_calls?.[0]?.function?.name ?? ''), 'plainlaneXyz',
+    'innocent held tool-name prefix flushes intact');
+
+  // (2) Delta-split reasoning_details[].text.
+  const detailEvent = (detailText: string, finish: string | null = null): string => (
+    `data: ${JSON.stringify({
+      choices: [{
+        index: 0,
+        delta: { reasoning_details: [{ type: 'reasoning.text', text: detailText, index: 0 }] },
+        finish_reason: finish,
+      }],
+    })}\n\n`
+  );
+  text = await streamText(
+    detailEvent('think plainlane') + detailEvent('value123456 done', 'stop') + 'data: [DONE]\n\n',
+  );
+  const details = collect(text, (d) => (d.reasoning_details ?? []).map((x) => x.text ?? '').join(''));
+  assert.ok(!details.includes(laneKey), 'delta-split reasoning_details text redacted');
+  assert.ok(details.includes('[key-redacted] done'), details);
+
+  // (2) Delta-split audio transcript fragments (+ DONE flush).
+  const audioEvent = (transcript: string, finish: string | null = null): string => (
+    `data: ${JSON.stringify({
+      choices: [{ index: 0, delta: { audio: { transcript } }, finish_reason: finish }],
+    })}\n\n`
+  );
+  text = await streamText(
+    audioEvent('say plainlane') + audioEvent('value123456 ok', 'stop') + 'data: [DONE]\n\n',
+  );
+  const transcripts = collect(text, (d) => d.audio?.transcript ?? '');
+  assert.ok(!transcripts.includes(laneKey), 'delta-split audio transcript redacted');
+  assert.ok(transcripts.includes('[key-redacted] ok'), transcripts);
+  text = await streamText(`${audioEvent('hello p')}data: [DONE]\n\n`);
+  assert.equal(collect(text, (d) => d.audio?.transcript ?? ''), 'hello p',
+    'held innocent transcript suffix flushes before [DONE]');
+
+  // (3) Finishing event, several same-channel parts: a key split
+  // across content parts in ONE finishing event is combined and
+  // scrubbed across the part boundary, not emitted per part.
+  const partsEvent = (parts: string[]): string => (
+    `data: ${JSON.stringify({
+      choices: [{
+        index: 0,
+        delta: { content: parts.map((part) => ({ type: 'text', text: part })) },
+        finish_reason: 'stop',
+      }],
+    })}\n\n`
+  );
+  const collectParts = (sseText: string): string => collect(sseText, (d) => (
+    Array.isArray(d.content) ? d.content.map((part) => part.text ?? '').join('') : ''
+  ));
+  text = await streamText(`${partsEvent(['echo plainlane', 'value123456 end'])}data: [DONE]\n\n`);
+  assert.ok(!collectParts(text).includes(laneKey), 'finishing-event part-split key redacted');
+  assert.ok(collectParts(text).includes('[key-redacted] end'), collectParts(text));
+  const percent = Array.from(laneKey)
+    .map((c) => `%${c.charCodeAt(0).toString(16).padStart(2, '0')}`).join('');
+  text = await streamText(
+    `${partsEvent([`echo ${percent.slice(0, 8)}`, `${percent.slice(8)} end`])}data: [DONE]\n\n`,
+  );
+  assert.ok(!collectParts(text).includes(percent), 'finishing-event part-split encoded key redacted');
+  assert.ok(collectParts(text).includes('[key-redacted] end'), collectParts(text));
+  text = await streamText(`${partsEvent(['hello p', 'lain world'])}data: [DONE]\n\n`);
+  assert.equal(collectParts(text), 'hello plain world',
+    'innocent finishing-event parts preserved in order');
+  // (3b) Same for repeated reasoning_details entries, one event.
+  text = await streamText(
+    `data: ${JSON.stringify({
+      choices: [{
+        index: 0,
+        delta: {
+          reasoning_details: [
+            { type: 'reasoning.text', text: 'think plainlane', index: 0 },
+            { type: 'reasoning.text', text: 'value123456 done', index: 0 },
+          ],
+        },
+        finish_reason: 'stop',
+      }],
+    })}\n\ndata: [DONE]\n\n`,
+  );
+  const detailParts = collect(text, (d) => (d.reasoning_details ?? []).map((x) => x.text ?? '').join(''));
+  assert.ok(!detailParts.includes(laneKey), 'finishing-event detail-split key redacted');
+  assert.ok(detailParts.includes('[key-redacted] done'), detailParts);
+
+  // (4) Model-id channels: upstream body.model / chunk model
+  // echoing the lane key, and discovered ids carrying it.
+  fp.resetFreeProvidersForTests();
+  const jsonFetch = (() => Promise.resolve(jsonResponse({
+    id: 'chatcmpl-upstream', object: 'chat.completion', created: 1,
+    model: laneKey,
+    choices: [{ index: 0, message: { role: 'assistant', content: 'hello' }, finish_reason: 'stop' }],
+  }))) as typeof fetch;
+  const jsonOut = await fp.freeProviderChatCompletion({ messages: MESSAGES }, { env, fetchFn: jsonFetch });
+  assert.equal(jsonOut.kind, 'json');
+  if (jsonOut.kind === 'json') {
+    assert.ok(!String(jsonOut.body.model).includes(laneKey), 'body.model lane-scrubbed');
+    assert.ok(!jsonOut.model.includes(laneKey), 'result.model lane-scrubbed');
+    assert.ok(!JSON.stringify(jsonOut.body).includes(laneKey), 'no lane key anywhere in body');
+  }
+  // Stream request answered with JSON: synthesised chunk model.
+  fp.resetFreeProvidersForTests();
+  const synthOut = await fp.freeProviderChatCompletion(
+    { messages: MESSAGES, stream: true }, { env, fetchFn: jsonFetch },
+  );
+  assert.equal(synthOut.kind, 'stream');
+  if (synthOut.kind === 'stream') {
+    const synthText = await synthOut.response.text();
+    synthOut.settle('success');
+    assert.ok(!synthText.includes(laneKey), 'synthesised chunk model lane-scrubbed');
+    assert.ok(!synthOut.model.includes(laneKey), 'synthesised result.model lane-scrubbed');
+  }
+  // SSE chunk model echoing the key.
+  text = await streamText(
+    `data: ${JSON.stringify({
+      model: laneKey,
+      choices: [{ index: 0, delta: { content: 'hi' }, finish_reason: 'stop' }],
+    })}\n\ndata: [DONE]\n\n`,
+  );
+  assert.ok(!text.includes(laneKey), 'SSE chunk model lane-scrubbed');
+  // Discovered id carrying the key is rejected, never called;
+  // the clean discovered model serves instead.
+  fp.resetFreeProvidersForTests();
+  const requesty = fp.freeProviderById('requesty');
+  assert.ok(requesty);
+  {
+    const parsed = fp.parseDiscoveredModels(requesty, {
+      data: [
+        { id: `evil-${laneKey}:free`, pricing: { prompt: 0, completion: 0 }, supported_parameters: ['tools'] },
+        { id: 'good-model:free', pricing: { prompt: 0, completion: 0 }, supported_parameters: ['tools'] },
+      ],
+    }, Date.now(), laneKey);
+    assert.deepEqual(parsed.map((m) => m.id), ['good-model:free'],
+      'discovered id containing the lane key rejected at parse');
+  }
+  const discoveryEnv = { ...KILL_KEYLESS, REQUESTY_API_KEY: laneKey };
+  const seenModels: string[] = [];
+  const discoveryFetch = ((url: string, init?: { body?: string }) => {
+    if (url.endsWith('/models')) {
+      return Promise.resolve(jsonResponse({
+        data: [
+          { id: `evil-${laneKey}:free`, pricing: { prompt: 0, completion: 0 }, supported_parameters: ['tools'] },
+          { id: 'good-model:free', pricing: { prompt: 0, completion: 0 }, supported_parameters: ['tools'] },
+        ],
+      }));
+    }
+    seenModels.push(String((JSON.parse(init?.body ?? '{}') as { model?: string }).model));
+    return Promise.resolve(completion('hello'));
+  }) as typeof fetch;
+  const discoveryOut = await fp.freeProviderChatCompletion(
+    { messages: MESSAGES }, { env: discoveryEnv, fetchFn: discoveryFetch },
+  );
+  assert.deepEqual(seenModels, ['good-model:free'], 'key-carrying discovered id never called upstream');
+  assert.equal(discoveryOut.model, 'good-model:free');
+  assert.ok(!discoveryOut.model.includes(laneKey), 'discovered result.model carries no lane key');
+
+  // Env census: parse bound declared in .env.example and on the
+  // API service in render.yaml (sync: false), never the worker.
+  const envExample = fs.readFileSync(new URL('../../../.env.example', import.meta.url), 'utf8');
+  assert.ok(/^FREE_CHAT_PARSE_MAX_CONCURRENT=$/m.test(envExample),
+    'FREE_CHAT_PARSE_MAX_CONCURRENT declared in .env.example');
+  const renderYaml = fs.readFileSync(new URL('../../../render.yaml', import.meta.url), 'utf8');
+  const censusAt = renderYaml.indexOf('- key: FREE_CHAT_PARSE_MAX_CONCURRENT');
+  assert.ok(censusAt !== -1, 'FREE_CHAT_PARSE_MAX_CONCURRENT declared in render.yaml');
+  assert.ok(renderYaml.slice(censusAt, censusAt + 80).includes('sync: false'),
+    'render.yaml declaration is sync: false');
+  assert.ok(censusAt < renderYaml.indexOf('name: website-builder-worker'),
+    'declared on the API service, not the worker');
+  assert.equal(renderYaml.split('FREE_CHAT_PARSE_MAX_CONCURRENT').length - 1, 1,
+    'declared exactly once in render.yaml');
+  fp.resetFreeProvidersForTests();
+});
+
 // --- body-limit seam ----------------------------------------------------------------
 await check('body seam: byte caps fit scoped parser; >2MB validator-legal body parses', async () => {
   assert.ok(

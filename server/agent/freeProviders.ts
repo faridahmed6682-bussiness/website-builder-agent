@@ -1259,7 +1259,9 @@ const STARTER_PRICE_CEILING_PER_TOKEN = 5e-6;
 
 /** Parse a /models payload into lane models, applying each lane's
  * free-only filter. Exported for tests. */
-export function parseDiscoveredModels(p: FreeProvider, payload: unknown, nowMs: number = Date.now()): FreeModel[] {
+export function parseDiscoveredModels(
+  p: FreeProvider, payload: unknown, nowMs: number = Date.now(), laneKey = '',
+): FreeModel[] {
   const rawData = isRecord(payload) && Array.isArray(payload.data) ? payload.data : [];
   const priceOf = (e: unknown): number => {
     if (!isRecord(e) || !isRecord(e.pricing)) return Number.POSITIVE_INFINITY;
@@ -1275,6 +1277,11 @@ export function parseDiscoveredModels(p: FreeProvider, payload: unknown, nowMs: 
   for (const entry of data) {
     if (!isRecord(entry) || typeof entry.id !== 'string' || !entry.id.trim() || entry.id.trim().length > 200) continue;
     const id = entry.id.trim();
+    // A discovered id carrying the lane key (raw or encoded
+    // spelling) is never admitted: model ids leave the server
+    // (X-Free-Model, body/chunk model, key-config model), so
+    // scrubbing them after the fact is not enough on its own.
+    if (laneKey && scrubLaneKeyLiteral(id, laneKey) !== id) continue;
     const supported = Array.isArray(entry.supported_parameters)
       ? entry.supported_parameters.filter((x): x is string => typeof x === 'string')
       : null;
@@ -1394,7 +1401,7 @@ export async function discoverFreeProviderModels(
         return [];
       }
       const payload: unknown = await readCappedJson(res);
-      const models = parseDiscoveredModels(p, payload, opts.nowMs ?? nowMs);
+      const models = parseDiscoveredModels(p, payload, opts.nowMs ?? nowMs, laneKeyToScrub(p, env));
       if (models.length > 0) discoveryYielded.add(p.id);
       else console.error(`[freeProviders] discovery yielded 0 usable models for lane ${p.id}`);
       setDiscoveryCache(cacheKey, { atMs: nowMs, models, failed: models.length === 0 });
@@ -1418,9 +1425,11 @@ export async function resolveFreeProviderModels(
   opts: { env?: EnvLike; fetchFn?: FetchFn; nowMs?: number; deadlineMs?: number; signal?: AbortSignal } = {},
 ): Promise<FreeModel[]> {
   const discovered = p.discoverModels ? await discoverFreeProviderModels(p, opts) : [];
+  const laneKey = laneKeyToScrub(p, opts.env ?? process.env);
   const seen = new Set<string>();
   const out: FreeModel[] = [];
   for (const m of [...p.models, ...discovered]) {
+    if (laneKey && scrubLaneKeyLiteral(m.id, laneKey) !== m.id) continue;
     if (isFreeModelExpired(m, opts.nowMs ?? Date.now())) continue;
     if (isExpiredPromoModel(m.id, opts.nowMs ?? Date.now())) continue;
     if (isFreeModelParked(p.id, m.id, opts.nowMs ?? Date.now())) continue;
@@ -1750,7 +1759,7 @@ export async function freeProviderChatOnce(opts: {
           : undefined;
         return {
           text,
-          model: model.id,
+          model: scrubbedModelId(model.id, p, env),
           providerId: p.id,
           providerLabel: p.label,
           ...(usage ? { usage } : {}),
@@ -2185,6 +2194,13 @@ function laneKeyToScrub(p: FreeProvider, env: EnvLike): string {
   return p.envKeyName ? laneApiKey(p, env) : '';
 }
 
+/** Model id safe to leave the server (result.model ->
+ * X-Free-Model, body.model / chunk model fallbacks): exact
+ * lane-key scrub, not just generic key-material shape. */
+function scrubbedModelId(modelId: string, p: FreeProvider, env: EnvLike): string {
+  return scrubLaneKeyLiteral(modelId, laneKeyToScrub(p, env));
+}
+
 /** Deep exact/encoded lane-key scrub of every string (and key)
  * in a parsed JSON value. Fail-closed past the node/depth
  * budget, mirroring scrubDeep. */
@@ -2195,7 +2211,13 @@ function scrubLaneKeyDeep(
   depth = 0,
   changed?: { value: boolean },
 ): unknown {
-  if (budget.nodes-- <= 0 || depth > 32) return '[truncated]';
+  if (budget.nodes-- <= 0 || depth > 32) {
+    // Truncation IS a change: without this the SSE caller sees
+    // changed=false and emits the original line verbatim,
+    // leaking whatever the truncated subtree carried.
+    if (changed) changed.value = true;
+    return '[truncated]';
+  }
   if (typeof value === 'string') {
     const scrubbed = scrubLaneKeyLiteral(value, laneKey);
     if (changed && scrubbed !== value) changed.value = true;
@@ -2230,7 +2252,8 @@ function scrubFreeChatBody(body: Record<string, unknown>, laneKey: string): Reco
 
 const FREE_CHAT_SSE_LINE_CAP = 1024 * 1024;
 
-type FreeChatSseChannelKind = 'content' | 'reasoning' | 'toolArgs' | 'functionArgs' | 'text';
+type FreeChatSseChannelKind = 'content' | 'reasoning' | 'toolArgs' | 'functionArgs' | 'text'
+  | 'toolName' | 'functionName' | 'reasoningDetail' | 'audioTranscript';
 interface FreeChatSseChannel {
   id: string;
   choiceIndex: number;
@@ -2268,10 +2291,30 @@ function appendHeldToSseEvent(
     delta[field] = `${typeof delta[field] === 'string' ? delta[field] : ''}${held.text}`;
     return;
   }
-  if (held.channel.kind === 'functionArgs') {
+  if (held.channel.kind === 'functionArgs' || held.channel.kind === 'functionName') {
     if (!isRecord(delta.function_call)) delta.function_call = {};
     const fn = delta.function_call as Record<string, unknown>;
-    fn.arguments = `${typeof fn.arguments === 'string' ? fn.arguments : ''}${held.text}`;
+    const field = held.channel.kind === 'functionArgs' ? 'arguments' : 'name';
+    fn[field] = `${typeof fn[field] === 'string' ? fn[field] : ''}${held.text}`;
+    return;
+  }
+  if (held.channel.kind === 'reasoningDetail') {
+    if (!Array.isArray(delta.reasoning_details)) delta.reasoning_details = [];
+    const details = delta.reasoning_details as unknown[];
+    let detail = details.find(
+      (d) => isRecord(d) && d.index === held.channel.toolIndex,
+    ) as Record<string, unknown> | undefined;
+    if (!detail) {
+      detail = { type: 'reasoning.text', text: '', index: held.channel.toolIndex };
+      details.push(detail);
+    }
+    detail.text = `${typeof detail.text === 'string' ? detail.text : ''}${held.text}`;
+    return;
+  }
+  if (held.channel.kind === 'audioTranscript') {
+    if (!isRecord(delta.audio)) delta.audio = {};
+    const audio = delta.audio as Record<string, unknown>;
+    audio.transcript = `${typeof audio.transcript === 'string' ? audio.transcript : ''}${held.text}`;
     return;
   }
   if (!Array.isArray(delta.tool_calls)) delta.tool_calls = [];
@@ -2289,14 +2332,16 @@ function appendHeldToSseEvent(
   }
   if (!isRecord(toolCall.function)) toolCall.function = { name: '', arguments: '' };
   const fn = toolCall.function as Record<string, unknown>;
-  fn.arguments = `${typeof fn.arguments === 'string' ? fn.arguments : ''}${held.text}`;
+  const field = held.channel.kind === 'toolName' ? 'name' : 'arguments';
+  fn[field] = `${typeof fn[field] === 'string' ? fn[field] : ''}${held.text}`;
 }
 
 /** SSE scrub transform. Line-buffered (a key split across
  * upstream chunks is caught once its line completes), JSON-aware
  * (data payloads are parsed, so \uXXXX spellings decode before
  * the exact/encoded scrub), and delta-aware: streamed text
- * fields (delta content/reasoning, tool-call arguments) hold
+ * fields (delta content/reasoning, tool-call name/arguments,
+ * reasoning_details text, audio transcript) hold
  * back any suffix that is a proper prefix of an encoded key
  * spelling until the next delta on that channel proves it
  * innocent or completes it (then it is redacted whole). Held
@@ -2385,7 +2430,43 @@ function scrubFreeChatSseStream(
         addStringField(holder, 'content', 'content');
         if (!Array.isArray(holder.content)) return;
         for (const part of holder.content) {
-          if (isRecord(part)) addStringField(part, 'text', 'content');
+          if (!isRecord(part)) continue;
+          addStringField(part, 'text', 'content');
+          // Audio content parts carry transcript fragments.
+          addStringField(part, 'transcript', 'audioTranscript');
+        }
+      };
+      // Every delta-split text channel, not just content/args:
+      // a key split across tool-call NAME fragments,
+      // reasoning_details text, or audio transcript fragments
+      // reassembles client-side exactly like split content.
+      const addToolCalls = (holder: Record<string, unknown>): void => {
+        if (!Array.isArray(holder.tool_calls)) return;
+        holder.tool_calls.forEach((toolCallRaw, toolPosition) => {
+          if (!isRecord(toolCallRaw) || !isRecord(toolCallRaw.function)) return;
+          const toolIndex = typeof toolCallRaw.index === 'number'
+            ? toolCallRaw.index : toolPosition;
+          addStringField(toolCallRaw.function, 'name', 'toolName', toolIndex);
+          addStringField(toolCallRaw.function, 'arguments', 'toolArgs', toolIndex);
+        });
+      };
+      const addFunctionCall = (holder: Record<string, unknown>): void => {
+        if (!isRecord(holder.function_call)) return;
+        addStringField(holder.function_call, 'name', 'functionName');
+        addStringField(holder.function_call, 'arguments', 'functionArgs');
+      };
+      const addReasoningDetails = (holder: Record<string, unknown>): void => {
+        if (!Array.isArray(holder.reasoning_details)) return;
+        holder.reasoning_details.forEach((detailRaw, detailPosition) => {
+          if (!isRecord(detailRaw)) return;
+          const detailIndex = typeof detailRaw.index === 'number'
+            ? detailRaw.index : detailPosition;
+          addStringField(detailRaw, 'text', 'reasoningDetail', detailIndex);
+        });
+      };
+      const addAudioTranscript = (holder: Record<string, unknown>): void => {
+        if (isRecord(holder.audio)) {
+          addStringField(holder.audio, 'transcript', 'audioTranscript');
         }
       };
       if (isRecord(choice.delta)) {
@@ -2394,28 +2475,40 @@ function scrubFreeChatSseStream(
         addStringField(delta, 'refusal', 'content');
         addStringField(delta, 'reasoning_content', 'reasoning');
         addStringField(delta, 'reasoning', 'reasoning');
-        if (Array.isArray(delta.tool_calls)) {
-          delta.tool_calls.forEach((toolCallRaw, toolPosition) => {
-            if (!isRecord(toolCallRaw) || !isRecord(toolCallRaw.function)) return;
-            const toolIndex = typeof toolCallRaw.index === 'number'
-              ? toolCallRaw.index : toolPosition;
-            addStringField(toolCallRaw.function, 'arguments', 'toolArgs', toolIndex);
-          });
-        }
-        if (isRecord(delta.function_call)) {
-          addStringField(delta.function_call, 'arguments', 'functionArgs');
-        }
+        addToolCalls(delta);
+        addFunctionCall(delta);
+        addReasoningDetails(delta);
+        addAudioTranscript(delta);
       }
       if (isRecord(choice.message)) {
         addContentField(choice.message);
+        addToolCalls(choice.message);
+        addFunctionCall(choice.message);
+        addReasoningDetails(choice.message);
+        addAudioTranscript(choice.message);
       }
+      addReasoningDetails(choice);
+      addAudioTranscript(choice);
       addStringField(choice, 'text', 'text');
     });
-    for (const entry of entries) {
+    // A finishing event may carry several parts on ONE channel
+    // (content parts, repeated detail/tool entries): forcing
+    // holdLen 0 per entry emits each part verbatim and a key
+    // split across the parts reassembles client-side. Only the
+    // LAST same-channel entry in the event flushes; earlier
+    // parts hold their key-prefix suffix into the next part, so
+    // the parts are combined and scrubbed across the boundary.
+    const lastEntryForChannel = new Map<string, number>();
+    entries.forEach((entry, entryIndex) => {
+      lastEntryForChannel.set(entry.channel.id, entryIndex);
+    });
+    entries.forEach((entry, entryIndex) => {
       const prior = held.get(entry.channel.id);
       const combined = `${prior?.text ?? ''}${entry.get()}`;
       const scrubbed = scrubLaneKeyLiteral(combined, laneKey);
-      const holdLen = finishing.has(entry.channel.choiceIndex)
+      const flushHere = finishing.has(entry.channel.choiceIndex)
+        && lastEntryForChannel.get(entry.channel.id) === entryIndex;
+      const holdLen = flushHere
         ? 0
         : laneKeyHoldSuffixLength(scrubbed, forms);
       const emit = scrubbed.slice(0, scrubbed.length - holdLen);
@@ -2430,7 +2523,7 @@ function scrubFreeChatSseStream(
       } else {
         held.delete(entry.channel.id);
       }
-    }
+    });
     // A finishing choice flushes held text from channels this
     // event did not carry (e.g. content held, finish delta empty).
     for (const [id, entry] of [...held]) {
@@ -2658,7 +2751,7 @@ export async function freeProviderChatCompletion(
                 id: typeof body.id === 'string' ? body.id : `chatcmpl-free-${p.id}`,
                 object: 'chat.completion.chunk',
                 created: typeof body.created === 'number' ? body.created : Math.floor(Date.now() / 1000),
-                model: typeof body.model === 'string' ? body.model : model.id,
+                model: scrubbedModelId(typeof body.model === 'string' ? body.model : model.id, p, env),
                 choices: [{
                   index: 0,
                   delta: {
@@ -2679,7 +2772,7 @@ export async function freeProviderChatCompletion(
                 }),
                 providerId: p.id,
                 providerLabel: p.label,
-                model: model.id,
+                model: scrubbedModelId(model.id, p, env),
                 trainOnPrompts: p.terms.trainOnPrompts === true,
                 cautionLane: p.cautionLabel === true,
                 settle: () => { /* already settled; no slot held */ },
@@ -2773,7 +2866,7 @@ export async function freeProviderChatCompletion(
               ),
               providerId: p.id,
               providerLabel: p.label,
-              model: model.id,
+              model: scrubbedModelId(model.id, p, env),
               trainOnPrompts: p.terms.trainOnPrompts === true,
               cautionLane: p.cautionLabel === true,
               settle: (outcome) => {
@@ -2824,14 +2917,16 @@ export async function freeProviderChatCompletion(
           if (typeof body.id !== 'string' || !body.id) body.id = `chatcmpl-free-${p.id}-${String(Date.now())}`;
           if (typeof body.object !== 'string' || !body.object) body.object = 'chat.completion';
           if (typeof body.created !== 'number') body.created = Math.floor(Date.now() / 1000);
-          if (typeof body.model !== 'string' || !body.model) body.model = model.id;
+          body.model = scrubbedModelId(
+            typeof body.model === 'string' && body.model ? body.model : model.id, p, env,
+          );
           const usageTokens = freeChatUsageTokens(body);
           return {
             kind: 'json',
             body,
             providerId: p.id,
             providerLabel: p.label,
-            model: model.id,
+            model: scrubbedModelId(model.id, p, env),
             trainOnPrompts: p.terms.trainOnPrompts === true,
             cautionLane: p.cautionLabel === true,
             ...(usageTokens !== undefined ? { usageTokens } : {}),
