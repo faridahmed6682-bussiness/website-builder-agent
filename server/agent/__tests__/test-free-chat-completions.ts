@@ -2427,6 +2427,367 @@ await check('core stream scrub F2e: holder/part audio, summary record/field/part
   fp.resetFreeProvidersForTests();
 });
 
+// --- core: SSE scrub F2f choice-level/inner shapes + positional flush --------------
+await check('core stream scrub F2f: summary non-string preservation, choice-level fields, positional flush, audio/logprobs/refusal/reasoning inner shapes', async () => {
+  const laneKey = 'plainlanevalue123456';
+  const env = { ...KILL_KEYLESS, ZAI_API_KEY: laneKey };
+  const streamText = async (sse: string): Promise<string> => {
+    fp.resetFreeProvidersForTests();
+    const fetchFn = (async () => new Response(sse, {
+      status: 200, headers: { 'Content-Type': 'text/event-stream' },
+    })) as typeof fetch;
+    const out = await fp.freeProviderChatCompletion(
+      { messages: MESSAGES, stream: true }, { env, fetchFn },
+    );
+    assert.equal(out.kind, 'stream');
+    if (out.kind !== 'stream') return '';
+    const text = await out.response.text();
+    out.settle('success');
+    return text;
+  };
+  type Rec = Record<string, unknown>;
+  const ev = (choice: Rec): string => (
+    `data: ${JSON.stringify({ choices: [{ index: 0, finish_reason: null, ...choice }] })}\n\n`
+  );
+  const rawEv = (event: Rec): string => `data: ${JSON.stringify(event)}\n\n`;
+  const events = (text: string): Rec[] => text
+    .split('\n')
+    .filter((line) => line.startsWith('data: ') && !line.includes('[DONE]'))
+    .map((line) => JSON.parse(line.slice('data: '.length)) as Rec);
+  const choiceOf = (event: Rec): Rec => (event.choices as Rec[] | undefined)?.[0] ?? {};
+  const deltaOf = (event: Rec): Rec => (choiceOf(event).delta as Rec | undefined) ?? {};
+  const collectKeys = (text: string, keys: string[]): string => {
+    let out = '';
+    const walk = (value: unknown, parentKey: string): void => {
+      if (typeof value === 'string') {
+        if (keys.includes(parentKey)) out += value;
+        return;
+      }
+      if (Array.isArray(value)) {
+        for (const item of value) walk(item, parentKey);
+        return;
+      }
+      if (typeof value === 'object' && value !== null) {
+        for (const [k, v] of Object.entries(value as Rec)) walk(v, k);
+      }
+    };
+    for (const event of events(text)) walk(event, '');
+    return out;
+  };
+  const collectContent = (text: string): string => collectKeys(
+    text, ['content', 'refusal', 'text'],
+  );
+  const collectReasoning = (text: string): string => collectKeys(
+    text, ['reasoning_content', 'reasoning', 'thinking', 'thinking_content', 'text', 'content'],
+  );
+  const collectAudioData = (text: string): string => collectKeys(
+    text, ['data', 'audio', 'output_audio', 'input_audio', 'text', 'content'],
+  );
+  const collectTranscript = (text: string): string => collectKeys(
+    text, ['transcript', 'text', 'content'],
+  );
+  const collectLogprobs = (text: string): string => collectKeys(
+    text, ['logprobs', 'token', 'text', 'content', 'refusal', 'tokens'],
+  );
+  const split = async (
+    first: Rec, second: Rec, collect: (text: string) => string, label: string,
+  ): Promise<string> => {
+    const text = await streamText(
+      ev(first) + ev({ ...second, finish_reason: 'stop' }) + 'data: [DONE]\n\n',
+    );
+    assert.ok(!collect(text).includes(laneKey), `${label}: split key redacted`);
+    assert.ok(collect(text).includes('[key-redacted]'), `${label}: ${collect(text)}`);
+    return text;
+  };
+  const preserved = async (
+    first: Rec, finishing: Rec, needle: string, label: string,
+  ): Promise<string> => {
+    const out = await streamText(
+      ev(first) + ev({ ...finishing, finish_reason: 'stop' }) + 'data: [DONE]\n\n',
+    );
+    const last = JSON.stringify(events(out).at(-1) ?? {});
+    assert.ok(last.includes(needle), `${label}: existing value preserved in ${last}`);
+    assert.ok(last.includes('"p"'), `${label}: held text present in ${last}`);
+    return out;
+  };
+
+  // (1) appendHeldSummary never overwrites non-string
+  // text/summary_text: the value is wrapped/preserved.
+  let text = await preserved(
+    { delta: { reasoning_summary: 'hello p' } },
+    { delta: { reasoning_summary: [{ text: 42 }] } },
+    '42', 'summary entry non-string text',
+  );
+  assert.deepEqual(deltaOf(events(text).at(-1) ?? {}).reasoning_summary,
+    [{ text: [42, 'p'] }], 'non-string entry text wrapped beside held text');
+  await preserved(
+    { delta: { reasoning_summary: 'hello p' } },
+    { delta: { reasoning_summary: [{ summary_text: 42 }] } },
+    '42', 'summary entry non-string summary_text',
+  );
+  await preserved(
+    { delta: { reasoning_summary: 'hello p' } },
+    { delta: { reasoning_summary: { text: 42 } } },
+    '42', 'summary record non-string text',
+  );
+  await preserved(
+    { delta: { reasoning_summary: 'hello p' } },
+    { delta: { reasoning_summary: { summary_text: { keep: 'keepme' } } } },
+    'keepme', 'summary record non-string summary_text',
+  );
+  await preserved(
+    { delta: { reasoning_summary: 'hello p' } },
+    { delta: { reasoning_summary: [{ text: ['keepme'] }] } },
+    'keepme', 'summary entry array text',
+  );
+
+  // (2) Choice-level content/refusal/tool_calls/function_call
+  // register on the same channels as delta/message.
+  await split(
+    { content: 'plainlane', delta: {} },
+    { delta: { content: 'value123456' } },
+    collectContent, 'choice content->delta content',
+  );
+  await split(
+    { delta: { content: 'plainlane' } },
+    { content: [{ type: 'text', text: 'value123456' }], delta: {} },
+    collectContent, 'delta content->choice content part',
+  );
+  await split(
+    { refusal: 'plainlane', delta: {} },
+    { delta: { refusal: 'value123456' } },
+    collectContent, 'choice refusal->delta refusal',
+  );
+  await split(
+    { tool_calls: [{ index: 0, type: 'function', function: { name: 'f', arguments: 'plainlane' } }], delta: {} },
+    { delta: { tool_calls: [{ index: 0, type: 'function', function: { name: 'f', arguments: 'value123456' } }] } },
+    (t) => collectKeys(t, ['arguments']), 'choice tool_calls arguments->delta',
+  );
+  await split(
+    { delta: { tool_calls: [{ index: 0, type: 'function', function: { name: 'plainlane', arguments: '' } }] } },
+    { tool_calls: [{ index: 0, type: 'function', function: { name: 'value123456', arguments: '' } }], delta: {} },
+    (t) => collectKeys(t, ['name']), 'delta tool name->choice tool_calls name',
+  );
+  await split(
+    { function_call: { name: 'f', arguments: 'plainlane' }, delta: {} },
+    { delta: { function_call: { name: 'f', arguments: 'value123456' } } },
+    (t) => collectKeys(t, ['arguments']), 'choice function_call arguments->delta',
+  );
+  await split(
+    { function_call: { name: 'plainlane', arguments: '' }, delta: {} },
+    { delta: { function_call: { name: 'value123456', arguments: '' } } },
+    (t) => collectKeys(t, ['name']), 'choice function_call name->delta',
+  );
+
+  // (3) Flush matches a finishing choice by position when it
+  // carries no numeric index: no duplicate choice.
+  text = await streamText(
+    rawEv({ choices: [{ delta: { content: 'hello p' }, finish_reason: null }] })
+    + rawEv({ choices: [{ delta: {}, finish_reason: 'stop' }] })
+    + 'data: [DONE]\n\n',
+  );
+  {
+    const last = events(text).at(-1) ?? {};
+    assert.equal((last.choices as Rec[]).length, 1,
+      'index-less finishing choice gains no duplicate');
+    assert.equal(deltaOf(last).content, 'p', 'held text flushes into positional choice');
+    assert.equal(choiceOf(last).index, undefined, 'positional choice kept as sent');
+  }
+  text = await streamText(
+    rawEv({
+      choices: [
+        { index: 0, delta: { content: 'hi' }, finish_reason: null },
+        { delta: { content: 'hello p' }, finish_reason: null },
+      ],
+    })
+    + rawEv({
+      choices: [
+        { index: 0, delta: {}, finish_reason: null },
+        { delta: {}, finish_reason: 'stop' },
+      ],
+    })
+    + 'data: [DONE]\n\n',
+  );
+  {
+    const lastChoices = (events(text).at(-1) ?? {}).choices as Rec[];
+    assert.equal(lastChoices.length, 2, 'second positional choice gains no duplicate');
+    assert.equal((lastChoices[1]?.delta as Rec | undefined)?.content, 'p',
+      'held text flushes into the second positional choice');
+  }
+
+  // (4a) Audio record transcript/data in array/record shapes,
+  // and part-direct transcript/data arrays/records.
+  await split(
+    { delta: { audio: { transcript: ['plainlane'] } } },
+    { delta: { audio: { transcript: 'value123456' } } },
+    collectTranscript, 'audio record transcript array->string',
+  );
+  await split(
+    { delta: { audio: { data: [{ data: 'plainlane' }] } } },
+    { delta: { audio: 'value123456' } },
+    collectAudioData, 'audio record data array entry->holder string',
+  );
+  await split(
+    { delta: { output_audio: { transcript: { text: 'plainlane' } } } },
+    { delta: { content: [{ type: 'audio', transcript: 'value123456' }] } },
+    collectTranscript, 'audio record transcript record->part transcript',
+  );
+  await split(
+    { delta: { audio: [{ data: { data: 'plainlane' } }] } },
+    { delta: { audio: { data: 'value123456' } } },
+    collectAudioData, 'audio array entry data record->record data',
+  );
+  await split(
+    { delta: { content: [{ type: 'audio', audio: { transcript: ['plainlane'] } }] } },
+    { delta: { audio: { transcript: 'value123456' } } },
+    collectTranscript, 'part nested audio transcript array->holder',
+  );
+  await split(
+    { delta: { content: [{ type: 'audio', transcript: ['plainlane'] }] } },
+    { delta: { audio: { transcript: 'value123456' } } },
+    collectTranscript, 'part-direct transcript array->holder',
+  );
+  await split(
+    { delta: { content: [{ data: [{ text: 'plainlane' }] }] } },
+    { delta: { audio: 'value123456' } },
+    collectAudioData, 'part-direct data array entry->holder string',
+  );
+  await split(
+    { delta: { content: [{ type: 'output_audio', transcript: { transcript: 'plainlane' } }] } },
+    { delta: { output_audio: { transcript: 'value123456' } } },
+    collectTranscript, 'part-direct transcript record->holder',
+  );
+  text = await streamText(
+    `${ev({ delta: { audio: { transcript: ['hello p'] } } })}data: [DONE]\n\n`,
+  );
+  assert.deepEqual(deltaOf(events(text).at(-1) ?? {}).audio,
+    { transcript: ['p'] }, 'audio record transcript array flushes as an array');
+  text = await streamText(
+    ev({ delta: { content: [{ type: 'audio', data: ['hello p'] }] } })
+    + 'data: [DONE]\n\n',
+  );
+  {
+    const parts = deltaOf(events(text).at(-1) ?? {}).content as Rec[];
+    assert.equal(parts[0]?.type, 'audio', 'part-direct array flush keeps part type');
+    assert.deepEqual(parts[0]?.data, ['p'], 'part-direct data array flushes as an array');
+  }
+  text = await streamText(
+    `${ev({ delta: { audio: { data: { text: 'hello p' } } } })}data: [DONE]\n\n`,
+  );
+  assert.deepEqual(deltaOf(events(text).at(-1) ?? {}).audio,
+    { data: { text: 'p' } }, 'audio record data record flushes as a record');
+
+  // (4b) Logprobs record-form content/refusal/tokens fields.
+  await split(
+    { delta: {}, logprobs: { content: { token: 'plainlane' } } },
+    { delta: {}, logprobs: { content: [{ token: 'value123456' }] } },
+    collectLogprobs, 'logprobs content record->content array',
+  );
+  await split(
+    { delta: {}, logprobs: { refusal: { text: 'plainlane' } } },
+    { delta: {}, logprobs: { refusal: 'value123456' } },
+    collectLogprobs, 'logprobs refusal record->refusal string field',
+  );
+  await split(
+    { delta: {}, logprobs: { tokens: { token: 'plainlane' } } },
+    { delta: {}, logprobs: { tokens: ['value123456'] } },
+    collectLogprobs, 'logprobs tokens record->legacy tokens',
+  );
+  await split(
+    { delta: {}, logprobs: { content: { content: 'plainlane' } } },
+    { delta: {}, logprobs: { tokens: [{ text: 'value123456' }] } },
+    collectLogprobs, 'logprobs content record-field->tokens text entry',
+  );
+  text = await streamText(
+    `${ev({ delta: {}, logprobs: { content: { token: 'hello p' } } })}data: [DONE]\n\n`,
+  );
+  assert.deepEqual(choiceOf(events(text).at(-1) ?? {}).logprobs,
+    { content: { token: 'p' } }, 'logprobs record-form field flushes as a record');
+  text = await preserved(
+    { delta: {}, logprobs: { content: { token: 'hello p' } } },
+    { delta: {}, logprobs: { content: { token: 42 } } },
+    '42', 'logprobs record-form non-string token',
+  );
+  assert.deepEqual(choiceOf(events(text).at(-1) ?? {}).logprobs,
+    { content: { token: [42, 'p'] } },
+    'non-string logprobs token wrapped beside held text');
+
+  // (4c) Refusal/reasoning in array/record shapes.
+  await split(
+    { delta: { refusal: ['plainlane'] } },
+    { delta: { refusal: 'value123456' } },
+    collectContent, 'refusal array->refusal string',
+  );
+  await split(
+    { message: { refusal: { text: 'plainlane' } } },
+    { delta: { content: 'value123456' } },
+    collectContent, 'refusal record->content',
+  );
+  await split(
+    { delta: { content: [{ type: 'refusal', refusal: [{ refusal: 'plainlane' }] }] } },
+    { delta: { refusal: 'value123456' } },
+    collectContent, 'part refusal array entry->delta refusal',
+  );
+  await split(
+    { delta: { reasoning_content: ['plainlane'] } },
+    { delta: { reasoning: 'value123456' } },
+    collectReasoning, 'reasoning_content array->reasoning string',
+  );
+  await split(
+    { delta: { thinking: { text: 'plainlane' } } },
+    { delta: { reasoning_content: [{ reasoning_content: 'value123456' }] } },
+    collectReasoning, 'thinking record->reasoning_content array entry',
+  );
+  await split(
+    { delta: { reasoning: [{ content: 'plainlane' }] } },
+    { delta: { thinking: 'value123456' } },
+    collectReasoning, 'reasoning array entry->thinking string',
+  );
+  await split(
+    { delta: { reasoning: { content: 'plainlane' } } },
+    { delta: { reasoning_content: 'value123456' } },
+    collectReasoning, 'reasoning record content->reasoning_content',
+  );
+  await split(
+    { delta: { reasoning_details: [{ type: 'reasoning.text', index: 0, text: ['plainlane'] }] } },
+    { delta: { reasoning_details: [{ type: 'reasoning.text', index: 0, text: 'value123456' }] } },
+    (t) => collectKeys(t, ['text']), 'reasoning detail text array->string',
+  );
+  text = await streamText(
+    `${ev({ delta: { reasoning: { text: 'hello p' } } })}data: [DONE]\n\n`,
+  );
+  assert.equal(collectReasoning(text), 'hello p',
+    'reasoning record text registered exactly once and flushed whole');
+  text = await streamText(`${ev({ delta: { refusal: ['hello p'] } })}data: [DONE]\n\n`);
+  assert.equal(collectContent(text), 'hello p',
+    'refusal array held text flushed whole');
+
+  // Out of scope structural shapes: not held channels, but a
+  // whole key in any one event is still deep-scrubbed.
+  for (const [label, event] of [
+    ['choices record', { choices: { 0: { delta: { content: laneKey } } } }],
+    ['delta string', { choices: [{ index: 0, delta: laneKey, finish_reason: 'stop' }] }],
+    ['message string', { choices: [{ index: 0, message: laneKey, finish_reason: 'stop' }] }],
+    ['log_probs spelling', {
+      choices: [{
+        index: 0, delta: {}, finish_reason: 'stop',
+        log_probs: { content: [{ token: laneKey }] },
+      }],
+    }],
+    ['signature', {
+      choices: [{
+        index: 0, finish_reason: 'stop',
+        delta: { reasoning_details: [{ type: 'reasoning.text', index: 0, signature: laneKey }] },
+      }],
+    }],
+  ] as Array<[string, Rec]>) {
+    const out = await streamText(`${rawEv(event)}data: [DONE]\n\n`);
+    assert.ok(!out.includes(laneKey), `${label}: whole key deep-scrubbed`);
+    assert.ok(out.includes('[key-redacted]'), `${label}: redaction marker present`);
+  }
+  fp.resetFreeProvidersForTests();
+});
+
 // --- body-limit seam ----------------------------------------------------------------
 await check('body seam: byte caps fit scoped parser; >2MB validator-legal body parses', async () => {
   assert.ok(
