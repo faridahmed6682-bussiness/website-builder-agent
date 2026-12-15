@@ -12,7 +12,7 @@ import { parseJsonSafe } from './SecretsModal';
 import { GoogleSignInButton } from './GoogleSignInButton';
 import type { GoogleAuthState } from '../lib/useGoogleAuth';
 import { getFreshGoogleIdToken } from '../lib/useGoogleAuth';
-import { fetchFreeTierStatus, freeTierBannerCopy, getPreferredFreeLane, getUseFreeLanes, groupFreeLanes, setPreferredFreeLane, setUseFreeLanes, type FreeLaneStatus, type FreeTierStatus } from '../lib/freeTier';
+import { diagnoseFreeLanes, fetchFreeTierStatus, freeTierBannerCopy, getPreferredFreeLane, getUseFreeLanes, groupFreeLanes, setPreferredFreeLane, setUseFreeLanes, type FreeLaneDiagnoseResult, type FreeLanesDiagnoseReport, type FreeLaneStatus, type FreeTierStatus } from '../lib/freeTier';
 import { applyBulkChunkResults, type BulkKeyResultRow } from '../lib/bulkKeyResults';
 
 type Tab = 'keys' | 'usage' | 'chain' | 'projects' | 'jobs';
@@ -481,6 +481,29 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
     // free-lane toggle on with it (Auto click leaves it as-is).
     if (next && !useFreeLanes && setUseFreeLanes(uid, true)) {
       setUseFreeLanesState(true);
+    }
+  };
+  // Owner/admin live diagnose: one tiny server-side probe per
+  // configured lane (key values never reach the browser). Results
+  // badge each lane row; the server caches for 5 minutes, so a
+  // repeat click inside that window shows the cached verdict.
+  const [laneDiagnose, setLaneDiagnose] = useState<FreeLanesDiagnoseReport | null>(null);
+  const [laneDiagnoseBusy, setLaneDiagnoseBusy] = useState(false);
+  const runLaneDiagnose = async (force = false): Promise<void> => {
+    if (laneDiagnoseBusy) return;
+    setLaneDiagnoseBusy(true);
+    try {
+      const token = await getFreshGoogleIdToken().catch(() => undefined);
+      const report = await diagnoseFreeLanes(fetch, token, force);
+      setLaneDiagnose(report);
+      // Refresh the lane list too: probes note breaker state, so
+      // configured/parked badges should match the verdicts.
+      const status = await fetchFreeTierStatus(fetch, token);
+      if (status) setLaneStatus(status);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Provider test failed — please try again.');
+    } finally {
+      setLaneDiagnoseBusy(false);
     }
   };
   const [loading, setLoading] = useState(false);
@@ -1231,6 +1254,18 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                 const laneRow = (lane: FreeLaneStatus) => {
                   const pinned = preferredLane === lane.id;
                   const selectable = lane.configured && !lane.specialist;
+                  const diag: FreeLaneDiagnoseResult | undefined = laneDiagnose?.lanes.find((d) => d.id === lane.id);
+                  const diagBadge = diag ? (
+                    <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold border ${diag.status === 'ok' ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' : diag.status === 'fail' ? 'bg-rose-500/15 text-rose-300 border-rose-500/30' : diag.status === 'parked' ? 'bg-amber-500/15 text-amber-300 border-amber-500/30' : 'bg-slate-700/50 text-slate-400 border-slate-600/50'}`}>
+                      {diag.status === 'ok'
+                        ? `✓ ok${diag.latencyMs !== undefined ? ` · ${String(diag.latencyMs)}ms` : ''}`
+                        : diag.status === 'fail'
+                          ? `✗ fail${diag.httpStatus ? ` · HTTP ${String(diag.httpStatus)}` : ''}${diag.reason ? ` · ${diag.reason}` : ''}${diag.latencyMs !== undefined ? ` · ${String(diag.latencyMs)}ms` : ''}`
+                          : diag.status === 'parked'
+                            ? `parked${diag.reason ? ` · ${diag.reason}` : ''}${diag.retryAfterSeconds ? ` · ${String(diag.retryAfterSeconds)}s` : ''}`
+                            : diag.status === 'not-configured' ? 'not-configured' : `skipped${diag.reason ? ` · ${diag.reason}` : ''}`}
+                    </span>
+                  ) : null;
                   return (
                     <button
                       key={lane.id}
@@ -1251,6 +1286,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                         <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold border ${lane.available ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' : lane.configured ? 'bg-amber-500/15 text-amber-300 border-amber-500/30' : 'bg-slate-700/50 text-slate-400 border-slate-600/50'}`}>
                           {lane.available ? 'চালু (available)' : lane.parked ? 'সাময়িক বন্ধ (parked)' : lane.configured ? 'configured' : 'configured নয়'}
                         </span>
+                        {diagBadge}
                         <span className="px-1.5 py-0.5 rounded text-[9px] bg-slate-700/50 text-slate-300 border border-slate-600/50">{lane.freeKind}</span>
                         {lane.modelCount > 0 && <span className="text-[10px] text-slate-400">{lane.modelCount} models</span>}
                         {lane.trainOnPrompts && <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-rose-500/15 text-rose-300 border border-rose-500/30">প্রম্পট শিখতে পারে</span>}
@@ -1258,15 +1294,52 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                         {lane.chatOnly && <span className="px-1.5 py-0.5 rounded text-[9px] bg-sky-500/15 text-sky-300 border border-sky-500/30">chat-only</span>}
                         {lane.specialist && <span className="px-1.5 py-0.5 rounded text-[9px] bg-violet-500/15 text-violet-300 border border-violet-500/30">specialist</span>}
                       </span>
+                      {diag?.model && <span className="block text-[10px] text-slate-400 mt-1 leading-relaxed break-all">model: {diag.model}</span>}
                       {lane.note && <span className="block text-[10px] text-slate-400 mt-1 leading-relaxed">{lane.note}</span>}
                     </button>
                   );
                 };
                 return (
                   <div className="rounded-lg border border-slate-700 bg-slate-900/60 px-3 py-3 mb-3">
-                    <p className="text-xs font-bold text-white">
-                      ফ্রি লেনসমূহ (Free lanes) — {grouped.configuredCount}/{freeLanes.length} configured
-                    </p>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-xs font-bold text-white">
+                        ফ্রি লেনসমূহ (Free lanes) — {grouped.configuredCount}/{freeLanes.length} configured
+                      </p>
+                      {googleAuth?.user?.role === 'admin' && (
+                        <span className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={laneDiagnoseBusy}
+                            onClick={() => { void runLaneDiagnose(false); }}
+                            className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-lg text-[11px] font-semibold flex items-center gap-1"
+                          >
+                            {laneDiagnoseBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
+                            {laneDiagnoseBusy ? 'Testing…' : 'Test all providers'}
+                          </button>
+                          {laneDiagnose && (
+                            <button
+                              type="button"
+                              disabled={laneDiagnoseBusy}
+                              onClick={() => { void runLaneDiagnose(true); }}
+                              title="Cache বাদ দিয়ে আবার live test (parked লেনও probe হবে)"
+                              className="px-2.5 py-1.5 bg-slate-700 hover:bg-slate-600 disabled:opacity-50 text-white rounded-lg text-[11px] font-semibold"
+                            >
+                              Force retest
+                            </button>
+                          )}
+                        </span>
+                      )}
+                    </div>
+                    {laneDiagnose && (
+                      <p className="text-[11px] text-slate-400 leading-relaxed mt-1">
+                        Live test: {laneDiagnose.lanes.filter((d) => d.status === 'ok').length} ok ·{' '}
+                        {laneDiagnose.lanes.filter((d) => d.status === 'fail').length} fail ·{' '}
+                        {laneDiagnose.lanes.filter((d) => d.status === 'parked').length} parked ·{' '}
+                        {laneDiagnose.lanes.filter((d) => d.status === 'not-configured').length} not-configured
+                        {laneDiagnose.cached ? ' · cached result (৫ মিনিটের মধ্যে আবার test করলে একই ফল; Force retest-এ নতুন probe)' : ''}
+                        {!laneDiagnose.tierEnabled ? ' · ফ্রি টিয়ার এখন বন্ধ (kill switch) — test শুধু key যাচাই করেছে' : ''}
+                      </p>
+                    )}
                     <p className="text-[11px] text-slate-400 leading-relaxed mt-1 mb-2">
                       {preferredLane
                         ? 'পছন্দের লেন আগে চলবে, ব্যর্থ হলে বাকি লেনগুলো। পছন্দের লেনে আবার ক্লিক করলে Auto।'

@@ -1872,6 +1872,274 @@ export async function freeProviderChatOnce(opts: {
 }
 
 // ---------------------------------------------------------------------------
+// Owner/admin per-lane live diagnose (POST /api/free/lanes/diagnose)
+// ---------------------------------------------------------------------------
+//
+// One tiny server-side probe per configured lane so the owner can
+// see which Render env keys actually work, without any key value,
+// env name or credentialed URL ever leaving the server. The route
+// (server.ts) is privileged-only; this function additionally
+// returns ONLY category fields: configured/available/parked, a
+// status word, an error category, the HTTP status, latency and
+// the served model id. Upstream bodies are never read into the
+// result. Quota guard: at most one small chat request per lane
+// (plus the lane's normal /models discovery when it has no static
+// model), bounded concurrency, per-lane + total time caps, a
+// 5-minute result cache, and parked lanes are reported without a
+// probe unless force is set (pacing parks are never forced).
+
+type FreeLaneDiagnoseStatus = 'ok' | 'fail' | 'parked' | 'not-configured' | 'skipped';
+
+interface FreeLaneDiagnoseResult {
+  id: string;
+  label: string;
+  configured: boolean;
+  available: boolean;
+  parked: boolean;
+  status: FreeLaneDiagnoseStatus;
+  /** Category only: not-configured | specialist | cooldown |
+   * auth-rejected | pacing | busy | no-models | timeout-budget |
+   * auth | billing | rate-limited | model-not-found |
+   * bad-request | upstream | network | timeout | empty-response |
+   * invalid-response. Never upstream text. */
+  reason?: string;
+  errorCode?: string;
+  httpStatus?: number;
+  latencyMs?: number;
+  /** Served (or attempted) model id, lane-key scrubbed. */
+  model?: string;
+  retryAfterSeconds?: number;
+}
+
+export interface FreeLanesDiagnoseReport {
+  lanes: FreeLaneDiagnoseResult[];
+  checkedAt: number;
+  cached: boolean;
+  tierEnabled: boolean;
+}
+
+const DIAGNOSE_CACHE_TTL_MS = 5 * 60_000;
+const DIAGNOSE_CONCURRENCY = 3;
+const DIAGNOSE_LANE_TIMEOUT_MS = 10_000;
+const DIAGNOSE_TOTAL_TIMEOUT_MS = 60_000;
+let diagnoseCache: { atMs: number; fingerprint: string; report: FreeLanesDiagnoseReport } | null = null;
+let diagnoseInFlight: Promise<FreeLanesDiagnoseReport> | null = null;
+
+/** Cache identity over every lane's configured state + key/base
+ * fingerprint, so an env rotation never serves the old verdict.
+ * Hashes only — values never stored or returned. */
+function diagnoseEnvFingerprint(env: EnvLike): string {
+  const parts = FREE_PROVIDERS.map((p) => {
+    const key = p.envKeyName ? envValue(env, p.envKeyName) : '';
+    const extras = (p.extraEnvNames ?? []).map((n) => envValue(env, n)).join('|');
+    return `${p.id}:${isFreeProviderLaneConfigured(p, env) ? '1' : '0'}:${fingerprint(`${key}|${extras}|${freeProviderBaseUrl(p, env)}`)}`;
+  });
+  return fingerprint(parts.join(';'));
+}
+
+function diagnoseParkedReason(p: FreeProvider, nowMs: number): { reason: string; retryAfterSeconds?: number } {
+  if (isFreeLanePacingExhausted(p, nowMs)) return { reason: 'pacing' };
+  const breaker = laneBreakers.get(p.id);
+  if (breaker?.disabledFingerprint) return { reason: 'auth-rejected' };
+  if (breaker && breaker.untilMs > nowMs) {
+    return { reason: 'cooldown', retryAfterSeconds: Math.ceil((breaker.untilMs - nowMs) / 1000) };
+  }
+  return { reason: 'cooldown' };
+}
+
+function diagnoseErrorCategory(status: number): string {
+  if (status === 401 || status === 403) return 'auth';
+  if (status === 402) return 'billing';
+  if (status === 404) return 'model-not-found';
+  if (status === 400 || status === 422) return 'bad-request';
+  if (status === 429) return 'rate-limited';
+  return 'upstream';
+}
+
+async function diagnoseOneLane(
+  p: FreeProvider,
+  base: FreeLaneDiagnoseResult,
+  env: EnvLike,
+  fetchFn: FetchFn,
+  deadlineMs: number,
+): Promise<FreeLaneDiagnoseResult> {
+  const startedAt = Date.now();
+  const laneDeadline = Math.min(deadlineMs, startedAt + DIAGNOSE_LANE_TIMEOUT_MS);
+  const done = (patch: Partial<FreeLaneDiagnoseResult>): FreeLaneDiagnoseResult => ({
+    ...base, latencyMs: Math.max(0, Date.now() - startedAt), ...patch,
+  });
+  if (Date.now() >= deadlineMs) {
+    return { ...base, status: 'skipped', reason: 'timeout-budget', errorCode: 'timeout-budget' };
+  }
+  // Respect the lane's live concurrency cap: a lane busy serving
+  // visitors is reported, not loaded further.
+  const cap = p.limits.concurrency ?? 2;
+  if ((laneInFlight.get(p.id) ?? 0) >= cap) {
+    return { ...base, status: 'skipped', reason: 'busy', errorCode: 'busy' };
+  }
+  laneInFlight.set(p.id, (laneInFlight.get(p.id) ?? 0) + 1);
+  try {
+    const models = (await resolveFreeProviderModels(p, { env, fetchFn, deadlineMs: laneDeadline }))
+      .filter((m) => m.task === 'cheap' || m.task === 'chat' || m.task === 'coding')
+      .sort((a, b) => {
+        const rank = (m: FreeModel): number => (m.task === 'cheap' ? 0 : m.task === 'chat' ? 1 : 2);
+        return rank(a) - rank(b);
+      });
+    const model = models[0];
+    if (!model) {
+      return done({ status: 'fail', reason: 'no-models', errorCode: 'no-models', available: false });
+    }
+    const modelId = scrubbedModelId(model.id, p, env).slice(0, 200);
+    const remainingMs = laneDeadline - Date.now();
+    if (remainingMs <= 0) {
+      return done({ status: 'fail', reason: 'timeout', errorCode: 'timeout', model: modelId, available: false });
+    }
+    const floor = model.maxTokensFloor ?? 0;
+    const maxCap = model.maxTokensCap ?? Number.MAX_SAFE_INTEGER;
+    const payload: Record<string, unknown> = {
+      model: model.id,
+      messages: [{ role: 'user', content: 'ping' }],
+      stream: false,
+      // Tiny probe: a handful of tokens, honouring a lane/model
+      // floor only where the upstream requires one to answer.
+      max_tokens: Math.min(maxCap, Math.max(floor, 16)),
+    };
+    if (!p.stripParams?.includes('reasoning_effort')) payload.reasoning_effort = 'low';
+    const attemptStartedAtMs = Date.now();
+    let res: Response;
+    try {
+      res = await fetchFn(freeProviderChatCompletionsUrl(p, env), {
+        method: 'POST',
+        headers: laneHeaders(p, env),
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(remainingMs),
+      });
+    } catch (err) {
+      const timedOut = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+      noteFreeProviderFailure(p.id, { model: model.id }, env);
+      const reason = timedOut ? 'timeout' : 'network';
+      return done({ status: 'fail', reason, errorCode: reason, model: modelId, available: false });
+    }
+    if (!res.ok) {
+      const retryAfterSeconds = parseRetryAfterSeconds(res.headers.get('retry-after'));
+      await cancelResponseBody(res); // cancel, never drain/read
+      noteFreeProviderFailure(p.id, { status: res.status, retryAfterSeconds, model: model.id }, env);
+      const reason = diagnoseErrorCategory(res.status);
+      return done({
+        status: 'fail', reason, errorCode: reason, httpStatus: res.status,
+        model: modelId, available: false,
+        ...(retryAfterSeconds ? { retryAfterSeconds } : {}),
+      });
+    }
+    const data: unknown = await readCappedJson(res).catch(() => null);
+    const choice = (data as { choices?: Array<{ message?: { content?: unknown } }> } | null)?.choices?.[0];
+    const text = contentToText(choice?.message?.content);
+    if (!text.trim()) {
+      noteFreeProviderFailure(p.id, { status: 502, model: model.id }, env);
+      const reason = data === null ? 'invalid-response' : 'empty-response';
+      return done({ status: 'fail', reason, errorCode: reason, httpStatus: res.status, model: modelId, available: false });
+    }
+    noteFreeProviderSuccess(p.id, attemptStartedAtMs, model.id);
+    const servedRaw = (data as { model?: unknown } | null)?.model;
+    const served = typeof servedRaw === 'string' && servedRaw.trim()
+      ? scrubbedModelId(servedRaw.trim(), p, env).slice(0, 200)
+      : modelId;
+    return done({ status: 'ok', httpStatus: res.status, model: served, available: true, parked: false });
+  } finally {
+    laneInFlight.set(p.id, Math.max(0, (laneInFlight.get(p.id) ?? 1) - 1));
+  }
+}
+
+export async function diagnoseFreeLanes(opts: {
+  env?: EnvLike;
+  fetchFn?: FetchFn;
+  /** Probe parked lanes too and bypass the 5-minute cache. */
+  force?: boolean;
+  nowMs?: number;
+} = {}): Promise<FreeLanesDiagnoseReport> {
+  const env = opts.env ?? process.env;
+  const fetchFn = opts.fetchFn ?? fetch;
+  const nowMs = opts.nowMs ?? Date.now();
+  const tierEnabled = !flagOff(env.FREE_TIER_ENABLED);
+  // Diagnose answers "does this env key work", so lane configured
+  // state is read ignoring the global tier kill switch (per-lane
+  // switches still count); tierEnabled is reported alongside.
+  const statusEnv: EnvLike = { ...env };
+  delete statusEnv.FREE_TIER_ENABLED;
+  const fingerprintNow = diagnoseEnvFingerprint(statusEnv);
+  if (!opts.force && diagnoseCache
+    && diagnoseCache.fingerprint === fingerprintNow
+    && nowMs - diagnoseCache.atMs < DIAGNOSE_CACHE_TTL_MS) {
+    return { ...diagnoseCache.report, cached: true };
+  }
+  if (!opts.force && diagnoseInFlight) return diagnoseInFlight;
+  const run = (async (): Promise<FreeLanesDiagnoseReport> => {
+    const statuses = freeProviderLaneStatus(statusEnv, nowMs);
+    const results: FreeLaneDiagnoseResult[] = statuses.map((s) => ({
+      id: s.id, label: s.label, configured: s.configured,
+      available: s.available, parked: s.parked,
+      status: 'skipped' as const,
+    }));
+    const probeQueue: Array<{ p: FreeProvider; index: number }> = [];
+    statuses.forEach((s, index) => {
+      const p = FREE_PROVIDERS[index] as FreeProvider;
+      const base = results[index] as FreeLaneDiagnoseResult;
+      if (!s.configured) {
+        base.status = 'not-configured';
+        base.reason = 'not-configured';
+        base.errorCode = 'not-configured';
+        return;
+      }
+      if (p.id === 'morph') {
+        base.status = 'skipped';
+        base.reason = 'specialist';
+        base.errorCode = 'specialist';
+        return;
+      }
+      if (s.parked) {
+        const parked = diagnoseParkedReason(p, nowMs);
+        // Pacing parks are a quota guard and are never forced;
+        // breaker parks probe only on an explicit force.
+        if (!opts.force || parked.reason === 'pacing') {
+          base.status = 'parked';
+          base.reason = parked.reason;
+          base.errorCode = parked.reason;
+          if (parked.retryAfterSeconds) base.retryAfterSeconds = parked.retryAfterSeconds;
+          return;
+        }
+      }
+      probeQueue.push({ p, index });
+    });
+    const deadlineMs = Date.now() + DIAGNOSE_TOTAL_TIMEOUT_MS;
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(DIAGNOSE_CONCURRENCY, probeQueue.length) }, async () => {
+      while (cursor < probeQueue.length) {
+        const item = probeQueue[cursor] as { p: FreeProvider; index: number };
+        cursor += 1;
+        results[item.index] = await diagnoseOneLane(
+          item.p, results[item.index] as FreeLaneDiagnoseResult, statusEnv, fetchFn, deadlineMs,
+        );
+      }
+    });
+    await Promise.all(workers);
+    const report: FreeLanesDiagnoseReport = {
+      lanes: results, checkedAt: Date.now(), cached: false, tierEnabled,
+    };
+    diagnoseCache = { atMs: report.checkedAt, fingerprint: fingerprintNow, report };
+    return report;
+  })();
+  if (!opts.force) {
+    diagnoseInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (diagnoseInFlight === run) diagnoseInFlight = null;
+    }
+  }
+  return run;
+}
+
+// ---------------------------------------------------------------------------
 // OpenAI-compatible free chat completions (POST /api/free/chat/completions)
 // ---------------------------------------------------------------------------
 //
@@ -4422,6 +4690,8 @@ export function resetFreeProvidersForTests(): void {
   modelBreakers.clear();
   laneReprobeCounts.clear();
   discoveryYielded.clear();
+  diagnoseCache = null;
+  diagnoseInFlight = null;
   registryDisabledLanes.clear();
   registryValidated = false;
 }

@@ -101,7 +101,7 @@ import { addRouterKey, addRouterKeysBulk, isRouterKeyDuplicate, invalidatePoolDu
 import { classifyTask } from './server/agent/llmClient.ts';
 import { freeTierEnabled, shouldApplyFreeTierCaps, admitFreeTurn, releaseFreeSlot, ensureFreeTierCapsReady, noteFreeTierOwnerTurnStart, noteFreeTierOwnerTurnEnd, touchFreeTierOwnerTurn, touchFreeSlot, freeTierVisitorStatus, recordFreeTurnUsage, FREE_TIER_MESSAGES } from './server/agent/freeTierCaps.ts';
 import { FREE_CHAT_MAX_BODY_BYTES, createFreeChatBodyParser, registerFreeChatRoute } from './server/agent/freeChatRoute.ts';
-import { freeProviderById, freeProviderLaneStatus, isFreeProviderLaneConfigured, normalizePreferredFreeLaneId, validateFreeProviderRegistryAtBoot, isFreeTierConfigured } from './server/agent/freeProviders.ts';
+import { freeProviderById, freeProviderLaneStatus, diagnoseFreeLanes, isFreeProviderLaneConfigured, normalizePreferredFreeLaneId, validateFreeProviderRegistryAtBoot, isFreeTierConfigured } from './server/agent/freeProviders.ts';
 import { recordKeySuccess, recordKeyFailure, normalizeKeyGroup, isKeyUsable, reserveDailyUse, refundDailyUse, setProjectId, setKeyGroup, leaseKey, releaseKey } from './server/agent/keyState.ts';
 export { normalizeKeyGroup } from './server/agent/keyState.ts';
 import {
@@ -751,7 +751,14 @@ function parseKeyConfigs(raw: unknown[]): KeyConfig[] {
       apiKey: strVal(item.apiKey),
       model: strVal(item.model).slice(0, 256),
       baseUrl,
-      isActive: Boolean(item.isActive),
+      // Legacy user FreeLLMAPI rows are preserved (visible/deletable
+      // in the Keys tab) but NEVER active server-side: the localhost
+      // preset is dead on the deployed site, and a posted row —
+      // including one spoofing the env-freellmapi id — must not ride
+      // a turn or a secrets sync as a live key. The only active
+      // freellmapi entry is the server-built env pseudo-key, which
+      // never arrives through this parser.
+      isActive: provider === 'freellmapi' ? false : Boolean(item.isActive),
       rpmLimit: typeof item.rpmLimit === 'number' && Number.isFinite(item.rpmLimit) ? Math.min(10000, Math.max(0, Math.floor(item.rpmLimit))) : 15,
       projectId: typeof item.projectId === 'string' ? item.projectId.slice(0,64) : undefined,
       ...(typeof item.group === 'string' ? { group: item.group } : {}),
@@ -1051,6 +1058,12 @@ export async function verifyNewSecretsKeys(
       rejected.push({ id: k.id, provider: k.provider, name: k.name || '', reason: 'Key value is empty.' });
       continue;
     }
+    // Legacy user FreeLLMAPI row: preserved disabled, never live-
+    // verified (the localhost router is dead on the site; probing
+    // its baseUrl would burn budget / chase a dead endpoint) and
+    // never counted against the verify batch. mergeSecretsSave
+    // drops a posted env-freellmapi copy, so only user rows persist.
+    if (k.provider === 'freellmapi') { k.isActive = false; accepted.push(k); continue; }
     if (knownValues.has(`${k.provider}\u0000${value}`) || knownValues.has(value)) { accepted.push(k); continue; }
     // S22-H2: bound the live provider calls per request — a 2 MB body
     // can carry thousands of new keys. Keys past the cap are rejected
@@ -2148,6 +2161,40 @@ export async function startServer() {
           .filter((lane) => lane.configured && lane.trainOnPrompts)
           .map((lane) => ({ label: lane.label, trainOnPrompts: true })),
     });
+  }));
+  // Owner/admin per-provider live diagnose: one tiny server-side
+  // probe per configured free lane (env keys never leave the
+  // server; the response carries categories/latency/model only —
+  // no key values, env names or upstream bodies/URLs). Privileged
+  // = recorded owner pairing OR a verified admin Bearer; unlike
+  // the status route there is NO pairing-slot identity fallback,
+  // and an invalid Bearer never grants anything. Rate-limited
+  // (the 5-minute result cache in diagnoseFreeLanes is the quota
+  // guard; force bypasses cache + breaker parks, never pacing).
+  const freeLaneDiagnoseThrottle = new SlidingWindowBuckets();
+  app.post('/api/free/lanes/diagnose', toAsyncHandler(async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const throttle = dualThrottleCheck(freeLaneDiagnoseThrottle, 6, 60_000, req);
+    if (!throttle.allowed) {
+      res.setHeader('Retry-After', String(throttle.retryAfterSeconds));
+      return res.status(429).json({ success: false, error: 'Too many provider tests — please wait a minute and try again.' });
+    }
+    await ensurePairingRegistryReady().catch(() => false);
+    let privileged = isOwnerRequest(req);
+    if (!privileged) {
+      const authHeader = req.headers.authorization;
+      if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+        try {
+          const profile = await verifyFirebaseIdToken(authHeader.slice('Bearer '.length).trim());
+          privileged = roleForEmail(profile.email, profile.email_verified) === 'admin';
+        } catch { privileged = false; }
+      }
+    }
+    if (!privileged) {
+      return res.status(403).json({ success: false, error: 'Provider testing belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
+    }
+    const report = await diagnoseFreeLanes({ force: bodyRecord(req).force === true });
+    return res.json({ success: true, ...report });
   }));
   app.post('/api/auth/unpair', toAsyncHandler(async (req, res) => {
     // S18-M4 (R1): unpair deletes the pairing's registry record — the id

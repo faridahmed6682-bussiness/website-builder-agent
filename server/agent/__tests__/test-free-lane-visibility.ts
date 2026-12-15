@@ -263,6 +263,239 @@ await check('FreeLLMAPI preset: absent from add list, legacy row preserved + dis
   assert.ok(!read('server/agent/apiOrchestrator.ts').includes('localhost:3001'));
 });
 
+await check('server pool: persisted active legacy FreeLLMAPI never selectable, env pseudo still works', async () => {
+  // No env provider keys / external FreeLLMAPI: the env pseudo-key
+  // below is the embedded-router one, conjured only by a real key.
+  for (const name of ['GEMINI_API_KEYS', 'GEMINI_API_KEY', 'GROQ_API_KEYS', 'GROQ_API_KEY',
+    'OPENROUTER_API_KEYS', 'OPENROUTER_API_KEY', 'FREE_LLM_API_URL', 'FREE_LLM_API_KEY']) {
+    delete process.env[name];
+  }
+  const orch = await import('../apiOrchestrator.ts');
+  const server = await import('../../../server.ts');
+
+  // parseKeyConfigs (chat userKeys + secrets sync): posted active
+  // legacy rows — including a spoofed env-freellmapi id — parse
+  // inactive; a real provider row is untouched.
+  const parsed = server.parseOrchestratedChatRequest({
+    messages: [],
+    userKeys: [
+      { id: 'legacy-posted', provider: 'freellmapi', name: 'Old router', apiKey: 'freellmapi-postedvalue', model: 'auto:balanced', isActive: true, baseUrl: 'https://example.com/v1' },
+      { id: 'env-freellmapi', provider: 'freellmapi', name: 'Spoof', apiKey: 'freellmapi-spoofvalue', model: 'auto:balanced', isActive: true },
+      { id: 'g-posted', provider: 'gemini', name: 'Gemini', apiKey: 'AIza-postedvalue', model: 'gemini-3.5-flash-lite', isActive: true },
+    ],
+  });
+  assert.equal(parsed.userKeys?.find((k) => k.id === 'legacy-posted')?.isActive, false);
+  assert.equal(parsed.userKeys?.find((k) => k.id === 'env-freellmapi')?.isActive, false, 'posted env id is a spoof, never the pseudo-key');
+  assert.equal(parsed.userKeys?.find((k) => k.id === 'g-posted')?.isActive, true);
+
+  // Secrets-sync verify: a legacy row is accepted disabled WITHOUT
+  // a live verify probe, even if handed in still flagged active.
+  let verifyCalls = 0;
+  const legacyActive = {
+    id: 'legacy-persisted', provider: 'freellmapi' as const, name: 'Old router',
+    apiKey: 'freellmapi-persistedvalue', model: 'auto:balanced', isActive: true,
+    rpmLimit: 15, baseUrl: 'https://example.com/v1',
+  };
+  const { accepted, rejected } = await server.verifyNewSecretsKeys(
+    [{ ...legacyActive }], new Set<string>(),
+    async () => { verifyCalls += 1; return { success: true, latencyMs: 1 }; },
+  );
+  assert.equal(verifyCalls, 0, 'legacy row never live-verified');
+  assert.equal(rejected.length, 0);
+  assert.equal(accepted[0]?.isActive, false);
+
+  // Persisted active legacy row + a real Gemini row: loadSecrets
+  // force-disables the legacy row (and persists that), keeps the
+  // real key, and still builds the active env pseudo-key.
+  const geminiRow = {
+    id: 'g-persisted', provider: 'gemini' as const, name: 'Gemini',
+    apiKey: 'AIza-persistedvalue', model: 'gemini-3.5-flash-lite', isActive: true, rpmLimit: 15,
+  };
+  const secretsFile = path.join(tmpDir, '.secrets.json');
+  fs.writeFileSync(secretsFile, JSON.stringify([legacyActive, geminiRow]));
+  const loaded = await orch.loadSecrets();
+  assert.equal(loaded.find((k) => k.id === 'legacy-persisted')?.isActive, false, 'persisted legacy row force-inactive on load');
+  assert.equal(loaded.find((k) => k.id === 'g-persisted')?.isActive, true);
+  const envPseudo = loaded.find((k) => k.id === 'env-freellmapi');
+  assert.ok(envPseudo, 'env pseudo-key still built when a real key exists');
+  assert.equal(envPseudo?.isActive, true);
+  assert.equal(envPseudo?.provider, 'freellmapi');
+  assert.equal(orch.isLegacyUserFreeLlmApiKey(envPseudo), false);
+  const onDisk = JSON.parse(fs.readFileSync(secretsFile, 'utf-8')) as Array<{ id: string; isActive?: boolean }>;
+  assert.equal(onDisk.find((k) => k.id === 'legacy-persisted')?.isActive, false, 'deactivation persisted');
+  assert.ok(!onDisk.some((k) => k.id === 'env-freellmapi'), 'env pseudo-key never persisted');
+
+  // Selection: even an active-flagged legacy copy is never chosen;
+  // the env pseudo-key is the only selectable freellmapi entry.
+  assert.equal(orch.selectBestKey([{ ...legacyActive }], 'freellmapi').key, null);
+  assert.equal(
+    orch.selectBestKey([{ ...legacyActive }, envPseudo], 'freellmapi').key?.id,
+    'env-freellmapi',
+  );
+  assert.equal(
+    orch.getKeyPoolStatus([{ ...legacyActive }])[0]?.isActive, false,
+    'pool status never reports a legacy row live',
+  );
+
+  // Secrets-sync merge/save: posted or kept active legacy rows land
+  // inactive; the env pseudo-key survives the merge active.
+  const merged = orch.mergeSecretsSave(
+    [envPseudo, { ...geminiRow, addedBy: 'own-pairing' }],
+    [{ ...legacyActive, id: 'legacy-merged' }],
+    'own-pairing',
+  );
+  assert.ok(merged);
+  assert.equal(merged.find((k) => k.id === 'legacy-merged')?.isActive, false);
+  assert.equal(merged.find((k) => k.id === 'env-freellmapi')?.isActive, true);
+  await orch.saveSecrets([{ ...legacyActive, id: 'legacy-saved' }]);
+  const saved = JSON.parse(fs.readFileSync(secretsFile, 'utf-8')) as Array<{ id: string; isActive?: boolean }>;
+  assert.equal(saved.find((k) => k.id === 'legacy-saved')?.isActive, false, 'save never persists legacy active');
+
+  // Legacy row alone: no real key, so no env pseudo-key is conjured
+  // and nothing in the pool is selectable.
+  fs.writeFileSync(secretsFile, JSON.stringify([legacyActive]));
+  const alone = await orch.loadSecrets();
+  assert.ok(!alone.some((k) => k.id === 'env-freellmapi'), 'legacy row alone must not conjure the pseudo-key');
+  assert.equal(alone.find((k) => k.id === 'legacy-persisted')?.isActive, false);
+  assert.equal(orch.selectBestKey(alone).key, null);
+});
+
+await check('diagnose: one tiny probe per configured lane, categories only, cache + morph/not-configured skipped', async () => {
+  fp.resetFreeProvidersForTests();
+  const env = { ...ENV, MORPH_API_KEY: 'test-key-morph' };
+  const posts: Array<{ url: string; body: Record<string, unknown> }> = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const fetchFn = (async (url: string, init?: RequestInit) => {
+    const u = String(url);
+    if (init?.method !== 'POST') {
+      return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    await new Promise((r) => { setTimeout(r, 20); });
+    inFlight -= 1;
+    posts.push({ url: u, body: JSON.parse(String(init.body)) as Record<string, unknown> });
+    if (u.includes('sambanova')) return new Response('{"error":"bad key test-key-sambanova"}', { status: 401 });
+    if (u.includes('agnes')) return new Response('slow down', { status: 429, headers: { 'Retry-After': '120' } });
+    const model = (JSON.parse(String(init.body)) as { model: string }).model;
+    return new Response(JSON.stringify({
+      model, choices: [{ message: { content: 'pong' } }],
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+  const report = await fp.diagnoseFreeLanes({ env, fetchFn });
+  assert.equal(report.lanes.length, 24);
+  assert.equal(report.cached, false);
+  const byId = new Map(report.lanes.map((l) => [l.id, l]));
+  assert.equal(byId.get('zai')?.status, 'ok');
+  assert.equal(byId.get('zai')?.model, 'glm-4.5-flash', 'cheap model probed first');
+  assert.ok((byId.get('zai')?.latencyMs ?? -1) >= 0);
+  assert.equal(byId.get('sambanova')?.status, 'fail');
+  assert.equal(byId.get('sambanova')?.reason, 'auth');
+  assert.equal(byId.get('sambanova')?.httpStatus, 401);
+  assert.equal(byId.get('agnes')?.status, 'fail');
+  assert.equal(byId.get('agnes')?.reason, 'rate-limited');
+  assert.equal(byId.get('agnes')?.retryAfterSeconds, 120);
+  assert.equal(byId.get('morph')?.status, 'skipped');
+  assert.equal(byId.get('morph')?.reason, 'specialist');
+  assert.equal(byId.get('requesty')?.status, 'not-configured');
+  assert.equal(byId.get('requesty')?.configured, false);
+  assert.ok(!posts.some((p) => p.url.includes('morph')), 'morph never probed');
+  // Exactly one probe per configured general lane (zai, sambanova,
+  // agnes, novita), bounded concurrency, tiny max_tokens.
+  assert.equal(posts.length, 4, JSON.stringify(posts.map((p) => p.url)));
+  assert.ok(maxInFlight <= 3, `concurrency bounded, saw ${String(maxInFlight)}`);
+  for (const p of posts) {
+    const maxTokens = p.body.max_tokens as number;
+    assert.ok(maxTokens === 16 || maxTokens === 8000, `tiny probe (floor only), got ${String(maxTokens)}`);
+    assert.deepEqual(p.body.messages, [{ role: 'user', content: 'ping' }]);
+  }
+  const json = JSON.stringify(report);
+  for (const banned of ['test-key', 'ZAI_API_KEY', 'AGNES_API_KEY', 'MORPH_API_KEY', 'api.z.ai', 'sambanova.ai', 'bad key']) {
+    assert.ok(!json.includes(banned), `diagnose must not leak ${banned}`);
+  }
+  // Cache: second call inside 5 min probes nothing again.
+  const cached = await fp.diagnoseFreeLanes({ env, fetchFn });
+  assert.equal(cached.cached, true);
+  assert.equal(posts.length, 4, 'cached diagnose burns no quota');
+  fp.resetFreeProvidersForTests();
+});
+
+await check('diagnose: parked lane reported without probe, force probes it', async () => {
+  fp.resetFreeProvidersForTests();
+  const env = { ...KILL_KEYLESS, ZAI_API_KEY: 'test-key-zai' };
+  fp.noteFreeProviderFailure('zai', { status: 429, retryAfterSeconds: 600 }, env);
+  let posts = 0;
+  const fetchFn = (async (_url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') posts += 1;
+    return new Response(JSON.stringify({ model: 'glm-4.5-flash', choices: [{ message: { content: 'pong' } }] }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+  const parked = await fp.diagnoseFreeLanes({ env, fetchFn });
+  const zaiParked = parked.lanes.find((l) => l.id === 'zai');
+  assert.equal(zaiParked?.status, 'parked');
+  assert.equal(zaiParked?.reason, 'cooldown');
+  assert.ok((zaiParked?.retryAfterSeconds ?? 0) > 0);
+  assert.equal(posts, 0, 'parked lane not probed by default');
+  const forced = await fp.diagnoseFreeLanes({ env, fetchFn, force: true });
+  assert.equal(forced.lanes.find((l) => l.id === 'zai')?.status, 'ok');
+  assert.equal(posts, 1, 'force probes the parked lane exactly once');
+  fp.resetFreeProvidersForTests();
+});
+
+await check('diagnose client + route wiring: strict parse, privileged route, owner button (source pins)', async () => {
+  const parsed = client.parseFreeLanesDiagnose({
+    success: true, cached: true, checkedAt: 123, tierEnabled: true,
+    lanes: [
+      { id: 'zai', label: 'Z.ai GLM', configured: true, available: true, parked: false, status: 'ok', latencyMs: 42, model: 'glm-4.5-flash', apiKey: 'should-drop', baseUrl: 'https://drop.example' },
+      { id: 'agnes', label: 'Agnes AI', configured: true, available: false, parked: false, status: 'fail', reason: 'rate-limited', httpStatus: 429 },
+      { label: 'visitor row', trainOnPrompts: true },
+      { id: 'bogus', label: 'Bogus', configured: true, status: 'weird' },
+    ],
+  });
+  assert.equal(parsed?.lanes.length, 2);
+  assert.equal(parsed?.lanes[0]?.latencyMs, 42);
+  assert.ok(!JSON.stringify(parsed).includes('should-drop'));
+  assert.ok(!JSON.stringify(parsed).includes('drop.example'));
+  assert.equal(client.parseFreeLanesDiagnose({ lanes: [] }), null);
+  // Client fetch: POST + Bearer + force body, refusal message plain.
+  let seenUrl = '';
+  let seenInit: RequestInit | undefined;
+  const okFetch = (async (url: string, init?: RequestInit) => {
+    seenUrl = String(url);
+    seenInit = init;
+    return new Response(JSON.stringify({
+      success: true, cached: false, checkedAt: 1, tierEnabled: true,
+      lanes: [{ id: 'zai', label: 'Z.ai GLM', configured: true, available: true, parked: false, status: 'ok' }],
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+  const report = await client.diagnoseFreeLanes(okFetch, 'id-token', true);
+  assert.equal(report.lanes[0]?.status, 'ok');
+  assert.equal(seenUrl, '/api/free/lanes/diagnose');
+  assert.equal(seenInit?.method, 'POST');
+  assert.equal((seenInit?.headers as Record<string, string>).Authorization, 'Bearer id-token');
+  assert.deepEqual(JSON.parse(String(seenInit?.body)), { force: true });
+  const deniedFetch = (async () => new Response(
+    JSON.stringify({ success: false, error: 'Provider testing belongs to the owner.' }), { status: 403 },
+  )) as typeof fetch;
+  await assert.rejects(() => client.diagnoseFreeLanes(deniedFetch), /belongs to the owner/);
+  const server = read('server.ts');
+  const routeAt = server.indexOf("app.post('/api/free/lanes/diagnose'");
+  assert.ok(routeAt > 0, 'diagnose route exists');
+  const route = server.slice(routeAt, server.indexOf("app.post('/api/auth/unpair'", routeAt));
+  assert.match(route, /Cache-Control', 'no-store'/);
+  assert.match(route, /dualThrottleCheck\(freeLaneDiagnoseThrottle, 6, 60_000, req\)/);
+  assert.match(route, /let privileged = isOwnerRequest\(req\)/);
+  assert.match(route, /verifyFirebaseIdToken/);
+  assert.match(route, /roleForEmail\(profile\.email, profile\.email_verified\) === 'admin'/);
+  assert.ok(!route.includes('getGoogleIdentity'), 'no pairing-slot identity fallback');
+  assert.match(route, /diagnoseFreeLanes\(\{ force: bodyRecord\(req\)\.force === true \}\)/);
+  const dash = read('src/components/Dashboard.tsx');
+  assert.match(dash, /googleAuth\?\.user\?\.role === 'admin'/);
+  assert.match(dash, /Test all providers/);
+  assert.match(dash, /runLaneDiagnose\(true\)/);
+});
+
 await check('wiring: Dashboard lane section + per-turn pin field (source pins)', () => {
   const dash = read('src/components/Dashboard.tsx');
   assert.match(dash, /groupFreeLanes\(freeLanes\)/);

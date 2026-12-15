@@ -2206,6 +2206,28 @@ export function isEnvSeededKeyId(id: string | null | undefined): boolean {
       || ENV_SEEDED_KEY_ID_PREFIXES.some((prefix) => id.startsWith(prefix)));
 }
 
+// Legacy user FreeLLMAPI rows (2026-12-15): the localhost preset was
+// dropped from the add-key list and the client force-disables saved
+// rows, but a persisted/posted row could still arrive isActive:true
+// server-side and ride a turn. Every user freellmapi row is therefore
+// force-inactive at each server pool boundary (parse, load, merge,
+// save, turn pool, selection) — preserved visible/deletable, never
+// selectable. The ONLY active freellmapi entry is the server-built
+// env-freellmapi pseudo-key (embedded router, or the operator's
+// external FREE_LLM_API_URL/KEY pair); a persisted/posted copy of
+// that id is dropped by the env-seeded rules above, never trusted.
+export function isLegacyUserFreeLlmApiKey(k: Pick<KeyConfig, 'id' | 'provider'>): boolean {
+  return k.provider === 'freellmapi' && k.id !== 'env-freellmapi';
+}
+
+/** Force a legacy user FreeLLMAPI row inactive in place; returns
+ * true when it changed the row (callers persist the migration). */
+function deactivateLegacyUserFreeLlmApiKey(k: KeyConfig): boolean {
+  if (!isLegacyUserFreeLlmApiKey(k) || !k.isActive) return false;
+  k.isActive = false;
+  return true;
+}
+
 // Build the FreeLLMAPI key entry.
 // MERGE: this entry ALWAYS exists now. With FREE_LLM_API_URL + FREE_LLM_API_KEY
 // set it points at the external FreeLLMAPI; otherwise it points at the
@@ -2394,12 +2416,18 @@ export async function loadSecrets(
         k.model = normalized;
         modified = true;
       }
+      // Legacy user FreeLLMAPI rows: a persisted isActive:true must
+      // never become selectable again — force inactive on load and
+      // persist the deactivation with the migration write below.
+      if (deactivateLegacyUserFreeLlmApiKey(k)) modified = true;
     }
     if (modified) {
       // Migration write: a failure here is not fatal (the normalized list
       // is returned in memory and the migration retries on the next load),
-      // but it must not fail silently — log it as an error.
-      await writeSecretsAtomic(parsed).catch((e: unknown) => { console.error('[secrets] Failed to persist normalized key models:', e); });
+      // but it must not fail silently — log it as an error. Env-seeded
+      // and pool- copies are never re-persisted (C02-H1 / F3).
+      await writeSecretsAtomic(parsed.filter((k) => !isEnvSeededKeyId(k.id) && !k.id.startsWith('pool-')))
+        .catch((e: unknown) => { console.error('[secrets] Failed to persist normalized key models:', e); });
     }
   } catch {
     parsed = []; // no secrets file yet — start empty
@@ -2432,7 +2460,9 @@ export async function loadSecrets(
     envGroqKeys.length > 0 ||
     envOpenRouterKeys.length > 0 ||
     Boolean((process.env.FREE_LLM_API_KEY || '').trim()) ||
-    withoutEnv.some((k) => (k.apiKey || '').trim() && k.apiKey !== getRouterApiKey());
+    // A legacy user FreeLLMAPI row is not a real provider key: alone
+    // in the file it must not conjure the env pseudo-key into the pool.
+    withoutEnv.some((k) => !isLegacyUserFreeLlmApiKey(k) && (k.apiKey || '').trim() && k.apiKey !== getRouterApiKey());
   const head = [...(envKey && hasRealProviderKey ? [envKey] : []), ...envGeminiKeys, ...envGroqKeys, ...envOpenRouterKeys];
   let all = head.length ? [...head, ...withoutEnv] : withoutEnv;
   // Google sign-in: the caller's own Firestore pool keys, as KeyConfigs
@@ -2683,6 +2713,10 @@ export function mergeSecretsSave(
     if (!isCallersOwn(k.addedBy ?? null, k.googleSub ?? null)) return true;
     return postedIds.has(k.id);
   });
+  // Legacy user FreeLLMAPI rows kept from the current pool (another
+  // pairing's, or the caller's own re-posted below) stay preserved
+  // but never active — a sync must not resurrect one.
+  for (const k of kept) deactivateLegacyUserFreeLlmApiKey(k);
   const out = [...kept];
   for (const p of posted) {
     // Audit F3: a posted env-seeded/synthetic entry is dropped, never
@@ -2697,6 +2731,10 @@ export function mergeSecretsSave(
       // first sign-in: exactly this one account, never every account).
       ...(callerGoogleSub ? { googleSub: callerGoogleSub } : {}),
       id: p.id || `secrets-${p.provider}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+      // Posted legacy FreeLLMAPI row: preserved, never active (the
+      // env pseudo-key is dropped above, so any freellmapi entry
+      // reaching here is a user row).
+      ...(p.provider === 'freellmapi' ? { isActive: false } : {}),
     };
     const idx = out.findIndex((k) => k.id === entry.id);
     if (idx >= 0) out[idx] = { ...out[idx], ...entry };
@@ -2716,6 +2754,8 @@ export async function saveSecrets(keys: KeyConfig[]): Promise<void> {
   const toSave = keys.filter(k => !isEnvSeededKeyId(k.id) && !k.id.startsWith('pool-'));
   for (const k of toSave) {
     k.model = normalizeModelName(k.provider, k.model);
+    // Never persist a legacy user FreeLLMAPI row as active.
+    deactivateLegacyUserFreeLlmApiKey(k);
   }
   const task = saveSecretsQueue.then(() => writeSecretsAtomic(toSave));
   // The chain itself must never break on a failure — the caller still
@@ -2821,7 +2861,9 @@ export function getKeyPoolStatus(keys: KeyConfig[]) {
       provider: k.provider,
       name: k.name,
       model: k.model,
-      isActive: k.isActive,
+      // Legacy user FreeLLMAPI rows report inactive even if a stale
+      // caller still carries isActive:true — they are never live.
+      isActive: k.isActive && !isLegacyUserFreeLlmApiKey(k),
       rpmLimit: k.rpmLimit,
       status,
       isPinned: k.id === getLastSuccessfulKeyId(k.googleSub ?? 'legacy'),
@@ -2905,7 +2947,10 @@ export function selectBestKey(
 
   // Active and not yet tried in this request. Phase 2: a key disabled in
   // the persisted store is never a candidate (rehydrated at loadSecrets).
-  let candidates = keys.filter(k => k.isActive && !excludeKeyIds.has(k.id) && !getOrCreateStats(k.id, k.googleSub).disabled);
+  // Legacy user FreeLLMAPI rows are never candidates, even if a
+  // caller hands one in still flagged active; only the env
+  // pseudo-key (env-freellmapi) may be selected for that provider.
+  let candidates = keys.filter(k => k.isActive && !isLegacyUserFreeLlmApiKey(k) && !excludeKeyIds.has(k.id) && !getOrCreateStats(k.id, k.googleSub).disabled);
 
   // Phase 3: pre-send daily budget — a key at/over its provider's daily
   // budget is unavailable until the Pacific day rolls over. The count is
@@ -12021,7 +12066,9 @@ async function handleOrchestratedChatInner(
   };
   if (isFreeTierConfigured() && freeTierEnabled()) {
     const clientKeys = reqUserKeys || reqKeys || [];
-    const hasClientKeys = clientKeys.some((k) => Boolean(k && k.isActive && k.apiKey));
+    // A legacy user FreeLLMAPI row is not a configured/usable own
+    // key — it must not deny its owner the free lanes.
+    const hasClientKeys = clientKeys.some((k) => Boolean(k && k.isActive && k.apiKey && k.provider !== 'freellmapi'));
     const hasStudioEnvKey = Boolean(cleanEnvKeyValue(process.env.GEMINI_API_KEY)) && !preferOnlyCustomKeys && isOwnerPairing(req.pairingId ?? null);
     // Owner orders 2026-12-14: signed-in non-owner with no USABLE
     // own keys = free lanes like keyless; key holder may opt in
@@ -12051,7 +12098,7 @@ async function handleOrchestratedChatInner(
       // Client-sent keys count usable only if not known-dead
       // (disabled/cooldown in keyState) — B11-M1.
       for (const k of clientKeys) {
-        if (!k?.isActive || !k.apiKey) continue;
+        if (!k?.isActive || !k.apiKey || k.provider === 'freellmapi') continue;
         // C11-M2: shape-invalid keys are not usable.
         const v = k.apiKey.trim();
         const shapeOk = k.provider === 'gemini' ? (v.startsWith('AIza') || v.startsWith('AQ.'))
@@ -13556,10 +13603,17 @@ When modifying or adding features to the current session app, FIRST inspect the 
   const allKeysMap = new Map<string, KeyConfig>();
   for (const k of diskSecrets) {
     k.model = normalizeModelName(k.provider, k.model);
+    // Legacy user FreeLLMAPI row from disk: never active in a turn
+    // pool (loadSecrets already forces this; belt-and-braces here).
+    // The env-freellmapi pseudo-key is untouched.
+    deactivateLegacyUserFreeLlmApiKey(k);
     allKeysMap.set(k.id, k);
   }
   for (const k of userKeys) {
     k.model = normalizeModelName(k.provider, k.model);
+    // Client-posted freellmapi is always a legacy user row (even
+    // spoofing the env id, renamed just below) — never active.
+    if (k.provider === 'freellmapi') k.isActive = false;
     if (allKeysMap.has(k.id) || k.id.startsWith('env-') || k.id.startsWith('pool-') || k.id === 'studio_primary_key') {
       k.id = `client-${turnOwnerKey}-${k.id}`.slice(0, 160);
     }
@@ -13605,8 +13659,8 @@ When modifying or adding features to the current session app, FIRST inspect the 
     userStats.totalRequests = Math.max(userStats.totalRequests, st.totalRequests);
     userStats.lastUsedAt = Math.max(userStats.lastUsedAt, st.lastUsedAt);
   }
-  const activePool = Array.from(allKeysMap.values()).filter(k => 
-    Boolean(k.isActive && k.apiKey)
+  const activePool = Array.from(allKeysMap.values()).filter(k =>
+    Boolean(k.isActive && k.apiKey) && !isLegacyUserFreeLlmApiKey(k)
   );
 
   if (cleanEnvKeyValue(process.env.GEMINI_API_KEY) && !preferOnlyCustomKeys && isOwnerPairing(req.pairingId ?? null)) {

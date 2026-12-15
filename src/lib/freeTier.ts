@@ -59,6 +59,98 @@ export interface FreeLaneStatus {
   note?: string;
 }
 
+/** One lane's live-diagnose verdict (owner/admin only). Category
+ * fields only — the server never sends key values, env names or
+ * upstream bodies/URLs, and the parser below drops anything else. */
+export interface FreeLaneDiagnoseResult {
+  id: string;
+  label: string;
+  configured: boolean;
+  available: boolean;
+  parked: boolean;
+  status: 'ok' | 'fail' | 'parked' | 'not-configured' | 'skipped';
+  reason?: string;
+  errorCode?: string;
+  httpStatus?: number;
+  latencyMs?: number;
+  model?: string;
+  retryAfterSeconds?: number;
+}
+
+export interface FreeLanesDiagnoseReport {
+  lanes: FreeLaneDiagnoseResult[];
+  checkedAt: number;
+  cached: boolean;
+  tierEnabled: boolean;
+}
+
+const DIAGNOSE_STATUSES = ['ok', 'fail', 'parked', 'not-configured', 'skipped'] as const;
+
+/** Narrow an unknown diagnose payload; null when it carries no
+ * lane list. Unknown fields are dropped, strings capped. */
+export function parseFreeLanesDiagnose(payload: unknown): FreeLanesDiagnoseReport | null {
+  if (!isRecord(payload) || !Array.isArray(payload.lanes)) return null;
+  const lanes: FreeLaneDiagnoseResult[] = payload.lanes
+    .filter((l): l is Record<string, unknown> => isRecord(l)
+      && typeof l.id === 'string' && /^[a-z][a-z0-9]*$/.test(l.id)
+      && typeof l.label === 'string' && typeof l.configured === 'boolean'
+      && typeof l.status === 'string'
+      && (DIAGNOSE_STATUSES as readonly string[]).includes(l.status))
+    .map((l) => ({
+      id: l.id as string,
+      label: (l.label as string).slice(0, 80),
+      configured: l.configured as boolean,
+      available: l.available === true,
+      parked: l.parked === true,
+      status: l.status as FreeLaneDiagnoseResult['status'],
+      ...(typeof l.reason === 'string' && /^[a-z][a-z-]*$/.test(l.reason) ? { reason: l.reason } : {}),
+      ...(typeof l.errorCode === 'string' && /^[a-z][a-z-]*$/.test(l.errorCode) ? { errorCode: l.errorCode } : {}),
+      ...(asNonNegativeInt(l.httpStatus) !== undefined ? { httpStatus: asNonNegativeInt(l.httpStatus) } : {}),
+      ...(asNonNegativeInt(l.latencyMs) !== undefined ? { latencyMs: asNonNegativeInt(l.latencyMs) } : {}),
+      ...(typeof l.model === 'string' && l.model ? { model: l.model.slice(0, 200) } : {}),
+      ...(asNonNegativeInt(l.retryAfterSeconds) !== undefined ? { retryAfterSeconds: asNonNegativeInt(l.retryAfterSeconds) } : {}),
+    }));
+  if (lanes.length === 0) return null;
+  return {
+    lanes,
+    checkedAt: asNonNegativeInt(payload.checkedAt) ?? 0,
+    cached: payload.cached === true,
+    tierEnabled: payload.tierEnabled !== false,
+  };
+}
+
+/** POST /api/free/lanes/diagnose — owner/admin only server-side.
+ * One tiny probe per configured lane; results are cached server-
+ * side for 5 minutes unless force is set. Throws with a plain
+ * message on refusal/failure; never sends anything but the
+ * pairing cookie + the caller's own ID token. */
+export async function diagnoseFreeLanes(
+  fetchImpl: typeof fetch = fetch,
+  idToken?: string,
+  force = false,
+): Promise<FreeLanesDiagnoseReport> {
+  const res = await fetchImpl('/api/free/lanes/diagnose', {
+    method: 'POST',
+    credentials: 'include',
+    signal: AbortSignal.timeout(90_000),
+    headers: {
+      'Content-Type': 'application/json',
+      ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+    },
+    body: JSON.stringify({ force }),
+  });
+  const data: unknown = await res.json().catch(() => null);
+  if (!res.ok) {
+    const message = isRecord(data) && typeof data.error === 'string' && data.error
+      ? data.error.slice(0, 300)
+      : 'Provider test failed — please try again.';
+    throw new Error(message);
+  }
+  const report = parseFreeLanesDiagnose(data);
+  if (!report) throw new Error('Provider test returned an unreadable result — please try again.');
+  return report;
+}
+
 export interface FreeTierStatus {
   available: boolean;
   /** Full 24-lane list — present only for owner/admin callers. */
