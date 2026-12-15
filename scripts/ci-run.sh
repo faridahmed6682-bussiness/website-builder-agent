@@ -35,7 +35,11 @@ bash -eo pipefail "$script" 2>&1 | tee "$log"
 rc="${PIPESTATUS[0]}"
 
 if [ "$rc" -ne 0 ]; then
-  echo "::error title=CI step failed: ${name}::exit ${rc} — exact failing lines are in the job summary"
+  # Annotation carries the exact tail too (readable via public API
+  # without admin rights, unlike job logs). Workflow-command
+  # escaping: % first, then CR; newlines become %0A.
+  tail_enc="$(tail -n 30 "$log" | sed 's/%/%25/g; s/\r/%0D/g' | awk '{printf "%s%%0A", $0}')"
+  echo "::error title=CI step failed: ${name}::exit ${rc} — exact failing lines are in the job summary%0A${tail_enc}"
   if [ -n "$summary" ]; then
     after=0
     if [ -f "$summary" ]; then

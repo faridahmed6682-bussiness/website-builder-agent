@@ -528,6 +528,19 @@ if (failed.length > 0) {
 // covers crashes before this point (it appends the output tail
 // only when this structured summary was not written).
 const stepSummary = process.env.GITHUB_STEP_SUMMARY;
+// Annotations are readable without admin rights (public API/UI),
+// unlike job logs — emit one ::error:: per failed file carrying
+// its exact detail, so the failure is diagnosable from the run
+// page/API alone. Workflow-command escaping: % first, then CR/LF.
+if (process.env.GITHUB_ACTIONS === 'true') {
+  const esc = (s: string): string => s.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+  for (const f of failed) {
+    console.log(`::error title=FAIL ${f.file}::${esc(f.detail.slice(0, 4000))}`);
+  }
+  for (const f of xpassed) {
+    console.log(`::error title=XPASS ${f.file}::${esc(`Expected-fail file now passes (${f.xfailReason ?? ''})`)}`);
+  }
+}
 if (stepSummary) {
   try {
     const shardLabel = shardArg ? ` shard ${shardArg.replace('--shard=', '')}` : '';
