@@ -36,7 +36,7 @@ export function isMcpConfigTransientError(err: unknown): boolean {
  * 'sentry' = the user's Sentry auth token; 'google-oauth' = the user's
  * Google OAuth token for Search Console; 'railway' = the user's
  * Railway API token; 'none' = no account needed. */
-export type McpRequiresAuth = 'github-oauth' | 'supabase' | 'stripe' | 'sentry' | 'google-oauth' | 'railway' | 'none';
+type McpRequiresAuth = 'github-oauth' | 'supabase' | 'stripe' | 'sentry' | 'google-oauth' | 'railway' | 'none';
 
 /** One environment variable the server process needs, mapped to a
  * credential field in the per-user MCP config. `name` is the literal
@@ -44,7 +44,7 @@ export type McpRequiresAuth = 'github-oauth' | 'supabase' | 'stripe' | 'sentry' 
  * `credentialField` is the key under `credentials` in the config doc
  * (e.g. 'githubToken'). Values are never logged; a `required` var
  * that cannot be resolved fails the server start honestly. */
-export interface McpEnvSpec {
+interface McpEnvSpec {
   name: string;
   credentialField: string;
   required: boolean;
@@ -54,7 +54,7 @@ export interface McpEnvSpec {
  * the verified turn identity. `uid` is the Firebase uid (never from
  * a client body); `pairingId` selects the browser slot (e.g. whose
  * stored GitHub OAuth token to use). */
-export interface McpCredentialContext {
+interface McpCredentialContext {
   uid: string;
   pairingId: string | null;
 }

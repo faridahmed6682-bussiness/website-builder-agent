@@ -32,7 +32,7 @@ import {
 } from 'firebase/auth';
 import { getFirebaseAuth, isFirebaseConfigured, isFirebaseInitFailed } from './firebaseClient';
 
-export interface GoogleUserProfile {
+interface GoogleUserProfile {
   /** Stable Firebase Auth user id (the Firebase `uid`) — NOT a Google `sub`. */
   uid: string;
   name?: string;

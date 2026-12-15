@@ -141,7 +141,7 @@ const sseTextRound = [
   const ledger = newTurnUsage('r1-f02');
   try {
     const text = await streamOpenAICompatible(
-      'https://fake-endpoint-r1/v1/chat/completions',
+      'https://fake-endpoint-r1.test/v1/chat/completions',
       'fake-key',
       'probe-model-r1',
       {},
@@ -535,7 +535,7 @@ await check('F-05: isFrontendBuildPrompt / skillNameFromArgs helpers', () => {
   events.length = 0;
   try {
     await streamOpenAICompatible(
-      'https://fake-endpoint-r1/v1/chat/completions', 'fake-key', 'probe-model-r1', {},
+      'https://fake-endpoint-r1.test/v1/chat/completions', 'fake-key', 'probe-model-r1', {},
       [{ role: 'user', content: 'build a shop website for me' }], 'general', sendEvent,
       { sessionId: 'r1-f05' }, {}, 'build a shop website for me', 'build a shop website for me',
       undefined, true, undefined, newTurnUsage('r1-f05'), newTurnCheckpoint(),
@@ -576,7 +576,7 @@ await check('F-05: isFrontendBuildPrompt / skillNameFromArgs helpers', () => {
   }) as typeof fetch;
   try {
     await streamOpenAICompatible(
-      'https://fake-endpoint-r1/v1/chat/completions', 'fake-key', 'probe-model-r1', {},
+      'https://fake-endpoint-r1.test/v1/chat/completions', 'fake-key', 'probe-model-r1', {},
       [{ role: 'user', content: 'build a shop website for me' }], 'general', sendEvent,
       { sessionId: 'r1-f05' }, {}, 'build a shop website for me', 'build a shop website for me',
       undefined, true, undefined, newTurnUsage('r1-f05'), newTurnCheckpoint(),

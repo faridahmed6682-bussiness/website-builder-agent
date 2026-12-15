@@ -36,7 +36,7 @@ import type { CheckpointHistoryEntry } from '../lib/db';
 import { parseJsonSafe } from './SecretsModal';
 import { shouldRetrySynthesizedDir } from '../lib/previewOpen';
 
-export interface ExplorerProjectVersion {
+interface ExplorerProjectVersion {
   id: string;
   createdAt: number;
   label: string;

@@ -1,7 +1,7 @@
 import { ActionStep } from '../types/secrets';
 
 /** One part of a stored chat message — the only field db.ts reads is `text`. */
-export interface StoredMessagePart {
+interface StoredMessagePart {
   text?: string;
 }
 

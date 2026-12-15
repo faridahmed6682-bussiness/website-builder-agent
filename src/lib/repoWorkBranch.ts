@@ -128,13 +128,6 @@ export function buildRepoWorkPrTitlePreview(issueNumber?: number, task?: string)
   return title;
 }
 
-/** The shape the "Connect repo" button dispatches to the chat turn. */
-export interface RepoWorkButtonRequest {
-  repo: string;
-  issueNumber?: number;
-  task: string;
-}
-
 /** Client-side mirror of the server's REPO_WORK_FILE_EXTENSIONS
  * (server/agent/repoWork.ts) — keep the two sets in sync. The client
  * bundle cannot import server code, so this is a deliberate duplicate:

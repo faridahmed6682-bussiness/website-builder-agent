@@ -18,7 +18,7 @@
 // - BLOG_CONFIG numbers/URLs are EMPTY by default where the owner must
 //   fill them in. Never a hardcoded or invented phone/payment number.
 
-export interface BlogSeedPost {
+interface BlogSeedPost {
   id: string;
   slug: string;
   title: string;

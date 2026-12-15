@@ -45,6 +45,13 @@ process.env.GITHUB_TOKEN = '';
 process.env.RENDER_API_KEY = '';
 process.env.FIREBASE_SERVICE_ACCOUNT_JSON = '';
 process.env.AGENT_FIRESTORE_UID = '';
+// SSRF test-suffix allowance (ssrfFetch): the fake-endpoint-*.test
+// model hosts below skip DNS only under NODE_ENV=test on a
+// non-deployed host. The suite runner pins this; set it here too
+// so the file also passes standalone.
+process.env.NODE_ENV = 'test';
+delete process.env.RENDER;
+delete process.env.RENDER_EXTERNAL_URL;
 
 const { executeServerTool } = await import('../geminiService.ts');
 
@@ -322,7 +329,7 @@ await check('delete_dir absolute inside own session succeeds', async () => {
     });
     try {
       await streamOpenAICompatible(
-        'https://fake-endpoint-r1/v1/chat/completions',
+        'https://fake-endpoint-r1.test/v1/chat/completions',
         'fake-key',
         'auto:fast',
         {},
@@ -376,7 +383,7 @@ await check('delete_dir absolute inside own session succeeds', async () => {
     }) as typeof fetch;
     try {
       const text = await streamOpenAICompatible(
-        'https://fake-endpoint-r1/v1/chat/completions',
+        'https://fake-endpoint-r1.test/v1/chat/completions',
         'fake-key',
         'auto:fast',
         {},
@@ -420,7 +427,7 @@ await check('delete_dir absolute inside own session succeeds', async () => {
     });
     try {
       const text = await streamOpenAICompatible(
-        'https://fake-endpoint-r1/v1/chat/completions',
+        'https://fake-endpoint-r1.test/v1/chat/completions',
         'fake-key',
         'auto:fast',
         {},
@@ -455,7 +462,7 @@ await check('delete_dir absolute inside own session succeeds', async () => {
     });
     try {
       const text = await streamOpenAICompatible(
-        'https://fake-endpoint-r1/v1/chat/completions',
+        'https://fake-endpoint-r1.test/v1/chat/completions',
         'fake-key',
         'auto:fast',
         {},

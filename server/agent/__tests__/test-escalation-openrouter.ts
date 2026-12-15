@@ -148,7 +148,7 @@ async function driveLoop(provider: KeyConfig['provider']): Promise<{ text: strin
   (globalThis as { fetch: typeof fetch }).fetch = stub;
   try {
     const text = await streamOpenAICompatible(
-      'https://fake-endpoint-esc/v1/chat/completions',
+      'https://fake-endpoint-esc.test/v1/chat/completions',
       'fake-key',
       'gemini-3.5-flash-lite',
       {},

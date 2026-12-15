@@ -88,7 +88,7 @@ import {
 
 /** Chat modes shared with App.tsx (same union, defined here so this view
     types its mode menu without importing App). */
-export type AppMode = 'general' | 'coding' | 'image' | 'search';
+type AppMode = 'general' | 'coding' | 'image' | 'search';
 
 
 // Pass2 B26-H3: unsaved editor edits persist per session+file, so a

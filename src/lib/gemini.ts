@@ -295,7 +295,7 @@ function retryAfterSecondsFrom(value: unknown): number | undefined {
     refusal (slice S4) carries `freeTierCode` and its message is the
     Bengali cap text — App must not treat it as a rate-limit/auth
     failure (no cooldown, no secrets modal, no red error bubble). */
-export type TurnError = Error & {
+type TurnError = Error & {
   isAuthError?: boolean;
   isExhausted?: boolean;
   freeTierCode?: FreeTierCode;

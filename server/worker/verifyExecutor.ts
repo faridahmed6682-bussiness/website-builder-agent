@@ -46,7 +46,7 @@ import {
 
 export type VerifyKind = 'tsc' | 'build' | 'test' | 'script';
 
-export interface VerifyFilePayload {
+interface VerifyFilePayload {
   path: string;
   contentB64: string;
   /** C19-L7: permission bits (exec preserved) + mtime, materialized. */
@@ -54,7 +54,7 @@ export interface VerifyFilePayload {
   mtimeMs?: number;
 }
 
-export interface VerifyJob {
+interface VerifyJob {
   /** Client-generated UUID idempotency key (dedupe, H4). */
   jobId?: string;
   kind: VerifyKind;
@@ -1930,7 +1930,7 @@ async function readFileCapped(
  * the remote tree differ from the local project, so a remote
  * FAILURE under them is advisory only — remoteVerify falls back to
  * local instead of letting it drive a bogus repair round. */
-export type VerifyFidelityDrop =
+type VerifyFidelityDrop =
   | 'symlink'
   | 'empty-dir'
   | 'exec-bit'

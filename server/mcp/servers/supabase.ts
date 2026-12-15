@@ -431,7 +431,7 @@ export async function isSupabaseWriteEnabledForTurn(uid: string | null | undefin
 
 export type SupabaseMcpStatus = 'ready' | 'disabled' | 'not-configured';
 
-export interface SupabaseMcpState {
+interface SupabaseMcpState {
   status: SupabaseMcpStatus;
   /** Human-readable, value-free reason (safe to show in UI/logs). */
   reason: string;
@@ -491,7 +491,7 @@ export function buildSupabaseSpawnEnv(config: SupabaseMcpConfig): Record<string,
   return { SUPABASE_ACCESS_TOKEN: config.accessToken };
 }
 
-export interface SupabaseSpawnSpec {
+interface SupabaseSpawnSpec {
   command: 'node';
   args: string[];
   env: Record<string, string>;

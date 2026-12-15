@@ -22,7 +22,7 @@ import fs from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { createWorkerApp, type McpRequestBody, type VerifyRequestBody } from '../../worker/internalRoutes.ts';
+import { createWorkerApp, validateMcpBody, validateVerifyBody } from '../../worker/internalRoutes.ts';
 import { wireWorkerExecutors } from '../../worker/wireExecutors.ts';
 import {
   VerifyAbortedError,
@@ -41,6 +41,12 @@ import {
   WORKER_CIRCUIT_COOLDOWN_MS,
 } from '../../worker/workerClient.ts';
 import { purgeWorkerMcp } from '../../mcp/remoteTransport.ts';
+
+// The validated body types are module-local in internalRoutes
+// (knip:prod); derive them from the exported validators instead
+// of importing the types.
+type VerifyRequestBody = Extract<ReturnType<typeof validateVerifyBody>, { ok: true }>['body'];
+type McpRequestBody = Extract<ReturnType<typeof validateMcpBody>, { ok: true }>['body'];
 
 const SECRET = 'dummy-worker-secret-for-wiring-test-0123456789';
 

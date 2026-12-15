@@ -26,6 +26,13 @@ delete process.env.GROQ_API_KEYS;
 delete process.env.OPENROUTER_API_KEYS;
 delete process.env.FREE_LLM_API_URL;
 delete process.env.FREE_LLM_API_KEY;
+// SSRF test-suffix allowance (ssrfFetch): the fake-endpoint-*.test
+// model hosts below skip DNS only under NODE_ENV=test on a
+// non-deployed host. The suite runner pins this; set it here too
+// so the proof also passes standalone.
+process.env.NODE_ENV = 'test';
+delete process.env.RENDER;
+delete process.env.RENDER_EXTERNAL_URL;
 
 // --- Isolated data dir (memory.ts resolves data/ from process.cwd()) --------
 const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'step15-proof-'));
@@ -316,7 +323,7 @@ const oaCheckpoint = newTurnCheckpoint();
 let oaText = '';
 try {
   oaText = await streamOpenAICompatible(
-    'https://fake-endpoint-step15/v1/chat/completions',
+    'https://fake-endpoint-step15.test/v1/chat/completions',
     'fake-key-for-proof',
     'probe-model-step15',
     {},
@@ -391,7 +398,7 @@ globalThis.fetch = (): Promise<Response> => {
 let oaResumedText = '';
 try {
   oaResumedText = await streamOpenAICompatible(
-    'https://fake-endpoint-step15/v1/chat/completions',
+    'https://fake-endpoint-step15.test/v1/chat/completions',
     'fake-key-for-proof',
     'probe-model-step15',
     {},

@@ -444,6 +444,12 @@ const browser: ChildProcess = spawn(chromeBin, [
   `--remote-debugging-port=${String(CDP_PORT)}`,
   `--user-data-dir=${userDataDir}`,
   '--window-size=360,800',
+  // CI runners ship full google-chrome (not headless_shell): without
+  // --headless=new it tries to open a display and CDP never comes
+  // up; --disable-dev-shm-usage avoids /dev/shm exhaustion crashes
+  // on small CI containers. headless_shell accepts both too.
+  '--headless=new',
+  '--disable-dev-shm-usage',
   '--no-sandbox',
   '--disable-gpu',
   'about:blank',

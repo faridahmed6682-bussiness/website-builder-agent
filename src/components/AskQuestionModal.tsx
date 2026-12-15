@@ -3,7 +3,7 @@ import { HelpCircle, Check, SkipForward, Send, X } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { useModalKeyboard } from '../lib/useModalKeyboard';
 
-export interface AskQuestionItem {
+interface AskQuestionItem {
   question: string;
   options: string[];
   is_multi_select?: boolean;

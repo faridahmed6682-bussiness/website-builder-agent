@@ -564,7 +564,7 @@ async function driveLoop(
   loopEvents.length = 0;
   try {
     const text = await streamOpenAICompatible(
-      'https://fake-endpoint-loop/v1/chat/completions',
+      'https://fake-endpoint-loop.test/v1/chat/completions',
       'fake-key',
       'gemini-3.5-flash-lite',
       {},

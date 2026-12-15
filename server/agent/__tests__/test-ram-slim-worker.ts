@@ -47,6 +47,19 @@ async function check(name: string, fn: () => Promise<void> | void): Promise<void
 }
 
 const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ram-slim-worker-'));
+// The app bundle keeps its externals (firebase-admin/express/
+// octokit/MCP SDK — --packages=external, same as build:server),
+// and Node resolves them by walking up from the bundle file. A
+// bundle under os.tmpdir() has no node_modules ancestor (CI
+// /tmp), so boot died on ERR_MODULE_NOT_FOUND. Symlink the
+// repo node_modules into the bundle dir — the same resolution
+// dist-server/ gets in production — while cwd/HOME stay in the
+// isolated tmp dir. Cleanup unlinks the symlink before rm.
+await fs.symlink(
+  path.join(REPO_ROOT, 'node_modules'),
+  path.join(tmpDir, 'node_modules'),
+  'junction',
+);
 const bundlePath = path.join(tmpDir, 'worker.js');
 const appBundlePath = path.join(tmpDir, 'worker-app.js');
 const esbuildBin = path.join(REPO_ROOT, 'node_modules', '.bin', 'esbuild');
@@ -276,6 +289,9 @@ await check('SERVICE_ROLE=api refuses to boot the slim entry (non-zero exit)', a
   }
 });
 
+// Unlink the node_modules symlink first so the recursive rm can
+// never be mistaken for deleting through it into the repo tree.
+await fs.unlink(path.join(tmpDir, 'node_modules')).catch(() => undefined);
 await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
 
 if (failures.length > 0) {

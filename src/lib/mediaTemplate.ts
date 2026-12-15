@@ -12,7 +12,7 @@
 // NOTE for tests: GALLERY_JS is written so it can run in node:vm with a
 // localStorage stub (see test-media-phase.ts), like BLOG_JS/BIZ_JS.
 
-export interface GalleryPhoto {
+interface GalleryPhoto {
   id: string;
   /** Full-size URL (imgix fit=crop, exactly 1200x800). */
   src: string;
@@ -382,7 +382,7 @@ export const GALLERY_FILES: Array<{ path: string; html: string }> = [
   { path: 'index.html', html: GALLERY_INDEX_HTML },
 ];
 
-export interface SectionDef {
+interface SectionDef {
   id: string;
   name: string;
   /** What the section is for + the rule the model must not break. */

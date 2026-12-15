@@ -31,7 +31,7 @@ function safeLocalStorage(): AddressHistoryStore | null {
   }
 }
 
-export interface LiveBrowserSession {
+interface LiveBrowserSession {
   id: string;
   url?: string;
   /** Phase 2: navigation-history state (from GET /api/browser/live/history).

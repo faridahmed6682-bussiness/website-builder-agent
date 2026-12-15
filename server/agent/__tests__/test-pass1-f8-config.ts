@@ -132,6 +132,9 @@ check('A24-H1 chromium proofs resolve system Chrome (CI) + CHROME_BIN', () => {
   for (const p of ['scripts/frontend-360-proof.mts', 'scripts/paperclip-e2e-proof.mts']) {
     const t = read(p);
     assert.ok(t.includes('CHROME_BIN') && t.includes('/usr/bin/google-chrome'), p);
+    // Full google-chrome on CI needs explicit headless + shm flags
+    // or CDP never comes up (headless_shell masks this locally).
+    assert.ok(t.includes("'--headless=new'") && t.includes("'--disable-dev-shm-usage'"), p);
   }
 });
 

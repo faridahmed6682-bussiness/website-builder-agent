@@ -1,6 +1,6 @@
 import React from 'react';
 
-export interface CodeToken {
+interface CodeToken {
   text: string;
   className: string;
 }

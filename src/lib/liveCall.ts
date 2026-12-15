@@ -114,7 +114,7 @@ export type LiveClientMessage =
 /** The ONE server->client contract (audit A20 C3). `transcript` carries
  * the speaking side in `role`; `turnId` is the server's dedupe key
  * (audit A20 M77) — the client must not display the same turnId twice. */
-export type LiveServerMessage =
+type LiveServerMessage =
   | { type: 'ready' }
   | { type: 'transcript'; role: 'user' | 'model'; text: string; final: boolean; turnId?: string }
   | { type: 'audio'; data: string; sampleRate?: number }

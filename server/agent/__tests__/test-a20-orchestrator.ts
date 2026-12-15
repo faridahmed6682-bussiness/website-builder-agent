@@ -209,7 +209,7 @@ await check('H9: cancelled OpenAI turn returns the stop note, never the partial 
   let textHits = 0;
   try {
     const text = await streamOpenAICompatible(
-      'https://fake-endpoint-a20/v1/chat/completions',
+      'https://fake-endpoint-a20.test/v1/chat/completions',
       'fake-key',
       'probe-model-a20',
       {},
@@ -321,7 +321,7 @@ await check('M19: OpenAI loop writes its tool summary into geminiLastToolResults
   const checkpoint = newTurnCheckpoint();
   try {
     await streamOpenAICompatible(
-      'https://fake-endpoint-a20/v1/chat/completions',
+      'https://fake-endpoint-a20.test/v1/chat/completions',
       'fake-key',
       'probe-model-a20',
       {},
@@ -375,7 +375,7 @@ await check('M20: Stop between batch calls — the second call never runs', asyn
     })));
   try {
     await streamOpenAICompatible(
-      'https://fake-endpoint-a20/v1/chat/completions',
+      'https://fake-endpoint-a20.test/v1/chat/completions',
       'fake-key',
       'probe-model-a20',
       {},
@@ -418,7 +418,7 @@ await check('M20 control: without Stop the second batch call DOES run (proves th
     })));
   try {
     await streamOpenAICompatible(
-      'https://fake-endpoint-a20/v1/chat/completions',
+      'https://fake-endpoint-a20.test/v1/chat/completions',
       'fake-key',
       'probe-model-a20',
       {},
@@ -489,7 +489,7 @@ await check('M21: final-round text tool calls get another tool round (OpenAI)', 
   checkpoint.roundsCompleted = 15; // round 0 IS the final round
   try {
     const text = await streamOpenAICompatible(
-      'https://fake-endpoint-a20/v1/chat/completions',
+      'https://fake-endpoint-a20.test/v1/chat/completions',
       'fake-key',
       'probe-model-a20',
       {},
@@ -565,7 +565,7 @@ await check('M24: budget-exhausted resume runs zero further rounds (OpenAI)', as
   try {
     await assert.rejects(
       streamOpenAICompatible(
-        'https://fake-endpoint-a20/v1/chat/completions',
+        'https://fake-endpoint-a20.test/v1/chat/completions',
         'fake-key',
         'probe-model-a20',
         {},

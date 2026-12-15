@@ -52,7 +52,7 @@ import type { TurnCompileVerdict } from "./turnState.ts";
 import { daemonCapForBudget, enterHeavyChildMode, exitHeavyChildMode, noteDaemonFinished, noteDaemonStarted, noteScanChildFinished, noteScanChildStarted, scanChildCapForBudget } from "./childRamBudget.ts";
 import { readFileHead } from "./atomicFile.ts";
 
-export interface AskQuestionItem {
+interface AskQuestionItem {
   question: string;
   options: string[];
   is_multi_select?: boolean;

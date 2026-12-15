@@ -304,7 +304,7 @@ async function driveOaLoop(sessionId: string, script: string[]): Promise<{ text:
     const checkpoint = newTurnCheckpoint();
     checkpoint.roundsCompleted = 15; // maxRounds = 1: round 0 IS the final round
     const text = await streamOpenAICompatible(
-      'https://fake-endpoint-r2/v1/chat/completions',
+      'https://fake-endpoint-r2.test/v1/chat/completions',
       'fake-key',
       'probe-model-r2',
       {},
@@ -349,7 +349,7 @@ async function driveOaLoop(sessionId: string, script: string[]): Promise<{ text:
   const ledger = newTurnUsage('r2-f01');
   try {
     const text = await streamOpenAICompatible(
-      'https://fake-endpoint-r2/v1/chat/completions', 'fake-key', 'probe-model-r2', {},
+      'https://fake-endpoint-r2.test/v1/chat/completions', 'fake-key', 'probe-model-r2', {},
       [{ role: 'user', content: 'hello' }], 'general', sendEvent,
       { sessionId: 'r2-f01' }, {}, 'hello', 'hello',
       undefined, true, undefined, ledger, newTurnCheckpoint(),
@@ -391,7 +391,7 @@ async function driveOaLoop(sessionId: string, script: string[]): Promise<{ text:
   events.length = 0;
   try {
     const text = await streamOpenAICompatible(
-      'https://fake-endpoint-r2/v1/chat/completions', 'fake-key', 'probe-model-r2', {},
+      'https://fake-endpoint-r2.test/v1/chat/completions', 'fake-key', 'probe-model-r2', {},
       [{ role: 'user', content: 'hello' }], 'general', sendEvent,
       { sessionId: 'r2-f01-retry' }, {}, 'hello', 'hello',
       undefined, true, undefined, newTurnUsage('r2-f01-retry'), newTurnCheckpoint(),

@@ -28,12 +28,12 @@
 # @railway/cli / workbox; eslint strictTypeChecked backlog) — after
 # that date either gate them or re-date here with a reason. knip and
 # knip:prod DO gate, on --max-issues ratchet baselines in package.json
-# (re-measured 2026-12-15: knip 436 after unexporting/deleting 21
-# internal-only exports added since 2026-12-14; knip:prod 1636 —
-# the +42 over the 2026-12-14 baseline is test-only seams from
-# pass4/pass5/free-chat, named in the re-baseline commit. Lower
-# the baseline when issues are fixed; never raise it without
-# naming the new issues in the commit).
+# (re-measured 2026-12-15: knip 419, knip:prod 1605 after
+# unexporting 30 internal-only types (34 knip:prod rows incl.
+# barrel re-exports; RepoWorkButtonRequest deleted as wholly
+# unused) that had pushed knip:prod to 1639 over its 1636
+# baseline. Lower the baseline when issues are fixed; never
+# raise it without naming the new issues in the commit).
 name: CI
 
 on:

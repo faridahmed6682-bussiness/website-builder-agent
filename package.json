@@ -17,10 +17,10 @@
     "lint:build": "node ./node_modules/@typescript/native/bin/tsc --noEmit -p tsconfig.build.json",
     "lint:worker": "node ./node_modules/@typescript/native/bin/tsc --noEmit -p tsconfig.worker.json",
     "lint:eslint": "node --max-old-space-size=6144 ./node_modules/eslint/bin/eslint.js .",
-    "knip": "knip --max-issues 436",
+    "knip": "knip --max-issues 419",
     "test": "tsx scripts/run-all-tests.mts",
     "typecheck": "node ./node_modules/@typescript/native/bin/tsc --noEmit",
-    "knip:prod": "knip --config knip.production.json --production --max-issues 1636",
+    "knip:prod": "knip --config knip.production.json --production --max-issues 1605",
     "copy:skills": "node scripts/copy-skills.mjs"
   },
   "dependencies": {

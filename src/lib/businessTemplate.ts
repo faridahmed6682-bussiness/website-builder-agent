@@ -14,7 +14,7 @@
 //   services below are the starter salon's own service list. Owner
 //   content is always HTML-escaped on render.
 
-export interface BizService {
+interface BizService {
   id: string;
   name: string;
   price: number;

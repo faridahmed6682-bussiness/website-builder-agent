@@ -34,10 +34,14 @@ import {
   WORKER_FAILED_AUTH_MAX,
   WORKER_RATE_MAX,
   WORKER_SECRET_MIN_LENGTH,
-  type McpOperation,
-  type McpRequestBody,
-  type VerifyRequestBody,
 } from '../internalRoutes.ts';
+
+// The validated body/operation types are module-local in
+// internalRoutes (knip:prod); derive them from the exported
+// validators instead of importing the types.
+type VerifyRequestBody = Extract<ReturnType<typeof validateVerifyBody>, { ok: true }>['body'];
+type McpRequestBody = Extract<ReturnType<typeof validateMcpBody>, { ok: true }>['body'];
+type McpOperation = Parameters<typeof validateMcpBody>[1];
 
 const DUMMY_SECRET = 'test-dummy-worker-secret-0123456789';
 const DUMMY_CRED = 'dummy-mcp-cred-value-do-not-log';

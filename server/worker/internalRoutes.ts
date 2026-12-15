@@ -88,7 +88,7 @@ export function resolveServiceRole(env: NodeJS.ProcessEnv = process.env): Servic
 
 /** Verify job kinds the worker will ever run (design allowlist). */
 export const VERIFY_KINDS = ['tsc', 'build', 'test', 'script'] as const;
-export type VerifyKind = (typeof VERIFY_KINDS)[number];
+type VerifyKind = (typeof VERIFY_KINDS)[number];
 
 /** MCP server ids the worker will ever spawn. Mirrors KNOWN_SERVER_IDS
  * in server/mcp/registry.ts — duplicated as literals so this module
@@ -104,7 +104,7 @@ export const MCP_SERVER_IDS = [
   'search-console',
   'railway',
 ] as const;
-export type WorkerMcpServerId = (typeof MCP_SERVER_IDS)[number];
+type WorkerMcpServerId = (typeof MCP_SERVER_IDS)[number];
 
 /** 24 MiB raw collect cap -> 32 MiB base64 + JSON overhead (AUDIT3
  * M2 alignment: the old 32 MiB body cap 413'd every payload the
@@ -263,12 +263,12 @@ export function handlerErrorCode(err: unknown): string | undefined {
 // Executor handler hooks (S06 wires verify, S07 wires MCP)
 // ---------------------------------------------------------------------------
 
-export interface VerifyFileInput {
+interface VerifyFileInput {
   path: string;
   contentB64: string;
 }
 
-export interface VerifyRequestBody {
+interface VerifyRequestBody {
   /** Client-generated idempotency key (S06 dedupe). Absent stays
    * absent; dropping it would silently disable dedupe. */
   jobId?: string;
@@ -281,7 +281,7 @@ export interface VerifyRequestBody {
   tsFiles?: string[];
 }
 
-export interface VerifyResultBody {
+interface VerifyResultBody {
   exitCode: number;
   stdout?: string;
   stderr?: string;
@@ -304,7 +304,7 @@ export type VerifyHandler = (
   signal?: AbortSignal,
 ) => Promise<VerifyResultBody>;
 
-export interface McpRequestBody {
+interface McpRequestBody {
   serverId: WorkerMcpServerId;
   /** Opaque per-user runtime key (includes uid/pairing API-side, so
    * MCP children are never shared across users). Never logged. */
@@ -325,13 +325,13 @@ export interface McpRequestBody {
   gateProof?: { repoAllowlistChecked: boolean; keyMaterialScanDone: boolean };
 }
 
-export type McpOperation = 'list' | 'call';
+type McpOperation = 'list' | 'call';
 export type McpHandler = (op: McpOperation, body: McpRequestBody) => Promise<unknown>;
 
 /** Purge RPC body (P12 §3): close worker MCP children for one
  * pairing and/or one uid (config-save is uid-scoped), optionally
  * one server. At least one of pairingId/uid is required. */
-export interface McpCloseRequestBody {
+interface McpCloseRequestBody {
   pairingId?: string;
   uid?: string;
   serverId?: WorkerMcpServerId;
