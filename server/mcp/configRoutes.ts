@@ -714,7 +714,7 @@ async function serverStatus(
 // Routes
 // ---------------------------------------------------------------------------
 
-export interface ActingIdentity {
+interface ActingIdentity {
   uid: string;
   email: string;
   isOwner: boolean;

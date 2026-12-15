@@ -310,7 +310,7 @@ check('C24-H1/H2/M5/M6/M8 CI artifacts, shards, clean-tree smoke, SHA pins, aggr
 });
 
 check('C24-M1/M2/M3/L1/L3/L6 runner floors, signals, scrub, argv, skip, bytes', () => {
-  for (const p of ['327]', 'currentKillGroup', "process.on(sig", 'test-timings.json',
+  for (const p of ['328]', 'currentKillGroup', "process.on(sig", 'test-timings.json',
     'FREE_TIER_WORKER_HOURS_DAY', 'NEXUS_WORKER_BOOTSTRAPPED', "testEnv.NODE_ENV = 'test'",
     "testEnv.PORT = ''", 'dupArgs', 'outputBytes', 'NODE_V8_COVERAGE', '.started',
     "child.on('exit'"]) {

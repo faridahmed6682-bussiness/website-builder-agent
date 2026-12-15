@@ -34,21 +34,18 @@ import {
   scrubDeep,
   scrubKeyMaterial,
 } from '../agent/keyScrub.ts';
+import { isPlainRecord as isRecord } from '../agent/guards.ts';
 import { actingIdentityDetailed } from './configRoutes.ts';
 import { executeMcpTool, getMcpTools, type McpTurnContext } from './tools.ts';
 
-export const MCP_BRIDGE_MAX_USER_MESSAGE_CHARS = 32768;
-export const MCP_BRIDGE_MAX_NAME_CHARS = 256;
-export const MCP_BRIDGE_MAX_ARGS_JSON_CHARS = 65536;
+const MCP_BRIDGE_MAX_USER_MESSAGE_CHARS = 32768;
+const MCP_BRIDGE_MAX_NAME_CHARS = 256;
+const MCP_BRIDGE_MAX_ARGS_JSON_CHARS = 65536;
 
 /** Test seams. Production passes no deps (real registry calls). */
 export interface McpBridgeDeps {
   getTools?: typeof getMcpTools;
   executeTool?: typeof executeMcpTool;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 type ParsedBody =
