@@ -85,6 +85,7 @@ import { registerPersonaRoutes } from './server/agent/personaRoutes.ts';
 import { registerMemoryRoutes } from './server/agent/memoryRoutes.ts';
 import { registerPerChatMemoryRoutes } from './server/agent/perChatMemoryRoutes.ts';
 import { registerHandoffRoutes } from './server/agent/handoffRoutes.ts';
+import { registerFcmPushRoutes } from './server/agent/fcmPush.ts';
 import { registerMcpConfigRoutes } from './server/mcp/configRoutes.ts';
 import { registerMcpBridgeRoutes } from './server/mcp/bridgeRoutes.ts';
 import { getMcpManager, getMcpStatusMode, getMcpStatusSnapshot } from './server/mcp/index.ts';
@@ -9032,6 +9033,7 @@ service cloud.firestore {
   registerMemoryRoutes(app);
   registerPerChatMemoryRoutes(app);
   registerHandoffRoutes(app);
+  registerFcmPushRoutes(app);
   registerMcpConfigRoutes(app);
   registerMcpBridgeRoutes(app);
 
