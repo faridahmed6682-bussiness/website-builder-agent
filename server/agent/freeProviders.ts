@@ -2259,6 +2259,13 @@ type FreeChatSseChannelKind = 'content' | 'reasoning' | 'toolArgs' | 'functionAr
 interface FreeChatSseChannel {
   id: string;
   choiceIndex: number;
+  /** Position of the choice in its event's choices array, and
+   * whether choiceIndex came from an explicit numeric `index`
+   * (F2g): identity matching for held/flush uses index only
+   * when both sides are explicit, otherwise position — see
+   * heldChoiceMatches. */
+  choicePosition?: number;
+  choiceExplicit?: boolean;
   kind: FreeChatSseChannelKind;
   toolIndex: number;
   /** Entry index inside an array-shaped summary (a plain-string
@@ -2445,6 +2452,94 @@ function appendHeldSummary(
   container[field] = entries;
 }
 
+/** Append held summary text at a reasoning path (F2g):
+ * `segments` locate the record holding `summaryField` under
+ * delta, each segment a reasoning-spelling field name or an
+ * array-entry index — reasoning:[{summary}],
+ * thinking:[{summary_text}], reasoning:{reasoning:{summary}},
+ * and the one-nested-field combinations. Existing values of
+ * the expected shape are navigated into (other fields
+ * preserved; appendHeldSummary merges into or wraps the
+ * summary value itself, so a non-string summary is never
+ * overwritten); a value of any other shape on the path is
+ * preserved verbatim beside the reconstructed remainder
+ * instead of being replaced. */
+function appendHeldReasoningSummaryPath(
+  delta: Record<string, unknown>, segments: string[],
+  summaryField: string, held: FreeChatSseHeld,
+): void {
+  const buildFrom = (at: number): unknown => {
+    if (at >= segments.length) {
+      const record: Record<string, unknown> = {};
+      appendHeldSummary(record, summaryField, held);
+      return record;
+    }
+    const segment = segments[at] ?? '';
+    if (/^\d+$/.test(segment)) {
+      const entries: unknown[] = [];
+      while (entries.length < Number(segment)) entries.push({});
+      entries.push(buildFrom(at + 1));
+      return entries;
+    }
+    return { [segment]: buildFrom(at + 1) };
+  };
+  let container: Record<string, unknown> | unknown[] = delta;
+  for (let at = 0; at < segments.length; at += 1) {
+    const segment = segments[at] ?? '';
+    if (/^\d+$/.test(segment)) {
+      if (!Array.isArray(container)) return; // unreachable: parent ensured an array
+      const index = Number(segment);
+      while (container.length < index) container.push({});
+      if (container.length === index) {
+        container.push(buildFrom(at + 1));
+        return;
+      }
+      const entry: unknown = container[index];
+      if (isRecord(entry)) {
+        container = entry;
+      } else {
+        container[index] = [entry, buildFrom(at + 1)];
+        return;
+      }
+    } else {
+      if (Array.isArray(container)) return; // unreachable: entries are records
+      const existing: unknown = container[segment];
+      const wantArray = at + 1 < segments.length
+        && /^\d+$/.test(segments[at + 1] ?? '');
+      if (existing === undefined) {
+        container[segment] = buildFrom(at + 1);
+        return;
+      }
+      if (wantArray && Array.isArray(existing)) {
+        container = existing;
+      } else if (!wantArray && isRecord(existing)) {
+        container = existing;
+      } else {
+        container[segment] = [existing, buildFrom(at + 1)];
+        return;
+      }
+    }
+  }
+  if (!Array.isArray(container)) appendHeldSummary(container, summaryField, held);
+}
+
+/** Whether a held channel belongs to a choice identified by
+ * (index, position, explicit) (F2g): two explicit indices
+ * match by index wherever they sit; if either side omitted
+ * `index`, identity is position only — an index-less choice
+ * at position 1 is not thereby choice index 1 (its siblings
+ * may carry explicit indices 7, 8, ...), so its held text
+ * must not flush into, or combine with, an explicit index-1
+ * choice sitting at a different position, and vice versa. */
+function heldChoiceMatches(
+  channel: FreeChatSseChannel, index: number, position: number, explicit: boolean,
+): boolean {
+  if ((channel.choiceExplicit ?? true) && explicit) {
+    return channel.choiceIndex === index;
+  }
+  return (channel.choicePosition ?? channel.choiceIndex) === position;
+}
+
 /** Append a reconstructed content part to delta.content without
  * destroying an existing content value of any shape: an array
  * gains the part, a string (even empty) is preserved as a text
@@ -2519,21 +2614,29 @@ function reconstructHeldAudioShape(
  * or kept under a content/arguments field), never replaced. */
 function appendHeldToSseEvent(
   event: Record<string, unknown>, held: FreeChatSseHeld,
+  synthesisedTarget = false,
 ): void {
   const choices = ensureHeldArray(event, 'choices');
-  // F2f: registration keys a choice without a numeric index by
-  // its position, so flush must match that same choice by
-  // position when no choice carries the index explicitly —
-  // otherwise a finishing event whose choice omits `index`
-  // gains a duplicate synthesised choice beside the real one.
-  let choice = choices.find(
-    (c) => isRecord(c) && c.index === held.channel.choiceIndex,
-  ) as Record<string, unknown> | undefined;
-  if (!choice) {
-    const positional: unknown = choices[held.channel.choiceIndex];
-    if (isRecord(positional) && typeof positional.index !== 'number') {
-      choice = positional;
-    }
+  // F2f/F2g: flush matches the finishing choice by identity
+  // (heldChoiceMatches) — explicit indices match by index, an
+  // index-less choice matches only at the same position, so a
+  // finishing event whose choice omits `index` gains no
+  // duplicate synthesised choice, and held text from an
+  // index-less positional choice never lands in an explicit
+  // choice at a different position. A synthesised flush event
+  // (flushHeldLines) carries exactly the target choice.
+  let choice: Record<string, unknown> | undefined;
+  if (synthesisedTarget && isRecord(choices[0])) {
+    choice = choices[0];
+  } else {
+    choices.forEach((candidate, position) => {
+      if (choice || !isRecord(candidate)) return;
+      const explicit = typeof candidate.index === 'number';
+      const index = explicit ? candidate.index as number : position;
+      if (heldChoiceMatches(held.channel, index, position, explicit)) {
+        choice = candidate;
+      }
+    });
   }
   if (!choice) {
     choice = { index: held.channel.choiceIndex, delta: {}, finish_reason: null };
@@ -2717,12 +2820,21 @@ function appendHeldToSseEvent(
     // Variant spelling is the last one seen: flat -> the
     // reasoning_summary field, flat-text -> summary_text,
     // summary -> the summary field, reasoning/reasoning-text ->
-    // reasoning.summary / reasoning.summary_text, and
-    // part[@<type>]/part-text[@<type>] -> a content part. The
-    // other spellings already on the event are left untouched.
+    // reasoning.summary / reasoning.summary_text,
+    // part[@<type>]/part-text[@<type>] -> a content part, and
+    // rsum@<path> -> that reasoning path (F2g). The other
+    // spellings already on the event are left untouched.
     const spelling = (held.channel.variant ?? '').split(':')[0] ?? 'flat';
     const [spellingBase, encodedType] = spelling.split('@');
-    if (spellingBase === 'part' || spellingBase === 'part-text'
+    if (spellingBase === 'rsum') {
+      // F2g reasoning-path summary: spelling is
+      // rsum@<segment>@...@<summary field>, segments locating
+      // the record that held the summary (field names and
+      // array-entry indices); flush reconstructs that path.
+      const segments = spelling.split('@').slice(1);
+      const summaryField = segments.pop() ?? 'summary';
+      appendHeldReasoningSummaryPath(delta, segments, summaryField, held);
+    } else if (spellingBase === 'part' || spellingBase === 'part-text'
       || spellingBase === 'part-entry') {
       const part: Record<string, unknown> = {};
       if (encodedType) {
@@ -2924,16 +3036,50 @@ function appendHeldToSseEvent(
  * the existing channels, flushing back in the last-seen shape
  * where the variant encodes one.
  *
- * Out of scope (deliberate, non-standard structural shapes):
- * `choices` as a record instead of an array, `delta`/`message`
- * as a plain string, the `log_probs` spelling, and `signature`
- * fields are not registered as held delta channels — no
- * standard client concatenates fragments across those shapes.
- * The whole-key deep scrub still applies to every event
- * (scrubLaneKeyDeep in processLine, before registration), so a
- * complete key appearing in any one of those shapes in a
- * single event is still redacted; only a key split across
- * events inside those shapes is not reassembled/held. */
+ * F2g: summary keys (summary / summary_text /
+ * reasoning_summary) inside reasoning-spelling values register
+ * on the object summary channel — a reasoning record
+ * (thinking:{summary}), reasoning array entries
+ * (reasoning:[{summary}], reasoning:[{summary_text:[{text}]}],
+ * thinking:[{summary}]), one nested reasoning-spelling field
+ * inside such a record/entry, itself a record or an array of
+ * entries (reasoning:{reasoning:{summary}},
+ * reasoning:[{reasoning:[{summary}]}]) — flushing back along
+ * the same path, non-string values on the path preserved.
+ * Choice identity for held/flush is explicit-index vs
+ * position (heldChoiceMatches): held text from an index-less
+ * positional choice no longer flushes into, or combines with,
+ * an explicit-index choice at a different position.
+ *
+ * Depth bound / out of scope (deliberate, explicit):
+ * inner-shape registration goes ONE level inside the shapes
+ * above for audio, logprobs, summary, content, and tool
+ * fields; deeper nestings are NOT held channels, plainly:
+ * audio transcript:{text:[..]}, transcript:[[..]],
+ * transcript:[{transcript:[..]}] (and the data spellings);
+ * logprobs content:{token:[..]}, content:[{token:[..]}],
+ * content:{content:{token:..}} (and refusal/tokens likewise);
+ * summary {text:[..]}, summary:[{text:[..]}],
+ * summary:[[{text:..}]]; content {text:[..]},
+ * content:[{text:[..]}], content:[[{text:..}]];
+ * tool_calls as a record, function_call as an array, a tool
+ * `function` as an array or nested record, and
+ * function.arguments / function.name as an array or record;
+ * a reasoning summary deeper than the F2g bound
+ * (reasoning:{reasoning:{reasoning:{summary}}},
+ * reasoning:[[{summary}]]); and the earlier structural
+ * shapes — `choices` as a record instead of an array,
+ * `delta`/`message` as a plain string, the `log_probs`
+ * spelling, and `signature` fields. (Reasoning/refusal text
+ * leaves are the exception: that walk recurses through arrays
+ * and its record fields; only the summary keys on it are
+ * bounded as above.) No standard client concatenates
+ * fragments across those deeper shapes. The whole-key deep
+ * scrub still applies to every event (scrubLaneKeyDeep in
+ * processLine, before registration), so a complete key
+ * appearing in any one of those shapes in a single event is
+ * still redacted; only a key split across events inside
+ * those shapes is not reassembled/held. */
 function scrubFreeChatSseStream(
   source: ReadableStream<Uint8Array>,
   laneKey: string,
@@ -2957,7 +3103,7 @@ function scrubFreeChatSseStream(
       event.choices = [{
         index: entry.channel.choiceIndex, delta: {}, finish_reason: null,
       }];
-      appendHeldToSseEvent(event, entry);
+      appendHeldToSseEvent(event, entry, true);
       lines.push(`data: ${JSON.stringify(event)}`);
     }
     held.clear();
@@ -2978,7 +3124,10 @@ function scrubFreeChatSseStream(
       parsed, laneKey, { nodes: 200_000 }, 0, changed,
     ) as Record<string, unknown>;
     const choices = Array.isArray(event.choices) ? event.choices : [];
-    const finishing = new Set<number>();
+    // F2g: finishing choices keep (index, position, explicit)
+    // so flush matching follows heldChoiceMatches instead of
+    // conflating a positional index with an explicit one.
+    const finishing: Array<{ index: number; position: number; explicit: boolean }> = [];
     interface ChannelEntry {
       channel: FreeChatSseChannel;
       get: () => string;
@@ -2988,9 +3137,10 @@ function scrubFreeChatSseStream(
     choices.forEach((choiceRaw, position) => {
       if (!isRecord(choiceRaw)) return;
       const choice = choiceRaw;
-      const choiceIndex = typeof choice.index === 'number' ? choice.index : position;
+      const choiceExplicit = typeof choice.index === 'number';
+      const choiceIndex = choiceExplicit ? choice.index as number : position;
       if (choice.finish_reason !== null && choice.finish_reason !== undefined) {
-        finishing.add(choiceIndex);
+        finishing.push({ index: choiceIndex, position, explicit: choiceExplicit });
       }
       const addStringField = (
         holder: Record<string, unknown>,
@@ -3006,7 +3156,8 @@ function scrubFreeChatSseStream(
           channel: {
             id: `${String(choiceIndex)}:${kind}:${String(toolIndex)}:`
               + (idSuffix ?? `${subIndex === undefined ? '' : String(subIndex)}:${variant ?? ''}`),
-            choiceIndex, kind, toolIndex, subIndex, variant,
+            choiceIndex, choicePosition: position, choiceExplicit,
+            kind, toolIndex, subIndex, variant,
           },
           get: () => holder[field] as string,
           set: (v: string) => { holder[field] = v; },
@@ -3311,21 +3462,70 @@ function scrubFreeChatSseStream(
           addStringField(detailRaw, 'data', 'reasoningDetailData', detailIndex);
         });
       };
-      // reasoning as an object: { summary/summary_text: string |
-      // record | entries } (its text/content spellings ride the
-      // reasoning channel via addReasoningStrings' record walk);
-      // and the flat reasoning_summary / summary_text / summary
+      // Summary keys inside reasoning-spelling values (F2g):
+      // a reasoning record { summary/summary_text/
+      // reasoning_summary: string | record | entries }, array
+      // entries (reasoning:[{summary}],
+      // reasoning:[{summary_text:[{text}]}], thinking:[{summary}]),
+      // and one nested reasoning-spelling field inside such a
+      // record/entry, itself a record or an array of entries
+      // (reasoning:{reasoning:{summary}},
+      // reasoning:[{reasoning:[{summary}]}]) — bounded there;
+      // deeper summary nestings are out of scope (see the scrub
+      // comment). The text/content spellings ride the reasoning
+      // channel via addReasoningStrings' record walk, which
+      // deliberately does not walk summary keys. The variant
+      // spelling encodes the path (rsum@<segment>@...@<field>)
+      // for shape-preserving flush; the direct reasoning record
+      // keeps its reasoning/reasoning-text spellings. Plus the
+      // flat reasoning_summary / summary_text / summary
       // spellings on the holder itself. All are one logical
       // summary channel (see addSummaryField).
       const addReasoningObject = (holder: Record<string, unknown>): void => {
-        if (isRecord(holder.reasoning)) {
-          addSummaryField(
-            holder.reasoning, 'summary', 'reasoningObjectSummary', 0, 'reasoning',
-          );
-          addSummaryField(
-            holder.reasoning, 'summary_text', 'reasoningObjectSummary', 0,
-            'reasoning-text',
-          );
+        const REASONING_FIELDS = [
+          'reasoning_content', 'reasoning', 'thinking', 'thinking_content',
+        ];
+        const addSummaryKeysAt = (
+          record: Record<string, unknown>, path: string[],
+        ): void => {
+          for (const summaryField of ['summary', 'summary_text', 'reasoning_summary']) {
+            const spelling = path.length === 1 && path[0] === 'reasoning'
+              && summaryField !== 'reasoning_summary'
+              ? (summaryField === 'summary_text' ? 'reasoning-text' : 'reasoning')
+              : `rsum@${[...path, summaryField].join('@')}`;
+            addSummaryField(
+              record, summaryField, 'reasoningObjectSummary', 0, spelling,
+            );
+          }
+        };
+        function walkReasoningRecord(
+          record: Record<string, unknown>, path: string[], nestedUsed: boolean,
+        ): void {
+          addSummaryKeysAt(record, path);
+          if (nestedUsed) return;
+          for (const field of REASONING_FIELDS) {
+            if (field in record) {
+              walkReasoningValue(record[field], [...path, field], true);
+            }
+          }
+        }
+        function walkReasoningValue(
+          value: unknown, path: string[], nestedUsed: boolean,
+        ): void {
+          if (Array.isArray(value)) {
+            value.forEach((entry, entryIndex) => {
+              if (isRecord(entry)) {
+                walkReasoningRecord(
+                  entry, [...path, String(entryIndex)], nestedUsed,
+                );
+              }
+            });
+          } else if (isRecord(value)) {
+            walkReasoningRecord(value, path, nestedUsed);
+          }
+        }
+        for (const field of REASONING_FIELDS) {
+          if (field in holder) walkReasoningValue(holder[field], [field], false);
         }
         addSummaryField(
           holder, 'reasoning_summary', 'reasoningObjectSummary', 0, 'flat',
@@ -3477,16 +3677,44 @@ function scrubFreeChatSseStream(
     // LAST same-channel entry in the event flushes; earlier
     // parts hold their key-prefix suffix into the next part, so
     // the parts are combined and scrubbed across the boundary.
+    // F2g: channel identity includes choice identity — the
+    // logical channel (id past the choice index) plus explicit
+    // index or position — so an index-less positional choice
+    // and an explicit choice at a different position are
+    // distinct channels even when the numbers coincide, while
+    // explicit/index-less spellings at the same position, and
+    // explicit indices that move position, still combine
+    // (prior lookup matches by heldChoiceMatches and reuses
+    // the prior held key when the spelling changes).
+    const logicalChannel = (channel: FreeChatSseChannel): string => (
+      channel.id.slice(channel.id.indexOf(':') + 1)
+    );
+    const channelKey = (channel: FreeChatSseChannel): string => {
+      const identity = channel.choiceExplicit
+        ? `idx:${String(channel.choiceIndex)}`
+        : `pos:${String(channel.choicePosition ?? channel.choiceIndex)}`;
+      return `${identity}:${logicalChannel(channel)}`;
+    };
     const lastEntryForChannel = new Map<string, number>();
     entries.forEach((entry, entryIndex) => {
-      lastEntryForChannel.set(entry.channel.id, entryIndex);
+      lastEntryForChannel.set(channelKey(entry.channel), entryIndex);
     });
     entries.forEach((entry, entryIndex) => {
-      const prior = held.get(entry.channel.id);
+      const priorEntry = [...held].find(([, candidate]) => (
+        logicalChannel(candidate.channel) === logicalChannel(entry.channel)
+        && heldChoiceMatches(
+          candidate.channel, entry.channel.choiceIndex,
+          entry.channel.choicePosition ?? entry.channel.choiceIndex,
+          entry.channel.choiceExplicit ?? true,
+        )
+      ));
+      const priorKey = priorEntry?.[0];
+      const prior = priorEntry?.[1];
       const combined = `${prior?.text ?? ''}${entry.get()}`;
       const scrubbed = scrubLaneKeyLiteral(combined, laneKey);
-      const flushHere = finishing.has(entry.channel.choiceIndex)
-        && lastEntryForChannel.get(entry.channel.id) === entryIndex;
+      const flushHere = finishing.some((choice) => heldChoiceMatches(
+        entry.channel, choice.index, choice.position, choice.explicit,
+      )) && lastEntryForChannel.get(channelKey(entry.channel)) === entryIndex;
       const holdLen = flushHere
         ? 0
         : laneKeyHoldSuffixLength(scrubbed, forms);
@@ -3494,19 +3722,24 @@ function scrubFreeChatSseStream(
       if (emit !== entry.get()) changed.value = true;
       entry.set(emit);
       if (holdLen > 0) {
-        held.set(entry.channel.id, {
+        held.set(priorKey ?? channelKey(entry.channel), {
           text: scrubbed.slice(scrubbed.length - holdLen),
           channel: entry.channel,
           template: event,
         });
-      } else {
-        held.delete(entry.channel.id);
+      } else if (priorKey !== undefined) {
+        held.delete(priorKey);
       }
     });
     // A finishing choice flushes held text from channels this
-    // event did not carry (e.g. content held, finish delta empty).
+    // event did not carry (e.g. content held, finish delta
+    // empty) — only into a choice matching its identity (F2g);
+    // otherwise the held text stays for its own finishing
+    // event or the synthesised flush before [DONE].
     for (const [id, entry] of [...held]) {
-      if (!finishing.has(entry.channel.choiceIndex)) continue;
+      if (!finishing.some((choice) => heldChoiceMatches(
+        entry.channel, choice.index, choice.position, choice.explicit,
+      ))) continue;
       appendHeldToSseEvent(event, entry);
       held.delete(id);
       changed.value = true;

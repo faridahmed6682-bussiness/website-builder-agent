@@ -2788,6 +2788,366 @@ await check('core stream scrub F2f: summary non-string preservation, choice-leve
   fp.resetFreeProvidersForTests();
 });
 
+// --- core: SSE scrub F2g reasoning-array/nested summary + positional identity -----
+await check('core stream scrub F2g: reasoning array/nested summary splits, path flush, positional identity, depth-bound whole-key scrub', async () => {
+  const laneKey = 'plainlanevalue123456';
+  const env = { ...KILL_KEYLESS, ZAI_API_KEY: laneKey };
+  const streamText = async (sse: string): Promise<string> => {
+    fp.resetFreeProvidersForTests();
+    const fetchFn = (async () => new Response(sse, {
+      status: 200, headers: { 'Content-Type': 'text/event-stream' },
+    })) as typeof fetch;
+    const out = await fp.freeProviderChatCompletion(
+      { messages: MESSAGES, stream: true }, { env, fetchFn },
+    );
+    assert.equal(out.kind, 'stream');
+    if (out.kind !== 'stream') return '';
+    const text = await out.response.text();
+    out.settle('success');
+    return text;
+  };
+  type Rec = Record<string, unknown>;
+  const ev = (choice: Rec): string => (
+    `data: ${JSON.stringify({ choices: [{ index: 0, finish_reason: null, ...choice }] })}\n\n`
+  );
+  const rawEv = (event: Rec): string => `data: ${JSON.stringify(event)}\n\n`;
+  const events = (text: string): Rec[] => text
+    .split('\n')
+    .filter((line) => line.startsWith('data: ') && !line.includes('[DONE]'))
+    .map((line) => JSON.parse(line.slice('data: '.length)) as Rec);
+  const choiceOf = (event: Rec): Rec => (event.choices as Rec[] | undefined)?.[0] ?? {};
+  const deltaOf = (event: Rec): Rec => (choiceOf(event).delta as Rec | undefined) ?? {};
+  const collectSummary = (text: string): string => {
+    let out = '';
+    const keys = ['summary', 'summary_text', 'reasoning_summary', 'text'];
+    const walk = (value: unknown, parentKey: string): void => {
+      if (typeof value === 'string') {
+        if (keys.includes(parentKey)) out += value;
+        return;
+      }
+      if (Array.isArray(value)) {
+        for (const item of value) walk(item, parentKey);
+        return;
+      }
+      if (typeof value === 'object' && value !== null) {
+        for (const [k, v] of Object.entries(value as Rec)) walk(v, k);
+      }
+    };
+    for (const event of events(text)) walk(event, '');
+    return out;
+  };
+  const split = async (first: Rec, second: Rec, label: string): Promise<string> => {
+    const text = await streamText(
+      ev(first) + ev({ ...second, finish_reason: 'stop' }) + 'data: [DONE]\n\n',
+    );
+    assert.ok(!collectSummary(text).includes(laneKey), `${label}: split key redacted`);
+    assert.ok(collectSummary(text).includes('[key-redacted]'),
+      `${label}: ${collectSummary(text)}`);
+    return text;
+  };
+  const preserved = async (
+    first: Rec, finishing: Rec, needle: string, label: string,
+  ): Promise<string> => {
+    const out = await streamText(
+      ev(first) + ev({ ...finishing, finish_reason: 'stop' }) + 'data: [DONE]\n\n',
+    );
+    const last = JSON.stringify(events(out).at(-1) ?? {});
+    assert.ok(last.includes(needle), `${label}: existing value preserved in ${last}`);
+    assert.ok(last.includes('"p"'), `${label}: held text present in ${last}`);
+    return out;
+  };
+
+  // (1) Summary keys in reasoning array entries / nested
+  // reasoning records hold and redact split keys, combining
+  // with the other summary spellings on the one channel.
+  await split(
+    { delta: { reasoning: [{ summary: 'plainlane' }] } },
+    { delta: { reasoning: [{ summary: 'value123456' }] } },
+    'reasoning array entry summary->same',
+  );
+  await split(
+    { delta: { reasoning: [{ summary: 'plainlane' }] } },
+    { delta: { reasoning_summary: 'value123456' } },
+    'reasoning array entry summary->flat reasoning_summary',
+  );
+  await split(
+    { delta: { reasoning: [{ summary_text: [{ text: 'plainlane' }] }] } },
+    { delta: { reasoning: [{ summary_text: [{ text: 'value123456' }] }] } },
+    'reasoning array entry summary_text entries->same',
+  );
+  await split(
+    { delta: { thinking: [{ summary: 'plainlane' }] } },
+    { delta: { thinking: [{ summary_text: 'value123456' }] } },
+    'thinking array entry summary->summary_text',
+  );
+  await split(
+    { delta: { reasoning: { reasoning: { summary: 'plainlane' } } } },
+    { delta: { reasoning: { reasoning: { summary: 'value123456' } } } },
+    'nested reasoning record summary->same',
+  );
+  await split(
+    { delta: { reasoning: { reasoning: { summary_text: [{ text: 'plainlane' }] } } } },
+    { delta: { summary_text: 'value123456' } },
+    'nested reasoning summary_text entries->flat summary_text',
+  );
+  await split(
+    { delta: { thinking: { summary: 'plainlane' } } },
+    { delta: { summary: 'value123456' } },
+    'thinking record summary->flat summary',
+  );
+  await split(
+    { delta: { reasoning_content: [{ reasoning_summary: 'plainlane' }] } },
+    { delta: { reasoning_summary: 'value123456' } },
+    'reasoning_content entry reasoning_summary->flat',
+  );
+  await split(
+    { delta: { reasoning: [{ reasoning: [{ summary: 'plainlane' }] }] } },
+    { delta: { reasoning_summary: 'value123456' } },
+    'reasoning entry nested reasoning array summary->flat',
+  );
+  await split(
+    { delta: { reasoning: { thinking: [{ summary: 'plainlane' }] } } },
+    { delta: { reasoning: [{ summary: 'value123456' }] } },
+    'nested thinking array summary->reasoning entry summary',
+  );
+  await split(
+    { message: { reasoning: [{ summary: 'plainlane' }] } },
+    { delta: { reasoning: { summary: 'value123456' } } },
+    'message reasoning entry summary->delta reasoning summary',
+  );
+  await split(
+    { reasoning: [{ summary: 'plainlane' }], delta: {} },
+    { delta: { thinking: [{ summary: 'value123456' }] } },
+    'choice reasoning entry summary->delta thinking entry summary',
+  );
+
+  // Shape-preserving flush along the reasoning path.
+  let text = await streamText(
+    `${ev({ delta: { reasoning: [{ summary: 'hello p' }] } })}data: [DONE]\n\n`,
+  );
+  assert.deepEqual(deltaOf(events(text).at(-1) ?? {}).reasoning,
+    [{ summary: 'p' }], 'reasoning entry summary flushes as an entry');
+  text = await streamText(
+    ev({ delta: { reasoning: [{}, { summary_text: [{ text: 'hello p' }] }] } })
+    + 'data: [DONE]\n\n',
+  );
+  assert.deepEqual(deltaOf(events(text).at(-1) ?? {}).reasoning,
+    [{}, { summary_text: [{ type: 'summary_text', text: 'p' }] }],
+    'second reasoning entry summary_text flushes at its entry index');
+  text = await streamText(
+    `${ev({ delta: { thinking: [{ summary: 'hello p' }] } })}data: [DONE]\n\n`,
+  );
+  assert.deepEqual(deltaOf(events(text).at(-1) ?? {}).thinking,
+    [{ summary: 'p' }], 'thinking entry summary flushes as an entry');
+  text = await streamText(
+    `${ev({ delta: { reasoning: { reasoning: { summary: 'hello p' } } } })}data: [DONE]\n\n`,
+  );
+  assert.deepEqual(deltaOf(events(text).at(-1) ?? {}).reasoning,
+    { reasoning: { summary: 'p' } }, 'nested reasoning summary flushes nested');
+  text = await streamText(
+    ev({ delta: { reasoning: { reasoning: [{ summary_text: 'hello p' }] } } })
+    + 'data: [DONE]\n\n',
+  );
+  assert.deepEqual(deltaOf(events(text).at(-1) ?? {}).reasoning,
+    { reasoning: [{ summary_text: 'p' }] },
+    'nested reasoning array summary_text flushes as an entry');
+
+  // Non-string values on the flush path are preserved.
+  text = await preserved(
+    { delta: { reasoning: [{ summary: 'hello p' }] } },
+    { delta: { reasoning: [{ summary: 42 }] } },
+    '42', 'reasoning entry non-string summary',
+  );
+  assert.deepEqual(deltaOf(events(text).at(-1) ?? {}).reasoning,
+    [{ summary: [42, { type: 'summary_text', text: 'p' }] }],
+    'non-string entry summary wrapped beside held text');
+  text = await preserved(
+    { delta: { reasoning: [{ summary: 'hello p' }] } },
+    { delta: { reasoning: 42 } },
+    '42', 'reasoning non-array finishing value',
+  );
+  assert.deepEqual(deltaOf(events(text).at(-1) ?? {}).reasoning,
+    [42, [{ summary: 'p' }]], 'non-array reasoning preserved beside flush');
+  text = await preserved(
+    { delta: { reasoning: [{ summary: 'hello p' }] } },
+    { delta: { reasoning: [42] } },
+    '42', 'reasoning non-record entry',
+  );
+  assert.deepEqual(deltaOf(events(text).at(-1) ?? {}).reasoning,
+    [[42, { summary: 'p' }]], 'non-record entry preserved beside flush');
+  text = await preserved(
+    { delta: { reasoning: { reasoning: { summary: 'hello p' } } } },
+    { delta: { reasoning: { reasoning: 42 } } },
+    '42', 'nested reasoning non-record finishing value',
+  );
+  assert.deepEqual(deltaOf(events(text).at(-1) ?? {}).reasoning,
+    { reasoning: [42, { summary: 'p' }] },
+    'non-record nested reasoning preserved beside flush');
+  await preserved(
+    { delta: { thinking: [{ summary: 'hello p' }] } },
+    { delta: { thinking: [{ summary: { text: 42 } }] } },
+    '42', 'thinking entry summary record non-string text',
+  );
+
+  // (2) Positional identity: held text from an index-less
+  // positional choice does not flush into, or combine with, an
+  // explicit-index choice at a different position.
+  text = await streamText(
+    rawEv({
+      choices: [
+        { index: 7, delta: { content: 'hi' }, finish_reason: null },
+        { delta: { content: 'hello p' }, finish_reason: null },
+      ],
+    })
+    + rawEv({ choices: [{ index: 1, delta: {}, finish_reason: 'stop' }] })
+    + 'data: [DONE]\n\n',
+  );
+  {
+    const all = events(text);
+    assert.equal(all.length, 3, 'positional held text flushes in its own chunk');
+    assert.deepEqual(deltaOf(all[1] ?? {}), {},
+      'explicit index-1 choice at position 0 gains no positional held text');
+    assert.equal(deltaOf(all[2] ?? {}).content, 'p',
+      'positional held text still flushes before [DONE]');
+  }
+  text = await streamText(
+    rawEv({
+      choices: [
+        { index: 7, delta: { content: 'hi' }, finish_reason: null },
+        { delta: { content: 'plainlane' }, finish_reason: null },
+      ],
+    })
+    + rawEv({
+      choices: [{ index: 1, delta: { content: 'value123456' }, finish_reason: 'stop' }],
+    })
+    + 'data: [DONE]\n\n',
+  );
+  {
+    const all = events(text);
+    assert.equal(deltaOf(all[1] ?? {}).content, 'value123456',
+      'explicit choice fragment does not combine with positional held fragment');
+    assert.equal(deltaOf(all[2] ?? {}).content, 'plainlane',
+      'positional fragment flushes separately, not into the explicit choice');
+  }
+  text = await streamText(
+    rawEv({
+      choices: [
+        { delta: { content: 'plainlane' }, finish_reason: null },
+        { index: 0, delta: { content: 'value123456' }, finish_reason: 'stop' },
+      ],
+    })
+    + 'data: [DONE]\n\n',
+  );
+  {
+    const all = events(text);
+    const choices = (all[0]?.choices as Rec[] | undefined) ?? [];
+    assert.equal((choices[1]?.delta as Rec | undefined)?.content, 'value123456',
+      'same-event index-less/explicit choices at different positions stay distinct');
+    assert.equal(deltaOf(all[1] ?? {}).content, 'plainlane',
+      'index-less fragment flushes separately after the finishing event');
+  }
+  text = await streamText(
+    rawEv({ choices: [{ index: 1, delta: { content: 'hello p' }, finish_reason: null }] })
+    + rawEv({
+      choices: [
+        { delta: {}, finish_reason: null },
+        { delta: {}, finish_reason: 'stop' },
+      ],
+    })
+    + 'data: [DONE]\n\n',
+  );
+  {
+    const all = events(text);
+    assert.equal(all.length, 3, 'explicit held text flushes in its own chunk');
+    const choices = (all[1]?.choices as Rec[] | undefined) ?? [];
+    assert.deepEqual(choices.map((c) => c.delta), [{}, {}],
+      'index-less finishing choice at a different position gains no held text');
+    assert.equal(deltaOf(all[2] ?? {}).content, 'p',
+      'explicit held text still flushes before [DONE]');
+  }
+  // Positive controls: same-position index-less -> explicit,
+  // and explicit index moving position, still flush in place.
+  text = await streamText(
+    rawEv({
+      choices: [
+        { index: 0, delta: {}, finish_reason: null },
+        { delta: { content: 'hello p' }, finish_reason: null },
+      ],
+    })
+    + rawEv({
+      choices: [
+        { index: 0, delta: {}, finish_reason: null },
+        { index: 1, delta: {}, finish_reason: 'stop' },
+      ],
+    })
+    + 'data: [DONE]\n\n',
+  );
+  {
+    const all = events(text);
+    assert.equal(all.length, 2, 'same-position explicit finish needs no extra chunk');
+    const choices = (all[1]?.choices as Rec[] | undefined) ?? [];
+    assert.equal(choices.length, 2, 'no duplicate choice at the same position');
+    assert.equal((choices[1]?.delta as Rec | undefined)?.content, 'p',
+      'index-less held text flushes into explicit choice at same position');
+  }
+  text = await streamText(
+    rawEv({
+      choices: [
+        { index: 0, delta: {}, finish_reason: null },
+        { index: 1, delta: { content: 'hello p' }, finish_reason: null },
+      ],
+    })
+    + rawEv({ choices: [{ index: 1, delta: {}, finish_reason: 'stop' }] })
+    + 'data: [DONE]\n\n',
+  );
+  {
+    const all = events(text);
+    assert.equal(all.length, 2, 'explicit index moving position needs no extra chunk');
+    assert.equal(deltaOf(all[1] ?? {}).content, 'p',
+      'explicit held text flushes by index wherever the choice sits');
+  }
+
+  // (3) Depth-bound out-of-scope shapes are not held channels,
+  // but a whole key in any one event is still deep-scrubbed.
+  for (const [label, choice] of [
+    ['audio transcript record text array',
+      { delta: { audio: { transcript: { text: [laneKey] } } } }],
+    ['audio transcript nested array',
+      { delta: { audio: { transcript: [[laneKey]] } } }],
+    ['logprobs content record token array',
+      { delta: {}, logprobs: { content: { token: [laneKey] } } }],
+    ['summary record text array', { delta: { summary: { text: [laneKey] } } }],
+    ['content record text array', { delta: { content: { text: [laneKey] } } }],
+    ['tool_calls record',
+      { delta: { tool_calls: { function: { name: 'f', arguments: laneKey } } } }],
+    ['function_call array',
+      { delta: { function_call: [{ name: 'f', arguments: laneKey }] } }],
+    ['function arguments array', {
+      delta: {
+        tool_calls: [{ index: 0, function: { name: 'f', arguments: [laneKey] } }],
+      },
+    }],
+    ['function arguments record', {
+      delta: {
+        tool_calls: [{
+          index: 0, function: { name: 'f', arguments: { arguments: laneKey } },
+        }],
+      },
+    }],
+    ['reasoning summary deeper nested',
+      { delta: { reasoning: { reasoning: { reasoning: { summary: laneKey } } } } }],
+    ['reasoning summary nested array',
+      { delta: { reasoning: [[{ summary: laneKey }]] } }],
+  ] as Array<[string, Rec]>) {
+    const out = await streamText(
+      `${ev({ ...choice, finish_reason: 'stop' })}data: [DONE]\n\n`,
+    );
+    assert.ok(!out.includes(laneKey), `${label}: whole key deep-scrubbed`);
+    assert.ok(out.includes('[key-redacted]'), `${label}: redaction marker present`);
+  }
+  fp.resetFreeProvidersForTests();
+});
+
 // --- body-limit seam ----------------------------------------------------------------
 await check('body seam: byte caps fit scoped parser; >2MB validator-legal body parses', async () => {
   assert.ok(
