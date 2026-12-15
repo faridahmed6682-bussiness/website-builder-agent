@@ -43,11 +43,15 @@ await check('no transport: status is honest not_connected, start is 501, no fake
   assert.equal(status.connected, false);
   assert.equal(status.available, false);
   assert.equal(status.pairingCode, undefined);
+  // Exact blocker is machine-readable (docs/WHATSAPP_BAILEYS_SESSION.md).
+  assert.equal(status.blocker, 'WHATSAPP_NO_ALWAYS_ON_HOST');
+  assert.equal(status.blocker, wa.WHATSAPP_BLOCKER_NO_ALWAYS_ON_HOST);
   const start = await wa.startWhatsAppPairing('uid-a', '8801636410157');
   assert.equal(start.ok, false);
   if (!start.ok) {
     assert.equal(start.httpStatus, 501);
     assert.equal(start.code, wa.WHATSAPP_PAIRING_UNAVAILABLE_CODE);
+    assert.equal(start.blocker, 'WHATSAPP_NO_ALWAYS_ON_HOST');
   }
   const after = await wa.disconnectWhatsApp('uid-a');
   assert.equal(after.state, 'not_connected');

@@ -13,17 +13,28 @@
 // WhatsApp linked-device transport (e.g. Baileys) obtained from
 // WhatsApp for that phone number, and "connected" only ever a
 // transport-confirmed open session. This module never invents a
-// code or a connected state. No transport ships today: Baileys
-// is not a dependency, and a persistent linked-device session
-// does not fit the Render free tier (512 MB, ephemeral disk —
-// session credentials would vanish on every restart/redeploy,
-// silently logging the device out). So the default transport is
-// unavailable, `start` answers 501 (the app renders that as
-// "server pairing is not set up yet" + wa.me hand-off), and
-// status answers a plain not_connected with available:false.
-// When a real transport lands (worker service + durable session
-// store), it implements WhatsAppTransport and is installed via
-// setWhatsAppTransport — no route or app change needed.
+// code or a connected state. No transport ships today — assessed
+// 2026-12-16, exact blocker (full design + evidence in
+// docs/WHATSAPP_BAILEYS_SESSION.md):
+//   * Durable credentials are SOLVABLE: encrypted Firestore store
+//     (browserProfileStore precedent) survives the ephemeral disk.
+//   * An always-on socket is NOT available: Render Free sleeps
+//     after 15 min idle (docs/CHAT_AGENT_SITE.md), killing the
+//     linked-device WebSocket; neither free service can host it
+//     safely — the api service runs a 256 MB heap cap in 512 MB
+//     with a proven OOM history, and the worker deliberately
+//     holds no Firebase/secret env because it executes generated
+//     code, so WhatsApp credentials must never live there.
+//   * Baileys is unofficial linked-device automation: ban risk
+//     to the owner's number needs his explicit acceptance, and
+//     pairing can only be proven with his phone in hand.
+// So the default transport is unavailable, `start` answers 501
+// (the app renders that as "server pairing is not set up yet" +
+// wa.me hand-off), and status answers not_connected with
+// available:false plus the machine-readable blocker below.
+// When a real transport lands (always-on host + the durable
+// store in the design doc), it implements WhatsAppTransport and
+// is installed via setWhatsAppTransport — no route/app change.
 
 type WhatsAppPairingStateName =
   | 'not_connected'
@@ -36,6 +47,9 @@ export interface WhatsAppPairingStatus {
   connected: boolean;
   /** False when no linked-device transport is installed. */
   available: boolean;
+  /** Exact blocker code when available is false (additive field;
+   * older app builds ignore it). */
+  blocker?: string;
   phone?: string;
   pairingCode?: string;
   /** Epoch ms when an awaiting_code pairing stops being valid. */
@@ -60,6 +74,10 @@ interface WhatsAppTransport {
 
 export const WHATSAPP_PAIRING_UNAVAILABLE_CODE =
   'WHATSAPP_PAIRING_UNAVAILABLE';
+/** Why no transport ships: no always-on host on the free tier
+ * (see header + docs/WHATSAPP_BAILEYS_SESSION.md). */
+export const WHATSAPP_BLOCKER_NO_ALWAYS_ON_HOST =
+  'WHATSAPP_NO_ALWAYS_ON_HOST';
 export const WHATSAPP_UNAVAILABLE_MESSAGE =
   'WhatsApp server pairing is not set up yet — there is no ' +
   'linked-device session on the server, so the agent cannot ' +
@@ -132,7 +150,12 @@ function notConnectedStatus(): WhatsAppPairingStatus {
     state: 'not_connected',
     connected: false,
     available: transport !== null,
-    ...(transport === null ? { message: WHATSAPP_UNAVAILABLE_MESSAGE } : {}),
+    ...(transport === null
+      ? {
+          message: WHATSAPP_UNAVAILABLE_MESSAGE,
+          blocker: WHATSAPP_BLOCKER_NO_ALWAYS_ON_HOST,
+        }
+      : {}),
   };
 }
 
@@ -172,7 +195,13 @@ export async function whatsAppPairingStatus(
 
 export type WhatsAppStartResult =
   | { ok: true; status: WhatsAppPairingStatus }
-  | { ok: false; httpStatus: number; error: string; code: string };
+  | {
+      ok: false;
+      httpStatus: number;
+      error: string;
+      code: string;
+      blocker?: string;
+    };
 
 /** Begin pairing. Without a transport this is an honest 501 —
  * never a fabricated code. */
@@ -198,6 +227,7 @@ export async function startWhatsAppPairing(
       httpStatus: 501,
       error: WHATSAPP_UNAVAILABLE_MESSAGE,
       code: WHATSAPP_PAIRING_UNAVAILABLE_CODE,
+      blocker: WHATSAPP_BLOCKER_NO_ALWAYS_ON_HOST,
     };
   }
   const current = await whatsAppPairingStatus(uid, now);

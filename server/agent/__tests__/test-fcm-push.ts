@@ -278,6 +278,43 @@ await check('routes: not-configured answers 503 FCM_NOT_CONFIGURED, status false
   assert.equal(send.status, 503);
 });
 
+await check('env path: FIREBASE_SERVICE_ACCOUNT_JSON read per call, invalid = not configured', () => {
+  // Production reads the env var on every call (no deps seam):
+  // absent/blank/garbage/wrong-shape all read as not configured,
+  // a well-formed service-account JSON reads as configured.
+  try {
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON = '';
+    assert.equal(isFcmConfigured(), false);
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON = 'not json';
+    assert.equal(isFcmConfigured(), false);
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON = JSON.stringify({ project_id: 'x' });
+    assert.equal(isFcmConfigured(), false);
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON = SA_JSON;
+    assert.equal(isFcmConfigured(), true);
+  } finally {
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON = '';
+  }
+  assert.equal(isFcmConfigured(), false);
+});
+
+await check('routes: DELETE register 503 when not configured; unauthenticated is 401 first', async () => {
+  const { app, routes } = fakeApp();
+  registerFcmPushRoutes(app, { serviceAccount: null, verifyIdToken: verifyOk });
+  const del = await call(routes, 'DELETE /api/push/register', {
+    headers: { authorization: 'Bearer good-id-token' }, body: { token: TOKEN_A },
+  });
+  assert.equal(del.status, 503);
+  assert.equal(del.payload.code, 'FCM_NOT_CONFIGURED');
+  assert.equal(del.payload.configured, false);
+  // Auth is checked before configuration: no token -> 401, and the
+  // response reveals nothing about server configuration.
+  const anon = await call(routes, 'POST /api/push/register', {
+    body: { token: TOKEN_A },
+  });
+  assert.equal(anon.status, 401);
+  assert.equal(anon.payload.code, 'AUTH_REQUIRED');
+});
+
 await check('routes: self-send reaches only caller devices', async () => {
   clearFcmTokenCacheForTests();
   const captured: Captured[] = [];

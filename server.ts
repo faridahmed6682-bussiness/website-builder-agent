@@ -103,7 +103,7 @@ import { classifyTask } from './server/agent/llmClient.ts';
 import { freeTierEnabled, shouldApplyFreeTierCaps, admitFreeTurn, releaseFreeSlot, ensureFreeTierCapsReady, noteFreeTierOwnerTurnStart, noteFreeTierOwnerTurnEnd, touchFreeTierOwnerTurn, touchFreeSlot, freeTierVisitorStatus, recordFreeTurnUsage, FREE_TIER_MESSAGES } from './server/agent/freeTierCaps.ts';
 import { FREE_CHAT_MAX_BODY_BYTES, createFreeChatBodyParser, registerFreeChatRoute } from './server/agent/freeChatRoute.ts';
 import { freeProviderById, freeProviderLaneStatus, diagnoseFreeLanes, isFreeProviderLaneConfigured, normalizePreferredFreeLaneId, validateFreeProviderRegistryAtBoot, isFreeTierConfigured, warmUpFreeLanesDiscovery } from './server/agent/freeProviders.ts';
-import { authorizeWhatsAppRequest, disconnectWhatsApp, startWhatsAppPairing, whatsAppPairingStatus, WHATSAPP_PAIRING_UNAVAILABLE_CODE, WHATSAPP_UNAVAILABLE_MESSAGE } from './server/agent/whatsappPairing.ts';
+import { authorizeWhatsAppRequest, disconnectWhatsApp, startWhatsAppPairing, whatsAppPairingStatus, WHATSAPP_BLOCKER_NO_ALWAYS_ON_HOST, WHATSAPP_PAIRING_UNAVAILABLE_CODE, WHATSAPP_UNAVAILABLE_MESSAGE } from './server/agent/whatsappPairing.ts';
 import { recordKeySuccess, recordKeyFailure, normalizeKeyGroup, isKeyUsable, reserveDailyUse, refundDailyUse, setProjectId, setKeyGroup, leaseKey, releaseKey } from './server/agent/keyState.ts';
 export { normalizeKeyGroup } from './server/agent/keyState.ts';
 import {
@@ -2264,7 +2264,7 @@ export async function startServer() {
     if (!uid) return;
     const result = await startWhatsAppPairing(uid, bodyRecord(req).phone);
     if (!result.ok) {
-      return res.status(result.httpStatus).json({ success: false, error: result.error, code: result.code });
+      return res.status(result.httpStatus).json({ success: false, error: result.error, code: result.code, ...(result.blocker ? { blocker: result.blocker } : {}) });
     }
     return res.json(result.status);
   }));
@@ -2286,7 +2286,7 @@ export async function startServer() {
     if (!uid) return;
     const status = await whatsAppPairingStatus(uid);
     if (!status.available) {
-      return res.status(501).json({ success: false, state: 'not_connected', connected: false, error: WHATSAPP_UNAVAILABLE_MESSAGE, code: WHATSAPP_PAIRING_UNAVAILABLE_CODE });
+      return res.status(501).json({ success: false, state: 'not_connected', connected: false, error: WHATSAPP_UNAVAILABLE_MESSAGE, code: WHATSAPP_PAIRING_UNAVAILABLE_CODE, blocker: WHATSAPP_BLOCKER_NO_ALWAYS_ON_HOST });
     }
     if (!status.connected) {
       return res.status(409).json({ success: false, state: status.state, connected: false, error: 'WhatsApp is not connected — pair it first from menu → Connectors.' });
