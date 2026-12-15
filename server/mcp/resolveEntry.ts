@@ -28,6 +28,9 @@ const requireFromHere = createRequire(import.meta.url);
 /** Absolute path of the server entry file, or null when it cannot be
  * resolved from the installed node_modules. */
 export function resolveServerEntry(def: McpServerDef): string | null {
+  // HTTP defs (gemini-docs) have no local entry point — nothing to
+  // resolve, nothing to spawn.
+  if (def.transport !== 'stdio') return null;
   const subpath = `${def.packageName}/${def.entry}`;
   try {
     const resolved = requireFromHere.resolve(subpath);

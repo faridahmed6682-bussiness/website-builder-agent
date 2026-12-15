@@ -304,6 +304,7 @@ const MCP_RELEVANCE_PATTERNS: Readonly<Record<string, RegExp>> = {
   stripe: /\bstripe\b|স্ট্রাইপ|\bpayments?\b|পেমেন্ট|\binvoices?\b|ইনভয়েস|\brefunds?\b|রিফান্ড|\bsubscriptions?\b|\bcharges?\b/i,
   sentry: /\bsentry\b|সেন্ট্রি|\bcrash(es|ed)?\b|ক্র্যাশ|production\s*errors?|site\s*errors?|app\s*errors?|stack\s*trace|\bexceptions?\b|এরর|ইস্যু|\b(sentry|production)\b[^.]{0,30}\bissues?\b/i,
   'search-console': /search\s*console|সার্চ\s*কনসোল|\bseo\b|google\s*search|\bimpressions?\b|\bsitemap\b|index(ed|ing)?\b|সার্চে|গুগলে\s*সার্চ/i,
+  'gemini-docs': /\bgemini\b[^.]{0,40}\b(api|sdk|docs?|documentation|model)\b|\b(api|sdk)\b[^.]{0,40}\bgemini\b|gemini[- ]docs|জেমিনি|@google\/genai|google-genai|generatecontent|interactions api|live api/i,
   railway: /\brailway\b|রেলওয়ে|\bdeploy(ment)?\b|ডিপ্লয়|\bredeploy\b|\bhosting\b|হোস্টিং|সার্ভিস|ভলিউম|ডোমেইন|প্রক্সি|বাকেট|\bservices?\b[^.]{0,30}\b(delete|remove|deploy|scale|restart)\b|\b(delete|remove|scale|restart)\b[^.]{0,30}\bservices?\b/i,
 };
 
@@ -317,6 +318,7 @@ const MCP_EXPLICIT_NAME_PATTERNS: Readonly<Record<string, RegExp>> = {
   sentry: /\bsentry\b|সেন্ট্রি/i,
   'search-console': /search\s*console|সার্চ\s*কনসোল/i,
   railway: /\brailway\b|রেলওয়ে/i,
+  'gemini-docs': /gemini[- ]docs|gemini api docs/i,
 };
 
 export function relevantMcpServerIds(userMessage: string | null | undefined): string[] | null {

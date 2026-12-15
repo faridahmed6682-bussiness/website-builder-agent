@@ -348,7 +348,7 @@ await check('source: buildTransport caps child heap; shutdown closes MCP', async
   assert.ok(shutdownAt >= 0 && closeAllAt > shutdownAt, 'gracefulShutdown must call getMcpManager().closeAll()');
 });
 
-await check('cap: cold parallel listing of all 8 servers declares all at cap 4', async () => {
+await check('cap: cold parallel listing of all 9 servers declares all at cap 4', async () => {
   let spawns = 0;
   const defs = listServerDefs().map((d) => ({ ...d, env: [], resolveCredentials: undefined }));
   const mgr = new McpClientManager({
@@ -356,17 +356,17 @@ await check('cap: cold parallel listing of all 8 servers declares all at cap 4',
     transportFactory: (def) => { spawns += 1; return stubTransport([`${def.id.replace(/-/g, '_')}_tool`]); },
   });
   try {
-    // The cold owner "all tools" turn: 8 parallel listings, cap 4.
+    // The cold owner "all tools" turn: 9 parallel listings, cap 4.
     // Queued listings must all declare (and cache), live ≤ 4.
     const results = await Promise.all(defs.map((def) => mgr.listTools(def, 'uid-owner', PAIRING)));
-    assert.strictEqual(results.filter((r) => r.length > 0).length, 8, 'all 8 servers declare on the cold turn');
-    assert.strictEqual(spawns, 8);
+    assert.strictEqual(results.filter((r) => r.length > 0).length, 9, 'all 9 servers declare on the cold turn');
+    assert.strictEqual(spawns, 9);
     const live = mgr.statusSnapshot('uid-owner').filter((s) => s.status === 'ready');
     assert.ok(live.length <= MCP_MAX_LIVE_RUNTIMES, `live children ≤ cap, got ${live.length}`);
     // Second turn: every declaration is a cache hit — zero spawns.
     const again = await Promise.all(defs.map((def) => mgr.listTools(def, 'uid-owner', PAIRING)));
-    assert.strictEqual(again.filter((r) => r.length > 0).length, 8);
-    assert.strictEqual(spawns, 8, 'warm turn declares all 8 from cache, spawns nothing');
+    assert.strictEqual(again.filter((r) => r.length > 0).length, 9);
+    assert.strictEqual(spawns, 9, 'warm turn declares all 9 from cache, spawns nothing');
   } finally {
     await mgr.closeAll();
   }

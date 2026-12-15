@@ -104,15 +104,17 @@ check('README Render start matches render.yaml (M93)', () => {
 
 check('README §4 skill-count parenthetical adds up to the live total (R2-P1-S30-L2)', () => {
   // 649 after the import batches + 12 Pocock + 6 Addy Osmani + ponytail
-  // + nonhuman + shadcn-admin-dashboard = 670. The old parenthetical
+  // + nonhuman + shadcn-admin-dashboard + 4 official Gemini = 674. The
+  // old parenthetical
   // read 649 + 6 = 655 and never named the top-3 batches.
   assert.ok(readme.includes('649 after the Nexus-hi registry, the 5 new skills'), 'README §4 must anchor 649 AFTER the 5 new skills and import batches (R2-P2-S30-L1)');
   assert.ok(!readme.includes('649 after the Nexus-hi registry + 5'), 'README §4 must not double-count the 5 new skills on top of 649 (R2-P2-S30-L1)');
-  assert.strictEqual(649 + 12 + 6 + 1 + 1 + 1, skills, 'README §4 composition must arithmetically sum to the live skill count');
+  assert.strictEqual(649 + 12 + 6 + 1 + 1 + 1 + 4, skills, 'README §4 composition must arithmetically sum to the live skill count');
   assert.ok(readme.includes('12 Pocock'), 'README §4 must name the 12 Pocock skills');
   assert.ok(readme.includes('6 Addy Osmani'), 'README §4 must name the 6 Addy Osmani skills');
   assert.ok(readme.includes('`ponytail` + `nonhuman`'), 'README §4 must name ponytail + nonhuman');
-  assert.ok(readme.includes('`shadcn-admin-dashboard` = 670'), 'README §4 must close the composition at = 670');
+  assert.ok(readme.includes('4 official Gemini skills'), 'README §4 must name the 4 official Gemini skills');
+  assert.ok(readme.includes('= 674'), 'README §4 must close the composition at = 674');
   assert.ok(!readme.includes('grew the registry to 649 —'), 'README §4 must not carry the old broken parenthetical');
   const noSkillMd = CODING_SKILLS_REGISTRY.filter((e) => !JSON.stringify(e).includes('SKILL.md')).length;
   assert.ok(readme.includes(`${String(noSkillMd)} registry entries have`), `README §4 must say "${String(noSkillMd)} registry entries have no SKILL.md"`);

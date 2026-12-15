@@ -38,7 +38,7 @@ function walk(dir) {
 }
 const sourceCount = countSkillFiles(src);
 walk(src);
-// C24-M4: a partial copy (1 of 629) used to ship green — the dest
+// C24-M4: a partial copy (1 of 633) used to ship green — the dest
 // count must equal the source count, verified on disk.
 const destCount = fs.existsSync(dst) ? countSkillFiles(dst) : 0;
 console.log(`copy-skills: ${copied} SKILL.md files -> dist-server/skills (source ${sourceCount}, dest ${destCount})`);

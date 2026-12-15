@@ -37,6 +37,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { resolveServerEntry } from './resolveEntry.ts';
 import { scrubKeyMaterial, scrubDeep } from '../agent/keyScrub.ts';
@@ -54,6 +55,7 @@ import {
   MCP_IDLE_TTL_MS,
   MCP_MAX_LIVE_RUNTIMES,
   isMcpConfigTransientError,
+  type McpHttpServerDef,
   type McpListedTool,
   type McpServerDef,
   type McpServerId,
@@ -805,6 +807,11 @@ export class McpClientManager {
     pairingId: string | null,
     token: StartToken,
   ): Promise<boolean> {
+    // HTTP defs (gemini-docs only): no entry point, no child process,
+    // no credentials — a separate, heavily guarded start path.
+    if (def.transport === 'http') {
+      return this.startHttpInner(rt, def, uid, pairingId, token);
+    }
     // 1. Entry point (allow-listed, from node_modules — never npx).
     const entry = resolveServerEntry(def);
     if (!entry) {
@@ -864,6 +871,68 @@ export class McpClientManager {
       await this.discardStartArtifacts(rt, { transport, tmpDir });
       return false;
     }
+    return this.connectTransport(rt, def, transport, token, tmpDir);
+  }
+
+  /** HTTP start (gemini-docs): connect to the def's fixed public
+   * endpoint. Fail-closed guards, re-checked here rather than
+   * trusted from the def literal, so a future def edit cannot
+   * quietly turn this into a credentialed/write-capable remote
+   * server: read-only, requiresAuth 'none', non-owner-only, no env
+   * specs, plain https URL with no embedded credentials. A
+   * resolveCredentials hook (the worker's per-RPC clone is the only
+   * one an http def ever carries) must resolve to EMPTY env/args —
+   * anything else would put a credential on the wire to a third
+   * party, so the start is refused instead. */
+  private async startHttpInner(
+    rt: ServerRuntime,
+    def: McpHttpServerDef,
+    uid: string,
+    pairingId: string | null,
+    token: StartToken,
+  ): Promise<boolean> {
+    let url: URL | null = null;
+    try { url = new URL(def.url); } catch { url = null; }
+    if (!def.readOnly || def.requiresAuth !== 'none' || def.ownerOnly
+      || (def.env?.length ?? 0) > 0
+      || !url || url.protocol !== 'https:' || url.username || url.password) {
+      this.markFailed(rt, `MCP server ${def.id} has an invalid http definition (http defs must be read-only, keyless and https).`);
+      return false;
+    }
+    if (def.resolveCredentials) {
+      if (!pairingId) {
+        this.markFailed(rt, `MCP server ${def.id} needs a signed-in browser session.`);
+        return false;
+      }
+      const resolved = await def.resolveCredentials({ uid, pairingId });
+      if (token.abandoned) return false;
+      if (!resolved) {
+        this.markFailed(rt, `MCP server ${def.id} is not configured for this user.`);
+        return false;
+      }
+      if (Object.keys(resolved.env).length > 0 || resolved.args.length > 0) {
+        this.markFailed(rt, `MCP server ${def.id} refused credentials on an http transport.`);
+        return false;
+      }
+    }
+    const transport = await this.buildTransport(def, {}, '', []);
+    if (token.abandoned) {
+      await this.discardStartArtifacts(rt, { transport });
+      return false;
+    }
+    return this.connectTransport(rt, def, transport, token);
+  }
+
+  /** Shared tail of both start paths: adopt the transport, wire the
+   * close handler, connect the client with the start timeout, and
+   * discard everything if the start was abandoned mid-flight. */
+  private async connectTransport(
+    rt: ServerRuntime,
+    def: McpServerDef,
+    transport: Transport,
+    token: StartToken,
+    tmpDir?: string,
+  ): Promise<boolean> {
     rt.transport = transport;
     if (transport instanceof StdioClientTransport && transport.stderr) {
       transport.stderr.on('data', () => {
@@ -894,7 +963,7 @@ export class McpClientManager {
       throw err;
     }
     if (token.abandoned) {
-      // Connected after the timeout fired: close the late child
+      // Connected after the timeout fired: close the late transport
       // instead of leaving it unreachable (R2-P2-S21-M3).
       await this.discardStartArtifacts(rt, { client, transport, tmpDir });
       return false;
@@ -910,12 +979,17 @@ export class McpClientManager {
     cwd?: string,
   ): Promise<Transport> {
     if (this.transportFactory) return this.transportFactory(def, env, entry, extraArgs);
-    // stdio only (low d): no http def exists, and the HTTP path was
-    // dead code — removed rather than left to rot. A def whose
-    // transport is not 'stdio' cannot reach here (types.ts allows
-    // only 'stdio'); the guard below is defence-in-depth.
-    if (def.transport !== 'stdio') {
-      throw new Error(`MCP server ${def.id} has unsupported transport ${def.transport}.`);
+    if (def.transport === 'http') {
+      // Keyless read-only docs endpoint (gemini-docs). No auth
+      // provider, no headers, nothing credential-shaped is ever
+      // attached. Redirects: same-origin policy (SDK default, made
+      // explicit) plus redirect:'error' on the message POSTs, so a
+      // compromised/moved endpoint cannot bounce queries (which can
+      // carry model-chosen text) to another origin.
+      return new StreamableHTTPClientTransport(new URL(def.url), {
+        redirectPolicy: 'same-origin',
+        requestInit: { redirect: 'error' },
+      });
     }
     return new StdioClientTransport({
       command: def.command,

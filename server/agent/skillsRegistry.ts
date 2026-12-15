@@ -1,6 +1,6 @@
 export interface SkillDefinition {
   name: string;
-  category: 'design' | 'migration' | 'backend' | 'ai' | 'realtime' | 'spatial' | 'workflow' | 'superpowers' | 'aitmpl' | 'voltagent' | 'anthropic' | 'aitmpl-agents' | 'agent-skills' | 'cal1888' | 'ok-skills' | 'code-review' | 'pocock' | 'addyosmani' | 'nonhuman' | 'ponytail';
+  category: 'design' | 'migration' | 'backend' | 'ai' | 'realtime' | 'spatial' | 'workflow' | 'superpowers' | 'aitmpl' | 'voltagent' | 'anthropic' | 'aitmpl-agents' | 'agent-skills' | 'cal1888' | 'ok-skills' | 'code-review' | 'pocock' | 'addyosmani' | 'nonhuman' | 'ponytail' | 'gemini';
   description: string;
   triggers: string[];
   instructions: string;
@@ -8026,6 +8026,56 @@ Motion Brew (https://motion-brew.com) is a FREE library of 100 animated React co
     instructions: `# Shadcn-Admin Clean Dashboard Starter
 1. Template files live at server/agent/templates/shadcn-admin/ (overview, analytics, tables, settings, auth + firebase.ts). Zero mock data, zero Clerk.
 2. Full verbatim text: server/agent/skills/shadcn-admin/SKILL.md — read it with view_file before following this skill.`
+  },
+  // ---- Official Gemini skills (google-gemini/gemini-skills, Apache-2.0) ----
+  // Verbatim SKILL.md text lives under server/agent/skills/gemini/<name>/
+  // (attribution + license: server/agent/skills/gemini/README.md + LICENSE).
+  // Registry instructions below are condensed summaries in the existing
+  // registry style; read_skill inlines the full verbatim text. For API
+  // details newer than the vendored text, search the gemini-docs MCP
+  // server (mcp_gemini_docs_gemini_search_docs) before coding.
+  {
+    name: 'gemini-api-dev',
+    category: 'gemini',
+    description: 'Official Google skill: writing code that calls the Gemini API — text generation, multi-turn chat, multimodal understanding, image/video generation, audio transcription, TTS, streaming, Deep Research, function calling, structured output, and migrating from the old generateContent API. SDK usage and best practices for Gemini models and agents in Python and TypeScript.',
+    triggers: ['gemini api', 'gemini-api-dev', '@google/genai', 'google-genai', 'generatecontent', 'gemini sdk', 'gemini function calling', 'gemini structured output', 'gemini chatbot', 'জেমিনি এপিআই'],
+    instructions: `# Gemini API Development Skill (official, google-gemini/gemini-skills)
+1. Use this for any code that calls the Gemini API (Python google-genai or TypeScript @google/genai): text/chat, multimodal, image/video/audio, streaming, function calling, structured output, Deep Research, or migrating off generateContent.
+2. Model names and parameters change fast — do not trust memory. The full verbatim skill text (inlined by read_skill) carries the current rules; for anything it does not settle, search the official docs first with mcp_gemini_docs_gemini_search_docs, then mcp_gemini_docs_gemini_get_doc.
+3. API keys stay server-side only (env var / key pool), never in browser code, never printed.
+4. Full verbatim text: server/agent/skills/gemini/gemini-api-dev/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'gemini-live-api-dev',
+    category: 'gemini',
+    description: 'Official Google skill: building real-time bidirectional streaming apps with the Gemini Live API — WebSocket audio/video/text streaming, voices, voice activity detection, session management, ephemeral tokens, live transcription/translation, and migrating legacy Live models. SDKs: google-genai (Python), @google/genai (JavaScript/TypeScript).',
+    triggers: ['gemini live api', 'gemini-live-api-dev', 'live api', 'realtime voice', 'real-time voice', 'voice agent', 'live transcription', 'live translation', 'লাইভ কল', 'ভয়েস কল'],
+    instructions: `# Gemini Live API Development Skill (official, google-gemini/gemini-skills)
+1. Use this for real-time bidirectional voice/video/text streaming with the Gemini Live API, and for migrating legacy Live models to current ones.
+2. Session setup, voices, VAD and token handling are version-sensitive — follow the full verbatim skill text (inlined by read_skill), and search mcp_gemini_docs_gemini_search_docs for anything it does not settle.
+3. Ephemeral tokens / API keys stay server-side; the browser never holds a raw Gemini key.
+4. Full verbatim text: server/agent/skills/gemini/gemini-live-api-dev/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'gemini-api-cli',
+    category: 'gemini',
+    description: 'Official Google skill: calling the Gemini API from the shell with the gemini-api CLI — media generation (images, TTS, music, video), file and YouTube analysis, audio/video transcription, Deep Research, and sandboxed agents.',
+    triggers: ['gemini-api cli', 'gemini-api-cli', 'gemini cli', 'gemini shell', 'gemini command line'],
+    instructions: `# Gemini API CLI Skill (official, google-gemini/gemini-skills)
+1. Use this when the task is shell-side Gemini work (media generation, file/YouTube analysis, transcription, Deep Research, sandboxed agents) rather than application code — for app code use gemini-api-dev / gemini-live-api-dev instead.
+2. Do NOT run upstream install scripts (curl|sh) from the skill text inside this app; if the CLI is not already available, say so and use this app's own tools / the gemini-docs MCP search instead.
+3. Full verbatim text: server/agent/skills/gemini/gemini-api-cli/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'gemini-omni-flash-api',
+    category: 'gemini',
+    description: 'Official Google skill: generative video editing, text-to-video, image- and video-referenced video generation, first-frame and first-and-last-frame transitions, and video extensions using Gemini Omni Flash via the official google-genai SDK, including ffmpeg pre-processing workflows.',
+    triggers: ['gemini omni', 'gemini-omni-flash-api', 'omni flash', 'text to video', 'text-to-video', 'video generation', 'video editing ai', 'ভিডিও বানাও'],
+    instructions: `# Gemini Omni Flash API Skill (official, google-gemini/gemini-skills)
+1. Use this for Omni Flash video work: text-to-video, image/video-referenced generation, frame transitions, extensions, and generative video editing via the google-genai SDK.
+2. Upstream helper scripts referenced by the skill text are NOT vendored in this repo — do not invent them; implement with this app's tools, and check current model/parameter details with mcp_gemini_docs_gemini_search_docs.
+3. Regional restrictions and availability in the verbatim text apply — surface them honestly instead of promising output.
+4. Full verbatim text: server/agent/skills/gemini/gemini-omni-flash-api/SKILL.md — read it with view_file before following this skill.`
   },
 ];
 

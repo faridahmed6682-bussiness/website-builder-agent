@@ -109,7 +109,7 @@ import {
   writeMcpConfigDoc,
 } from '../configRoutes.ts';
 import { resolveServerEntry } from '../resolveEntry.ts';
-import { McpConfigTransientError, isMcpConfigTransientError, type McpServerDef, type McpServerId } from '../types.ts';
+import { McpConfigTransientError, isMcpConfigTransientError, type McpStdioServerDef, type McpServerId } from '../types.ts';
 
 // ---------------------------------------------------------------------------
 // Def (contract with slice A)
@@ -138,7 +138,7 @@ export const SENTRY_MCP_PACKAGE_VERSION = '4.6.0';
  * config and the token travels in env only, never on argv. `args` is
  * empty on purpose: the client resolves the entry point itself via
  * resolveServerEntry (never npx) and appends the hook's extra args. */
-export const SENTRY_MCP_DEF: McpServerDef = {
+export const SENTRY_MCP_DEF: McpStdioServerDef = {
   id: SENTRY_MCP_ID,
   name: 'Sentry',
   description:

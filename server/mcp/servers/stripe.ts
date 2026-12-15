@@ -132,7 +132,7 @@ import {
   writeMcpConfigDoc,
 } from '../configRoutes.ts';
 import { resolveServerEntry } from '../resolveEntry.ts';
-import { McpConfigTransientError, isMcpConfigTransientError, type McpServerDef, type McpServerId } from '../types.ts';
+import { McpConfigTransientError, isMcpConfigTransientError, type McpStdioServerDef, type McpServerId } from '../types.ts';
 
 // ---------------------------------------------------------------------------
 // Upstream pin — verified against the live npm registry 2026-12-07.
@@ -188,7 +188,7 @@ export const MCP_STRIPE_TOOL_PREFIX = 'mcp_stripe_';
  * resolveServerEntry (never npx) and the launcher takes no other
  * flags from us — --api-key is never used (argv leak), --tools no
  * longer exists, --stripe-account is out of scope. */
-export const STRIPE_MCP_DEF: McpServerDef = {
+export const STRIPE_MCP_DEF: McpStdioServerDef = {
   id: STRIPE_MCP_ID,
   name: 'Stripe',
   description:

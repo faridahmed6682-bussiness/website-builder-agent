@@ -51,7 +51,7 @@ import { McpConfigTransientError } from '../types.ts';
 import type { GitHubTokenSource } from '../../agent/githubAuth.ts';
 import { getFirestoreDb } from '../../agent/durableMemory.ts';
 import { readMcpConfigDocStrict } from '../configRoutes.ts';
-import type { McpServerDef } from '../types.ts';
+import type { McpStdioServerDef } from '../types.ts';
 
 // ---------------------------------------------------------------------------
 // Server definition (slice A's canonical McpServerDef, server/mcp/types.ts)
@@ -131,7 +131,7 @@ export function isGitHubMcpTool(name: string): boolean {
     && (GITHUB_MCP_TOOLS as readonly string[]).includes(name.slice(GITHUB_MCP_TOOL_PREFIX.length));
 }
 
-export const GITHUB_MCP_DEF: McpServerDef = {
+export const GITHUB_MCP_DEF: McpStdioServerDef = {
   id: 'github',
   name: 'GitHub',
   description:

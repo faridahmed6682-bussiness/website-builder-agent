@@ -212,14 +212,14 @@ await check('signed-out: GET 401s, POST 401s', async () => {
 });
 
 // ---------------------------------------------------------------------------
-// 2. Owner GET on a fresh store: all eight servers, read-only on by
+// 2. Owner GET on a fresh store: all nine servers, read-only on by
 //    default, owner-only off, nothing configured.
 // ---------------------------------------------------------------------------
-await check('owner GET fresh: 8 servers, read-only on / owner-only off', async () => {
+await check('owner GET fresh: 9 servers, read-only on / owner-only off', async () => {
   const res = await api('GET', OWNER_PAIRING);
   assert.strictEqual(res.status, 200);
   const servers = serversOf(res.json);
-  assert.deepStrictEqual(servers.map((s) => s.id), ['github', 'supabase', 'context7', 'sequential-thinking', 'stripe', 'sentry', 'search-console', 'railway']);
+  assert.deepStrictEqual(servers.map((s) => s.id), ['github', 'supabase', 'context7', 'sequential-thinking', 'stripe', 'sentry', 'search-console', 'gemini-docs', 'railway']);
   assert.strictEqual(serverById(res.json, 'context7').enabled, true);
   assert.strictEqual(serverById(res.json, 'sequential-thinking').enabled, true);
   assert.strictEqual(serverById(res.json, 'github').enabled, false);
@@ -235,6 +235,8 @@ await check('owner GET fresh: 8 servers, read-only on / owner-only off', async (
   assert.strictEqual(serverById(res.json, 'search-console').needsCredentials, true);
   assert.strictEqual(serverById(res.json, 'railway').needsCredentials, true);
   assert.strictEqual(serverById(res.json, 'context7').needsCredentials, false);
+  assert.strictEqual(serverById(res.json, 'gemini-docs').enabled, true);
+  assert.strictEqual(serverById(res.json, 'gemini-docs').needsCredentials, false);
   for (const s of servers) assert.strictEqual(s.credentialsSet, false);
 });
 
@@ -448,7 +450,7 @@ await check('L2: undecryptable stored credential does not fall back to env', asy
 await check('non-owner: read-only list only, writes 403', async () => {
   const get = await api('GET', USER_PAIRING);
   assert.strictEqual(get.status, 200);
-  assert.deepStrictEqual(serversOf(get.json).map((s) => s.id), ['context7', 'sequential-thinking']);
+  assert.deepStrictEqual(serversOf(get.json).map((s) => s.id), ['context7', 'sequential-thinking', 'gemini-docs']);
   for (const s of serversOf(get.json)) {
     assert.strictEqual(s.ownerOnly, false);
     assert.strictEqual(s.credentialsSet, false);

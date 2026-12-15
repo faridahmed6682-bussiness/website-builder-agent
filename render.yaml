@@ -463,6 +463,8 @@ services:
         sync: false
       - key: MCP_CONTEXT7_ENABLED
         sync: false
+      - key: MCP_GEMINI_DOCS_ENABLED
+        sync: false
       - key: MCP_GITHUB_ENABLED
         sync: false
       - key: MCP_RAILWAY_ENABLED

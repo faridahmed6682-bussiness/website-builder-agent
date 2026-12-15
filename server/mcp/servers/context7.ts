@@ -58,13 +58,13 @@
 // throws — it reports a listing failure as { tools: [], error } instead.
 import fs from 'node:fs';
 import { resolveServerEntry } from '../resolveEntry.ts';
-import type { McpServerDef } from '../types.ts';
+import type { McpStdioServerDef } from '../types.ts';
 
 // ---------------------------------------------------------------------------
 // Server definition (slice A types.ts contract)
 // ---------------------------------------------------------------------------
 
-export const context7Def: McpServerDef = {
+export const context7Def: McpStdioServerDef = {
   id: 'context7',
   name: 'Context7',
   description:

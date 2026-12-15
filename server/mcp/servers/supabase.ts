@@ -69,7 +69,7 @@ import {
   writeMcpConfigDoc,
 } from '../configRoutes.ts';
 import { resolveServerEntry } from '../resolveEntry.ts';
-import { McpConfigTransientError, isMcpConfigTransientError, type McpServerDef } from '../types.ts';
+import { McpConfigTransientError, isMcpConfigTransientError, type McpStdioServerDef } from '../types.ts';
 
 // ---------------------------------------------------------------------------
 // Def (contract with slice A)
@@ -90,7 +90,7 @@ export const MCP_SUPABASE_TOOL_PREFIX = 'mcp_supabase_';
  * config and the token travels in env only, never on argv. `args` is
  * empty on purpose: the client resolves the entry point itself via
  * resolveServerEntry (never npx) and appends the hook's extra args. */
-export const SUPABASE_MCP_DEF: McpServerDef = {
+export const SUPABASE_MCP_DEF: McpStdioServerDef = {
   id: SUPABASE_MCP_ID,
   name: 'Supabase',
   description:

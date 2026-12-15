@@ -6,7 +6,7 @@
 // L6: the registry has no load-time validation — a typo'd entry would
 // fail silently (read_skill returns a stub or the STOP stub, a
 // duplicated name makes getSkillByName return whichever comes first).
-// This test is the loud check: 670 unique names, no empty
+// This test is the loud check: 674 unique names, no empty
 // description/instructions/triggers, every category inside the
 // SkillDefinition union, every BUILD_FIX_ONLY name present, and every
 // SKILL.md pointer in an entry's instructions resolving to a real file
@@ -71,12 +71,12 @@ const CATEGORIES = new Set([
   'design', 'migration', 'backend', 'ai', 'realtime', 'spatial',
   'workflow', 'superpowers', 'aitmpl', 'voltagent', 'anthropic',
   'aitmpl-agents', 'agent-skills', 'cal1888', 'ok-skills', 'code-review',
-  'pocock', 'addyosmani', 'nonhuman', 'ponytail',
+  'pocock', 'addyosmani', 'nonhuman', 'ponytail', 'gemini',
 ]);
 
-await check('L6: registry holds 670 skills with unique names', () => {
-  assert.strictEqual(CODING_SKILLS_REGISTRY.length, 670,
-    `registry must hold 670 skills, got ${String(CODING_SKILLS_REGISTRY.length)}`);
+await check('L6: registry holds 674 skills with unique names', () => {
+  assert.strictEqual(CODING_SKILLS_REGISTRY.length, 674,
+    `registry must hold 674 skills, got ${String(CODING_SKILLS_REGISTRY.length)}`);
   const names = CODING_SKILLS_REGISTRY.map((s) => s.name);
   assert.strictEqual(new Set(names).size, names.length, 'duplicate skill names in registry');
   for (const name of BUILD_FIX_ONLY_SKILLS) {
@@ -115,11 +115,11 @@ await check('L6: every SKILL.md pointer in the registry resolves to a real file'
     }
   }
   // R2-P2-S15-L4: pin the exact count + distinctness (mirroring the
-  // exact 670 registry pin) — a >=600 floor let a typo'd/deleted/
+  // exact 674 registry pin) — a >=600 floor let a typo'd/deleted/
   // duplicated pointer pass silently. Update deliberately when
   // skills are added or removed.
-  assert.strictEqual(pointers.length, 629,
-    `expected exactly 629 SKILL.md pointers, got ${String(pointers.length)}`);
+  assert.strictEqual(pointers.length, 633,
+    `expected exactly 633 SKILL.md pointers, got ${String(pointers.length)}`);
   assert.strictEqual(new Set(pointers).size, pointers.length,
     'duplicate SKILL.md pointers in registry (a copied pointer inlines the wrong procedure)');
 });
@@ -251,7 +251,7 @@ await check('R2-P2-S15-L1 + R2-P3-S15-L1: no SKILL.md anywhere carries disable-m
   // the invariant is tree-wide (stubs in every category direct the
   // model to view_file), so walk ALL of server/agent/skills/, not
   // just pocock/ — a future import in any category carrying the
-  // upstream line must fail here. Count pinned to the 629 pointers
+  // upstream line must fail here. Count pinned to the 633 pointers
   // above so the walk cannot silently cover fewer files.
   const skillsRoot = path.resolve('server/agent/skills');
   const skillFiles: string[] = [];
@@ -263,8 +263,8 @@ await check('R2-P2-S15-L1 + R2-P3-S15-L1: no SKILL.md anywhere carries disable-m
     }
   };
   await walk(skillsRoot);
-  assert.strictEqual(skillFiles.length, 629,
-    `expected exactly 629 SKILL.md files under server/agent/skills, got ${String(skillFiles.length)}`);
+  assert.strictEqual(skillFiles.length, 633,
+    `expected exactly 633 SKILL.md files under server/agent/skills, got ${String(skillFiles.length)}`);
   for (const abs of skillFiles) {
     const text = await fs.readFile(abs, 'utf-8');
     assert.ok(!text.includes('disable-model-invocation'),

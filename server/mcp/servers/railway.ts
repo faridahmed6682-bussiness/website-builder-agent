@@ -140,7 +140,7 @@ import { sessionDirFor } from '../../agent/ensureScaffold.ts';
 import { getFirestoreDb } from '../../agent/durableMemory.ts';
 import { encryptSecretString, decryptSecretString } from '../../agent/userKeyPools.ts';
 import { resolveServerEntry } from '../resolveEntry.ts';
-import { McpConfigTransientError, type McpServerDef } from '../types.ts';
+import { McpConfigTransientError, type McpStdioServerDef } from '../types.ts';
 
 // ---------------------------------------------------------------------------
 // Def (contract with the coordinator)
@@ -164,7 +164,7 @@ export const RAILWAY_CLI_PACKAGE = '@railway/cli';
  * ['mcp', 'local']: the client spawns `node <entry> mcp local` —
  * never npx, never a runtime download. The token travels in env
  * only, never on argv. */
-export const RAILWAY_MCP_DEF: McpServerDef = {
+export const RAILWAY_MCP_DEF: McpStdioServerDef = {
   id: RAILWAY_MCP_ID,
   name: 'Railway',
   description:

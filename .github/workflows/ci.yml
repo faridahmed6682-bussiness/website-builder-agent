@@ -103,12 +103,12 @@ jobs:
           npm run build:api
           # C15-M1: offline shell closure must be precached.
           node scripts/check-precache.mjs
-          # C24-M4: copied skills must equal source skills (629).
+          # C24-M4: copied skills must equal source skills (633).
           src_count=$(find server/agent/skills -name SKILL.md | wc -l)
           dst_count=$(find dist-server/skills -name SKILL.md | wc -l)
           echo "skills: source=$src_count dist=$dst_count"
           test "$src_count" = "$dst_count"
-          test "$dst_count" = "629"
+          test "$dst_count" = "633"
           # C14-L6: assert minified server bundle size (unminified was 4.3MB).
           # Pass 3 (452 findings, +15k lines) grew it to 2,855,313 B; cap re-ratcheted to 3.0MB.
           size=$(stat -c%s dist-server/server.js)

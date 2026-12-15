@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle, AlertCircle, Loader2, ToggleLeft, ToggleRight, Github, Database, BookOpen, Brain, CreditCard, Bug, Search, Rocket } from 'lucide-react';
+import { CheckCircle, AlertCircle, Loader2, ToggleLeft, ToggleRight, Github, Database, BookOpen, Brain, CreditCard, Bug, Search, Rocket, Sparkles } from 'lucide-react';
 import { deriveRepoWorkBranchPreview, buildRepoWorkPrTitlePreview, isValidRepoWorkButtonRequest } from '../lib/repoWorkBranch';
 
 // MCP servers section for the Keys tab (SecretsModal). One row per
@@ -122,6 +122,7 @@ function serverIcon(id: string): React.ReactNode {
   if (id === 'sentry') return <Bug className="w-4 h-4 text-rose-400" />;
   if (id === 'search-console') return <Search className="w-4 h-4 text-amber-400" />;
   if (id === 'railway') return <Rocket className="w-4 h-4 text-teal-400" />;
+  if (id === 'gemini-docs') return <Sparkles className="w-4 h-4 text-indigo-400" />;
   return <Brain className="w-4 h-4 text-violet-400" />;
 }
 

@@ -111,7 +111,7 @@ const fakeDb = {
   },
 };
 
-const SERVER_IDS = ['github', 'supabase', 'context7', 'sequential-thinking', 'stripe', 'sentry', 'search-console', 'railway'];
+const SERVER_IDS = ['github', 'supabase', 'context7', 'sequential-thinking', 'stripe', 'sentry', 'search-console', 'railway', 'gemini-docs'];
 for (const uid of [OWNER_UID, USER_UID]) {
   for (const serverId of SERVER_IDS) {
     store.set(`nexus_users/${uid}/mcp/${serverId}`, {
@@ -150,6 +150,7 @@ const STUB_TOOLS: Record<string, Array<{ name: string; description: string }>> =
   sentry: [{ name: 'search_issues', description: 'Search issues.' }],
   'search-console': [{ name: 'gsc_list_sites', description: 'List sites.' }],
   railway: [{ name: 'list_services', description: 'List Railway services.' }],
+  'gemini-docs': [{ name: 'gemini_search_docs', description: 'Search Gemini docs.' }],
 };
 
 function makeStubServerTransport(serverId: string): Transport {
@@ -241,7 +242,7 @@ function serverPrefixes(names: string[]): string[] {
   return [...new Set(names.map((n) => n.replace(/^mcp_/, '').split('_')[0]))].sort();
 }
 
-const ALL_PREFIXES = ['context7', 'github', 'railway', 'search', 'sentry', 'sequential', 'stripe', 'supabase'];
+const ALL_PREFIXES = ['context7', 'gemini', 'github', 'railway', 'search', 'sentry', 'sequential', 'stripe', 'supabase'];
 
 // 1. Signed-out: list 200 {tools:[]}, call 401, both no-store.
 await check('signed-out: list 200 empty, call 401, no-store', async () => {
@@ -317,7 +318,7 @@ await check('F3: non-owner Bearer + empty owner pairing = read-only only, github
     body: { userMessage: 'use mcp tools' },
   });
   assert.strictEqual(list.status, 200);
-  assert.deepStrictEqual(serverPrefixes(toolNames(list)), ['context7', 'sequential']);
+  assert.deepStrictEqual(serverPrefixes(toolNames(list)), ['context7', 'gemini', 'sequential']);
   const call = await api('/api/mcp/tools/call', {
     pairing: OWNER_EMPTY_PAIRING,
     bearer: 'user-token',
@@ -328,10 +329,10 @@ await check('F3: non-owner Bearer + empty owner pairing = read-only only, github
 });
 
 // 6. F3 direction 2 (route, real getMcpTools): owner Bearer over an
-// EMPTY NON-OWNER pairing sees all 8 servers, and github lists /
+// EMPTY NON-OWNER pairing sees all 9 servers, and github lists /
 // calls with credentialPairingId null (slot credential cannot
 // resolve). L3: no key shape survives in descriptions/schemas.
-await check('F3: owner Bearer + empty non-owner pairing = all 8, github null pairing, L3 scrub', async () => {
+await check('F3: owner Bearer + empty non-owner pairing = all 9, github null pairing, L3 scrub', async () => {
   listPairings.length = 0;
   const list = await api('/api/mcp/tools/list', {
     pairing: PLAIN_EMPTY_PAIRING,
@@ -360,7 +361,7 @@ await check('F3: owner Bearer + empty non-owner pairing = all 8, github null pai
 
 // 7. Bound owner pairing: owner powers + the REAL pairing resolves
 // the github credential.
-await check('F3: bound owner pairing = all 8, github real pairing', async () => {
+await check('F3: bound owner pairing = all 9, github real pairing', async () => {
   listPairings.length = 0;
   const list = await api('/api/mcp/tools/list', {
     pairing: BOUND_OWNER_PAIRING,
@@ -375,7 +376,7 @@ await check('F3: bound owner pairing = all 8, github real pairing', async () => 
 });
 
 // 8. Direct real getMcpTools, both F3 directions (ctx-level).
-await check('F3 direct getMcpTools: unbound non-owner read-only; unbound owner all 8 + github null', async () => {
+await check('F3 direct getMcpTools: unbound non-owner read-only; unbound owner all 9 + github null', async () => {
   const deps = {
     manager: stub,
     enabledForUser: async () => true,
@@ -394,7 +395,7 @@ await check('F3 direct getMcpTools: unbound non-owner read-only; unbound owner a
   );
   assert.deepStrictEqual(
     serverPrefixes(nonOwner.map((t) => String(t.name))),
-    ['context7', 'sequential'],
+    ['context7', 'gemini', 'sequential'],
   );
 
   listPairings.length = 0;

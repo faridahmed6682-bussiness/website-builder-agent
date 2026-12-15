@@ -133,7 +133,7 @@ import {
   writeMcpConfigDoc,
 } from '../configRoutes.ts';
 import { resolveServerEntry } from '../resolveEntry.ts';
-import { McpConfigTransientError, isMcpConfigTransientError, type McpServerDef, type McpServerId } from '../types.ts';
+import { McpConfigTransientError, isMcpConfigTransientError, type McpStdioServerDef, type McpServerId } from '../types.ts';
 
 // ---------------------------------------------------------------------------
 // Def (contract with slice A)
@@ -207,7 +207,7 @@ export function isSearchConsoleMcpTool(name: string): boolean {
     );
 }
 
-export const SEARCH_CONSOLE_MCP_DEF: McpServerDef = {
+export const SEARCH_CONSOLE_MCP_DEF: McpStdioServerDef = {
   id: SEARCH_CONSOLE_MCP_ID,
   name: 'Google Search Console',
   description:

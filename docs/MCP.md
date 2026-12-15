@@ -4,7 +4,8 @@ MCP (Model Context Protocol) servers give the site agent extra tools:
 GitHub and Supabase for live project work, Context7 for up-to-date
 library docs, Sequential Thinking for step-by-step reasoning, Stripe
 for payments, Sentry for error tracking, Google Search Console for
-SEO data, and Railway for deploys. Manage them in the **Keys tab →
+SEO data, Railway for deploys, and Gemini API Docs for official
+Gemini API documentation search. Manage them in the **Keys tab →
 MCP Servers** section. The client core that spawns the servers lives
 in `server/mcp/`; this page covers the config surface and the safety
 defaults that ship with it.
@@ -21,10 +22,17 @@ defaults that ship with it.
 | `sentry` | Read-only error tracking (issues, events, traces, monitors) | `accessToken`, `host` (self-hosted only) |
 | `search-console` | Search performance + URL inspection, read-only | `clientId`, `clientSecret`, `refreshToken`, `siteUrl`?, `siteUrls`? |
 | `railway` | Deploy/manage Railway projects, services, variables | `apiToken` |
+| `gemini-docs` | Official Gemini API documentation search (`gemini_search_docs`, `gemini_get_doc`), read-only | None — keyless public https endpoint |
 
 **Figma is NOT in the table — see "Figma: not added" below.** The
-official Figma Dev Mode MCP server is HTTP-only and the site client
-is stdio-only, so no Figma server ships.
+official Figma Dev Mode MCP server is HTTP-only (and needs the
+desktop app / a Figma token), so no Figma server ships. `gemini-docs`
+is the one HTTP-transport exception: a fixed public https endpoint
+(`https://gemini-api-docs-mcp.dev`, Streamable HTTP) that is keyless
+and read-only. The client refuses to start any http def that is not
+read-only + keyless + non-owner-only, never attaches credentials to
+it, and does not follow redirects across origins — see
+`server/mcp/servers/gemini-docs.ts`. Every other server is stdio.
 
 ## How to enable
 
@@ -54,9 +62,10 @@ is stdio-only, so no Figma server ships.
   (`MCP_GITHUB_ENABLED`, `MCP_SUPABASE_ENABLED`,
   `MCP_CONTEXT7_ENABLED`, `MCP_SEQUENTIAL_THINKING_ENABLED`,
   `MCP_STRIPE_ENABLED`, `MCP_SENTRY_ENABLED`,
-  `MCP_SEARCH_CONSOLE_ENABLED`, `MCP_RAILWAY_ENABLED`, `1`/`0`)
-  overrides the default on/off state. Unset, Context7 and Sequential
-  Thinking default on; GitHub, Supabase, Stripe, Sentry, Search
+  `MCP_SEARCH_CONSOLE_ENABLED`, `MCP_RAILWAY_ENABLED`,
+  `MCP_GEMINI_DOCS_ENABLED`, `1`/`0`)
+  overrides the default on/off state. Unset, Context7, Sequential
+  Thinking and Gemini Docs default on; GitHub, Supabase, Stripe, Sentry, Search
   Console and Railway default off (each defaults on when its token
   env var is set).
 
@@ -198,9 +207,10 @@ or the Docker image `ghcr.io/github/github-mcp-server`.
 Neither replacement fits this site today: the Docker image cannot
 run on Render (no Docker runtime in the web service), and the
 hosted remote needs Streamable-HTTP + PAT/OAuth plumbing the
-site does not have (the client is stdio-only by design, and the
-remote's OAuth flow works only for hosts with a registered GitHub
-App). Replacing it is a separate, larger change (new transport,
+site does not have (the client's one http transport is keyless +
+read-only by construction — it cannot carry a PAT/OAuth credential,
+by design — and the remote's OAuth flow works only for hosts with
+a registered GitHub App). Replacing it is a separate, larger change (new transport,
 new auth flow, new token storage) — not a drop-in version bump.
 The risk is contained by the controls already in place: the
 version is pinned, the server is owner-only behind the pairing
@@ -229,9 +239,10 @@ cannot run on this site and was **not added**:
 
 - The official server is HTTP-only — the remote
   `https://mcp.figma.com/mcp` and the desktop server at
-  `http://127.0.0.1:3845/mcp` inside the Figma Desktop app. The site
-  client is stdio-only by design (`node <entry>`), so neither
-  endpoint is reachable from it.
+  `http://127.0.0.1:3845/mcp` inside the Figma Desktop app. The
+  site's http transport admits only keyless read-only public https
+  endpoints (the gemini-docs exception above), so neither Figma
+  endpoint — token-authenticated / loopback desktop — qualifies.
 - Figma publishes no MCP npm package, and the desktop server needs
   a paid Dev/Full seat.
 
@@ -247,8 +258,9 @@ Revisit if the user wants it.
 `@stripe/mcp@0.3.4` is **deprecated — "No longer maintained; no
 further updates, including security fixes"** (the npm deprecation
 notice). It is the final version. The hosted replacement
-(`https://mcp.stripe.com`, Streamable HTTP) needs transport + auth
-plumbing the stdio-only client does not have, so the pinned package
+(`https://mcp.stripe.com`, Streamable HTTP) needs credentialed-http
+plumbing the client deliberately does not have (its http transport
+is keyless read-only only), so the pinned package
 stays for now, contained by the same controls as the rest: owner-only
 behind the pairing gate, read-only by default, restricted key
 (`rk_…`) recommended, no `--api-key` argv (the key travels in env

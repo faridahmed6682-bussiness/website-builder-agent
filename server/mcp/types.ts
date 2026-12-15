@@ -3,14 +3,15 @@
 // The def type below is the contract every server def module
 // (server/mcp/servers/<id>.ts) must satisfy. Sibling slices own the
 // per-server def files; this file owns the shape. Keep it simple:
-// an allow-listed stdio server, fixed command/args (never
-// user-supplied), credentials by field name only (values live in the
-// per-user Firestore config, encrypted — see server/mcp/config.ts).
+// an allow-listed server — stdio with fixed command/args, or the one
+// audited keyless read-only http endpoint (never user-supplied either
+// way), credentials by field name only (values live in the per-user
+// Firestore config, encrypted — see server/mcp/config.ts).
 
 /** The only MCP servers the agent may ever start. A server id outside
  * this list is refused everywhere — there is no path from a client
  * request to a spawned command. */
-export type McpServerId = 'github' | 'supabase' | 'context7' | 'sequential-thinking' | 'stripe' | 'sentry' | 'search-console' | 'railway';
+export type McpServerId = 'github' | 'supabase' | 'context7' | 'sequential-thinking' | 'stripe' | 'sentry' | 'search-console' | 'railway' | 'gemini-docs';
 
 /** B06-M1: a TRANSIENT credential-resolution failure (Firestore/network
  * blip) as opposed to malformed/disabled/undecryptable config. Hooks
@@ -69,30 +70,68 @@ export interface McpSpawnCredentials {
   args: string[];
 }
 
-/** Allow-listed definition for one MCP server. The command is always
- * `node` and the entry point is resolved from node_modules at runtime
- * (see resolveServerEntry) — never `npx`, never a runtime download:
- * servers are bundled dependencies installed at build time. `args`
- * are fixed at def time; no user or model input ever reaches them —
- * with one exception: the Supabase `--project-ref` is config-derived
- * (from the stored per-user MCP config / server env) and is strictly
- * validated against /^[a-z0-9][a-z0-9-]{0,63}$/ before it is passed
- * (see server/mcp/servers/supabase.ts).
+/** Allow-listed definition for one MCP server. Two transports:
+ * - stdio (eight servers): the command is always `node` and the entry
+ *   point is resolved from node_modules at runtime (see
+ *   resolveServerEntry) — never `npx`, never a runtime download:
+ *   servers are bundled dependencies installed at build time. `args`
+ *   are fixed at def time; no user or model input ever reaches them —
+ *   with one exception: the Supabase `--project-ref` is config-derived
+ *   (from the stored per-user MCP config / server env) and is strictly
+ *   validated against /^[a-z0-9][a-z0-9-]{0,63}$/ before it is passed
+ *   (see server/mcp/servers/supabase.ts).
+ * - http (one server, gemini-docs): a fixed public https Streamable
+ *   HTTP endpoint baked into the def module — never user/model/config
+ *   supplied. The earlier blanket "no HTTP transport" rule (H4: the
+ *   only hosted option then was GitHub's OAuth remote server) is
+ *   narrowed, not dropped: an http def is admitted ONLY when it is
+ *   read-only, keyless (requiresAuth 'none', no env specs), and
+ *   any-signed-in-user — client.ts re-checks all of that at start
+ *   time and refuses anything else, so no credential can ever ride
+ *   an http transport and no write tool can hide behind one (the
+ *   known-tool allowlist in knownTools.ts still gates every call).
+ *   Adding another http def needs the same audit this one got.
  *
- * Credential sourcing: a def EITHER declares `env` specs (resolved
- * generically from the per-user MCP config doc / process env — see
- * server/mcp/config.ts) OR a `resolveCredentials` hook (the def
- * module resolves them itself, e.g. GitHub from the stored OAuth
- * token, Supabase from its own config reader). A hook, when present,
- * wins; its null means "not configured for this user". */
-export interface McpServerDef {
+ * Credential sourcing (stdio): a def EITHER declares `env` specs
+ * (resolved generically from the per-user MCP config doc / process
+ * env — see server/mcp/config.ts) OR a `resolveCredentials` hook
+ * (the def module resolves them itself, e.g. GitHub from the stored
+ * OAuth token, Supabase from its own config reader). A hook, when
+ * present, wins; its null means "not configured for this user".
+ * Http defs carry neither (the worker's per-RPC credential clone is
+ * the one exception — it must resolve to empty env/args or the
+ * start is refused; see client.ts). */
+interface McpServerDefBase {
   id: McpServerId;
   name: string;
   description: string;
-  /** All eight servers are stdio. There is no HTTP transport:
-   * the only hosted-MCP option (GitHub's remote server) needs OAuth
-   * the site cannot do, and the Docker image cannot run on Render —
-   * see docs/MCP.md (H4). No http def may be added without an audit. */
+  /** Env vars the server needs, resolved from per-user config/env.
+   * Always empty/absent on http defs (keyless by construction). */
+  env?: McpEnvSpec[];
+  /** True when the server only reads (context7, sequential-thinking,
+   * gemini-docs). Read-only servers are available to any signed-in
+   * user. */
+  readOnly: boolean;
+  requiresAuth: McpRequiresAuth;
+  /** Default when neither per-user config nor MCP_<SERVER>_ENABLED env
+   * says otherwise. */
+  defaultEnabled: boolean;
+  /** True for owner-only servers (github, supabase, stripe, sentry,
+   * search-console, railway): owner/admin only, enforced at
+   * registration AND at call time. Context7, Sequential Thinking and
+   * Gemini Docs are the read-only, any-signed-in-user servers. */
+  ownerOnly: boolean;
+  /** Per-call timeout in ms (default MCP_DEFAULT_CALL_TIMEOUT_MS). */
+  callTimeoutMs?: number;
+  /** Start (spawn/connect + initialize) timeout in ms (default
+   * MCP_DEFAULT_START_TIMEOUT_MS). */
+  startTimeoutMs?: number;
+  /** Per-server credential sourcing (github OAuth, supabase config).
+   * Takes precedence over `env` when present. */
+  resolveCredentials?: (ctx: McpCredentialContext) => Promise<McpSpawnCredentials | null>;
+}
+
+export interface McpStdioServerDef extends McpServerDefBase {
   transport: 'stdio';
   /** Fixed spawn command — always 'node'. */
   command: 'node';
@@ -102,28 +141,21 @@ export interface McpServerDef {
   entry: string;
   /** Fixed extra args (e.g. a --read-only flag). Never user-supplied. */
   args?: string[];
-  /** Env vars the server needs, resolved from per-user config/env. */
-  env?: McpEnvSpec[];
-  /** True when the server only reads (context7, sequential-thinking).
-   * Read-only servers are available to any signed-in user. */
-  readOnly: boolean;
-  requiresAuth: McpRequiresAuth;
-  /** Default when neither per-user config nor MCP_<SERVER>_ENABLED env
-   * says otherwise. */
-  defaultEnabled: boolean;
-  /** True for owner-only servers (github, supabase, stripe, sentry,
-   * search-console, railway): owner/admin only, enforced at
-   * registration AND at call time. Context7 and Sequential Thinking
-   * are the two read-only, any-signed-in-user servers. */
-  ownerOnly: boolean;
-  /** Per-call timeout in ms (default MCP_DEFAULT_CALL_TIMEOUT_MS). */
-  callTimeoutMs?: number;
-  /** Start (spawn + initialize) timeout in ms (default MCP_DEFAULT_START_TIMEOUT_MS). */
-  startTimeoutMs?: number;
-  /** Per-server credential sourcing (github OAuth, supabase config).
-   * Takes precedence over `env` when present. */
-  resolveCredentials?: (ctx: McpCredentialContext) => Promise<McpSpawnCredentials | null>;
 }
+
+export interface McpHttpServerDef extends McpServerDefBase {
+  transport: 'http';
+  /** Fixed public https endpoint, baked into the def module. Never
+   * user/model/config supplied; client.ts refuses non-https URLs,
+   * URLs with embedded credentials, and any http def that is not
+   * read-only + keyless + non-owner-only. */
+  url: string;
+  readOnly: true;
+  requiresAuth: 'none';
+  ownerOnly: false;
+}
+
+export type McpServerDef = McpStdioServerDef | McpHttpServerDef;
 
 /** Default per-call timeout: an MCP tool call that runs longer than
  * this is reported as a timeout error and the turn continues. */

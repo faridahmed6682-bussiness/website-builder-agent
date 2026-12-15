@@ -295,7 +295,7 @@ check('C24-H1/H2/M5/M6/M8 CI artifacts, shards, clean-tree smoke, SHA pins, aggr
   assert.ok(ci.includes('--shard=${{ matrix.shard }}/6'));
   assert.ok(ci.includes('rm -rf dist dist-server'), 'per-role builds in clean trees');
   assert.ok(ci.includes('curl -fsS --max-time 5'), 'boot curls bounded');
-  assert.ok(ci.includes('test "$dst_count" = "629"'), 'skills copy count pinned');
+  assert.ok(ci.includes('test "$dst_count" = "633"'), 'skills copy count pinned');
   assert.ok(!/@v4\b/.test(ci), 'actions SHA-pinned, no mutable tags');
   assert.ok(ci.includes('ci-ok:') && ci.includes('needs: [lint-build, test]'), 'aggregator job');
   // Owner order: exact failing lines in the job summary — gating

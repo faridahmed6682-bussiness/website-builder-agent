@@ -117,6 +117,7 @@ const STUB_TOOLS: Record<string, Array<{ name: string; description: string }>> =
     { name: 'onboarding_status_update', description: 'Update onboarding status.' },
     { name: 'submit_feedback_to_sentry_team', description: 'Submit feedback.' },
   ],
+  'gemini-docs': [{ name: 'gemini_search_docs', description: 'Search Gemini docs.' }],
   railway: [
     { name: 'list_services', description: 'List Railway services.' },
     { name: 'create_service', description: 'Create a Railway service.' },
@@ -168,7 +169,7 @@ function stubManager(): McpClientManager {
 
 await check('boot: no MCP work at import/construct — all servers down', () => {
   const snap = getMcpManager().statusSnapshot('owner-uid-1');
-  assert.strictEqual(snap.length, 8);
+  assert.strictEqual(snap.length, 9);
   for (const s of snap) {
     assert.strictEqual(s.status, 'down', `${s.serverId} must start down`);
     assert.strictEqual(s.toolCount, 0);
@@ -179,13 +180,19 @@ await check('boot: no MCP work at import/construct — all servers down', () => 
 // 1. Namespacing + schema validation (pure functions).
 // ---------------------------------------------------------------------------
 
-await check('entry points: all eight def entries resolve from node_modules', () => {
+await check('entry points: all eight stdio def entries resolve; http def has none', () => {
   for (const def of listServerDefs()) {
     const entry = resolveServerEntry(def);
+    if (def.transport === 'http') {
+      assert.strictEqual(entry, null, `${def.id} is http — no local entry point`);
+      continue;
+    }
     assert.ok(entry, `${def.id} entry must resolve`);
     assert.ok(entry.endsWith(def.entry), entry ?? '');
   }
-  assert.strictEqual(resolveServerEntry({ ...getServerDef('github')!, packageName: '@modelcontextprotocol/no-such-package' }), null);
+  const github = getServerDef('github');
+  assert.ok(github && github.transport === 'stdio');
+  assert.strictEqual(resolveServerEntry({ ...github, packageName: '@modelcontextprotocol/no-such-package' }), null);
 });
 
 await check('namespacing: mcp_<server>_<tool> with sanitized parts', () => {
@@ -224,9 +231,9 @@ await check('owner scoping (pure): signed-out none, non-owner read-only, owner a
   assert.deepStrictEqual(visibleServerDefsForTurn(defs, { signedIn: false, isOwner: false }), []);
   assert.deepStrictEqual(
     visibleServerDefsForTurn(defs, { signedIn: true, isOwner: false }).map((d) => d.id).sort(),
-    ['context7', 'sequential-thinking'],
+    ['context7', 'gemini-docs', 'sequential-thinking'],
   );
-  assert.strictEqual(visibleServerDefsForTurn(defs, { signedIn: true, isOwner: true }).length, 8);
+  assert.strictEqual(visibleServerDefsForTurn(defs, { signedIn: true, isOwner: true }).length, 9);
 });
 
 // ---------------------------------------------------------------------------
@@ -265,7 +272,7 @@ try {
   await check('stub: non-owner gets read-only servers only', async () => {
     const tools = await getMcpTools(USER_CTX, { ...userDeps, manager: stub });
     const names = tools.map((t) => t.name).sort();
-    assert.deepStrictEqual(names, ['mcp_context7_resolve_library_id', 'mcp_sequential_thinking_sequentialthinking']);
+    assert.deepStrictEqual(names, ['mcp_context7_resolve_library_id', 'mcp_gemini_docs_gemini_search_docs', 'mcp_sequential_thinking_sequentialthinking']);
   });
 
   await check('stub: owner gets all enabled servers', async () => {
@@ -273,6 +280,7 @@ try {
     const names = tools.map((t) => t.name).sort();
     assert.deepStrictEqual(names, [
       'mcp_context7_resolve_library_id',
+      'mcp_gemini_docs_gemini_search_docs',
       'mcp_github_create_issue',
       'mcp_railway_create_service',
       'mcp_railway_deploy',
@@ -817,10 +825,10 @@ await check('R2-P3-M1: relevance gating — unrelated turn reads/spawns/declares
   // Continuation and no-message turns keep all servers (fail-open).
   listed = [];
   await getMcpTools({ ...OWNER_CTX, userMessage: 'do it' }, deps);
-  assert.strictEqual(listed.length, 8, 'short follow-up keeps all servers');
+  assert.strictEqual(listed.length, 9, 'short follow-up keeps all servers');
   listed = [];
   await getMcpTools(OWNER_CTX, deps);
-  assert.strictEqual(listed.length, 8, 'no threaded message keeps all servers');
+  assert.strictEqual(listed.length, 9, 'no threaded message keeps all servers');
   assert.deepStrictEqual(relevantMcpServerIds('how is the weather today in Dhaka'), []);
   assert.strictEqual(relevantMcpServerIds('close the second one'), null);
   assert.ok(relevantMcpServerIds('database table গুলো দেখাও')?.includes('supabase'));
@@ -1080,7 +1088,7 @@ const mixed = new McpClientManager({
       // Dead server: exits immediately, before any MCP handshake.
       return new StdioClientTransport({ command: 'node', args: [deadScript], env, stderr: 'pipe' });
     }
-    return new StdioClientTransport({ command: 'node', args: [entry, ...(def.args ?? []), ...extraArgs], env, stderr: 'pipe' });
+    return new StdioClientTransport({ command: 'node', args: [entry, ...(def.transport === 'stdio' ? def.args ?? [] : []), ...extraArgs], env, stderr: 'pipe' });
   },
 });
 try {

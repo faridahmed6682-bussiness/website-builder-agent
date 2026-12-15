@@ -69,7 +69,7 @@ import { McpConfigTransientError, isMcpConfigTransientError } from './types.ts';
 // must hold. (The one exception is the *route* layer, which reads
 // the env default only to *display* the toggle state for a verified
 // signed-in uid — never for a null uid.)
-export type McpServerId = 'github' | 'supabase' | 'context7' | 'sequential-thinking' | 'stripe' | 'sentry' | 'search-console' | 'railway';
+export type McpServerId = 'github' | 'supabase' | 'context7' | 'sequential-thinking' | 'stripe' | 'sentry' | 'search-console' | 'railway' | 'gemini-docs';
 
 /** UI-facing server catalog entry. Named McpServerUiDef (not
  * McpServerDef) on purpose: the spawn def is server/mcp/types.ts
@@ -150,6 +150,13 @@ export const MCP_SERVERS: readonly McpServerUiDef[] = [
     ],
   },
   {
+    id: 'gemini-docs',
+    name: 'Gemini API Docs',
+    description: 'Official Gemini API documentation search — no sign-in needed.',
+    ownerOnly: false,
+    credentialFields: [],
+  },
+  {
     id: 'railway',
     name: 'Railway',
     description: 'Deploy and manage Railway projects, services and variables. Destructive actions need your explicit ask.',
@@ -162,7 +169,8 @@ export const MCP_SERVERS: readonly McpServerUiDef[] = [
 
 export function isMcpServerId(value: unknown): value is McpServerId {
   return value === 'github' || value === 'supabase' || value === 'context7' || value === 'sequential-thinking'
-    || value === 'stripe' || value === 'sentry' || value === 'search-console' || value === 'railway';
+    || value === 'stripe' || value === 'sentry' || value === 'search-console' || value === 'railway'
+    || value === 'gemini-docs';
 }
 
 function mcpServerDef(id: McpServerId): McpServerUiDef {
@@ -198,6 +206,7 @@ export function mcpEnvDefaultEnabled(id: McpServerId): boolean {
   const flag = envFlag(envEnabledName(id));
   if (flag !== null) return flag;
   if (id === 'context7') return true;
+  if (id === 'gemini-docs') return true;
   if (id === 'sequential-thinking') return sequentialThinkingDefaultEnabled();
   if (id === 'supabase') return Boolean((process.env.SUPABASE_ACCESS_TOKEN || '').trim());
   if (id === 'stripe') return Boolean((process.env.STRIPE_SECRET_KEY || '').trim());
@@ -861,7 +870,7 @@ export function registerMcpConfigRoutes(app: Express): void {
         if (!isRecord(body)) return res.status(400).json({ error: 'Expected a JSON object.' });
         const serverId = body.serverId;
         if (!isMcpServerId(serverId)) {
-          return res.status(400).json({ error: 'serverId must be one of: github, supabase, context7, sequential-thinking, stripe, sentry, search-console, railway.' });
+          return res.status(400).json({ error: 'serverId must be one of: github, supabase, context7, sequential-thinking, stripe, sentry, search-console, railway, gemini-docs.' });
         }
         const def = mcpServerDef(serverId);
         if (body.enabled !== undefined && typeof body.enabled !== 'boolean') {

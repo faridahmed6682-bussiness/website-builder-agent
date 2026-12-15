@@ -1,5 +1,6 @@
-// MCP server registry — the allow-list. Only the eight servers below
-// may ever be started; there is no path from a client request, a model
+// MCP server registry — the allow-list. Only the nine servers below
+// may ever be started (eight stdio + the keyless read-only http
+// gemini-docs); there is no path from a client request, a model
 // argument, or a config value to a spawned command.
 //
 // Def ownership: each server def module in server/mcp/servers/<id>.ts
@@ -53,6 +54,7 @@ import {
 } from './servers/railway.ts';
 import { context7Def } from './servers/context7.ts';
 import { sequentialThinkingDef } from './servers/sequential-thinking.ts';
+import { geminiDocsDef } from './servers/gemini-docs.ts';
 
 /** Every MCP server id the agent knows. Order is the registration
  * order for tool listing. */
@@ -65,6 +67,7 @@ export const KNOWN_SERVER_IDS: readonly McpServerId[] = [
   'sentry',
   'search-console',
   'railway',
+  'gemini-docs',
 ];
 
 /** GitHub: the canonical def from slice B, plus the per-user token
@@ -183,6 +186,7 @@ const DEFS: Record<McpServerId, McpServerDef> = {
   sentry: sentryDef,
   'search-console': searchConsoleDef,
   railway: railwayDef,
+  'gemini-docs': geminiDocsDef,
 };
 
 export function isKnownServerId(value: unknown): value is McpServerId {

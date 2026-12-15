@@ -19,6 +19,8 @@ export {
   MCP_MAX_DECLARATIONS_PER_TURN,
   type McpServerId,
   type McpServerDef,
+  type McpStdioServerDef,
+  type McpHttpServerDef,
   type McpSpawnCredentials,
   type McpServerStatus,
   type McpListedTool,

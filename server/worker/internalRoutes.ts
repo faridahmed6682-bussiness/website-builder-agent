@@ -103,6 +103,7 @@ export const MCP_SERVER_IDS = [
   'sentry',
   'search-console',
   'railway',
+  'gemini-docs',
 ] as const;
 type WorkerMcpServerId = (typeof MCP_SERVER_IDS)[number];
 
