@@ -546,6 +546,7 @@ export function apiGuardFamily(url: string, method: string): ApiGuardFamily {
     || url === '/api/tools/detect-secrets' || url === '/api/models/refresh'
     || url.startsWith('/api/firebase/') || url.startsWith('/api/mcp/config')
     || url.startsWith('/api/mcp/tools/')
+    || url === '/api/verify/build'
     || url === '/api/tools/restart-server' || url === '/api/tools/set-env-variable'
     || url === '/api/tools/execute-sql-query' || url === '/api/tools/manage-task'
     || url.startsWith('/api/cloud/sessions')

@@ -88,6 +88,7 @@ import { registerHandoffRoutes } from './server/agent/handoffRoutes.ts';
 import { registerFcmPushRoutes } from './server/agent/fcmPush.ts';
 import { registerMcpConfigRoutes } from './server/mcp/configRoutes.ts';
 import { registerMcpBridgeRoutes } from './server/mcp/bridgeRoutes.ts';
+import { registerAppVerifyRoutes } from './server/worker/appVerifyRoutes.ts';
 import { getMcpManager, getMcpStatusMode, getMcpStatusSnapshot } from './server/mcp/index.ts';
 import { createVersion, listVersions, restoreVersion } from './server/agent/versions.ts';
 import { readLessons, flushLessonsWrites } from './server/agent/lessons.ts';
@@ -1488,6 +1489,9 @@ export async function startServer() {
   // parser that can actually carry it (the 2 MB global rejected
   // legitimate restores first).
   app.post('/api/projects/:id/restore-files', largeBodyGuard, express.json({ limit: '5mb' }));
+  // App build-verify bridge: project files as base64 (route caps
+  // decoded bytes at 6 MiB; base64 + JSON overhead needs ~9 MB).
+  app.post('/api/verify/build', largeBodyGuard, express.json({ limit: '10mb' }));
   // Free completions: the validator's byte caps (messages 1.8 MB +
   // tools 512 KB + bounded overhead) exceed the 2 MB global parser,
   // which rejected validator-legal bodies before the route ran.
@@ -9036,6 +9040,7 @@ service cloud.firestore {
   registerFcmPushRoutes(app);
   registerMcpConfigRoutes(app);
   registerMcpBridgeRoutes(app);
+  registerAppVerifyRoutes(app);
 
   app.get('/api/chats', toAsyncHandler(async (req, res) => { res.json({ chats: await listChats(ownerKeyForPairing(resolvePairingId(req))) }); }));
   app.get('/api/chats/:id', toAsyncHandler(async (req, res) => {
