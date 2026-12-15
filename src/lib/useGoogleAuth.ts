@@ -175,7 +175,7 @@ export function hasSignedOutIntent(storage?: IntentStorage): boolean {
  * so another tab's explicit sign-in never lifted this tab's intent.
  * Re-verify on focus/storage events: write the mirror back and read
  * it; only a verified round-trip clears the broken flag. */
-export function reverifyIntentStorage(storage?: IntentStorage): void {
+function reverifyIntentStorage(storage?: IntentStorage): void {
   if (!intentStorageBroken) return;
   try {
     const store = intentStorage(storage);
@@ -254,7 +254,7 @@ export function withAuthTimeout<T>(promise: Promise<T>, timeoutMs: number, fallb
  * never sign out the account that replaced the rejected one.
  * 'timeout' is distinct from success so callers can surface a
  * partial sign-out instead of claiming completion. */
-export async function signOutFirebaseIfUid(
+async function signOutFirebaseIfUid(
   uid: string | null | undefined,
 ): Promise<'done' | 'timeout' | 'skipped' | 'error'> {
   try {

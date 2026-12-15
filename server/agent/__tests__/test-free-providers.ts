@@ -107,7 +107,7 @@ await check('registry valid: 24 lanes, spec fields, env names exact', () => {
   }
   assert.equal(fp.freeProviderById('tokenharbor')?.terms.trainOnPrompts, true);
   // Chat-fenced lanes carry no native coding model.
-  for (const id of ['nara', 'longcat', 'nscale', 'publicai', 'bytez', 'morph']) {
+  for (const id of ['nara', 'sealion', 'longcat', 'nscale', 'publicai', 'bytez', 'morph']) {
     assert.ok(fp.FREE_FALLBACK_PROVIDER_IDS.has(id), id);
     assert.ok(!(fp.freeProviderById(id)?.models ?? [])
       .some((m) => m.task === 'coding' && m.toolCalling === 'native'), id);

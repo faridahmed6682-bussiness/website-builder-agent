@@ -17,7 +17,6 @@
 //   ('/a/src-backup' vs '/a/src') is outside. Symlink-aware checks
 //   stay in pathSafety.ts (canonicalInside).
 import path from 'node:path';
-import { scrubKeyMaterial } from './keyScrub.ts';
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
@@ -43,12 +42,6 @@ export function errorMessage(err: unknown, fallback = 'Unknown error'): string {
   if (err instanceof Error) return err.message;
   if (typeof err === 'string' && err) return err;
   return fallback;
-}
-
-// Route-boundary error text: identical semantics to the five former
-// route-file copies (scrubbed, 'Request failed.' fallback).
-export function scrubbedErrorMessage(err: unknown): string {
-  return scrubKeyMaterial(err instanceof Error && err.message ? err.message : 'Request failed.');
 }
 
 export function sleep(ms: number): Promise<void> {

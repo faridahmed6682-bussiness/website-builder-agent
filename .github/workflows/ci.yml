@@ -18,13 +18,22 @@
 # EBADENGINE on Node 22). scripts/check-node-engines.mjs guards it.
 # Actions are SHA-pinned (C24-M6; v4 tag SHAs verified via
 # git ls-remote 2026-12-14; Dependabot updates the pins weekly).
+# Job summary (owner order 2026-12-14): every gating step runs via
+# scripts/ci-run.sh, which on failure writes the exact failing
+# output lines to $GITHUB_STEP_SUMMARY (test shards write their
+# structured per-file detail from scripts/run-all-tests.mts), so
+# the fix can be made by reading the summary alone.
 # Advisory deferrals WITH EXPIRY (C15-L8): npm audit + eslint stay
 # non-gating until 2027-01-14 (tar/glob transitive advisories under
 # @railway/cli / workbox; eslint strictTypeChecked backlog) — after
 # that date either gate them or re-date here with a reason. knip and
 # knip:prod DO gate, on --max-issues ratchet baselines in package.json
-# (measured 2026-12-14; lower the baseline when issues are fixed,
-# never raise it without naming the new issues in the commit).
+# (re-measured 2026-12-15: knip 436 after unexporting/deleting 21
+# internal-only exports added since 2026-12-14; knip:prod 1636 —
+# the +42 over the 2026-12-14 baseline is test-only seams from
+# pass4/pass5/free-chat, named in the re-baseline commit. Lower
+# the baseline when issues are fixed; never raise it without
+# naming the new issues in the commit).
 name: CI
 
 on:
@@ -51,12 +60,24 @@ jobs:
           cache: npm
       # C25-H1: fail with the offending package named if a bump
       # raised an engines floor past the pinned Node.
-      - run: node scripts/check-node-engines.mjs
-      - run: npm ci
+      - name: Check Node engines pin
+        run: |
+          bash scripts/ci-run.sh "Check Node engines pin" <<'EOS'
+          node scripts/check-node-engines.mjs
+          EOS
+      - name: npm ci
+        run: |
+          bash scripts/ci-run.sh "npm ci" <<'EOS'
+          npm ci
+          EOS
       # C25-L2: install-script products must actually work after a
       # fresh install (esbuild binary validation, railway binary
       # fetch) — the ignore-scripts deferral's verification half.
-      - run: ./node_modules/.bin/esbuild --version && ./node_modules/.bin/railway --version
+      - name: esbuild + railway binaries work
+        run: |
+          bash scripts/ci-run.sh "esbuild + railway binaries work" <<'EOS'
+          ./node_modules/.bin/esbuild --version && ./node_modules/.bin/railway --version
+          EOS
       # Surface known-vulnerable tree on every run. Not yet a gate
       # (expiry in header): deprecated transitive tar/glob advisories
       # must be triaged/overridden first, or CI is red for a known
@@ -66,13 +87,18 @@ jobs:
       # Full typecheck incl. tests/scripts; the per-role builds below
       # typecheck production sources only (tsconfig.build.json), so
       # the two are no longer the same check twice.
-      - run: npm run lint
+      - name: Typecheck (lint)
+        run: |
+          bash scripts/ci-run.sh "Typecheck (lint)" <<'EOS'
+          npm run lint
+          EOS
       # B15-L3/C24-M5: exercise the EXACT Render build commands, each
       # role in a CLEAN tree — building both into one tree let the
       # api boot see worker bundles (and vice versa) that Render
       # never produces, masking per-role gaps.
       - name: Build api (Render build:api) + precache/skills proof
         run: |
+          bash scripts/ci-run.sh "Build api (Render build:api) + precache/skills proof" <<'EOS'
           set -eu
           npm run build:api
           # C15-M1: offline shell closure must be precached.
@@ -91,8 +117,10 @@ jobs:
           # Api build must not produce worker bundles.
           test ! -e dist-server/worker.js
           test ! -e dist-server/worker-app.js
+          EOS
       - name: Boot smoke (api bundle, clean tree)
         run: |
+          bash scripts/ci-run.sh "Boot smoke (api bundle, clean tree)" <<'EOS'
           set -u
           PORT=3101 NODE_ENV=production SERVICE_ROLE=api node --max-old-space-size=256 --max-semi-space-size=8 dist-server/server.js > /tmp/api-boot.log 2>&1 &
           API_PID=$!
@@ -109,8 +137,10 @@ jobs:
           curl -fsS --max-time 5 http://127.0.0.1:3101/ | grep -q 'id="root"'
           curl -fsS --max-time 5 http://127.0.0.1:3101/api/skills > /dev/null
           echo "api boot smoke ok"
+          EOS
       - name: Build worker (Render build:worker, clean tree)
         run: |
+          bash scripts/ci-run.sh "Build worker (Render build:worker, clean tree)" <<'EOS'
           set -eu
           rm -rf dist dist-server
           npm run build:worker
@@ -121,8 +151,10 @@ jobs:
           test ! -e dist-server/server.js
           test -e dist-server/worker.js
           test -e dist-server/worker-app.js
+          EOS
       - name: Boot smoke (worker bundle, clean tree)
         run: |
+          bash scripts/ci-run.sh "Boot smoke (worker bundle, clean tree)" <<'EOS'
           set -u
           PORT=3102 NODE_ENV=production SERVICE_ROLE=worker node --max-old-space-size=256 --max-semi-space-size=8 dist-server/worker.js > /tmp/worker-boot.log 2>&1 &
           WORKER_PID=$!
@@ -136,10 +168,19 @@ jobs:
             echo "worker boot smoke FAILED"; tail -50 /tmp/worker-boot.log; exit 1
           fi
           echo "worker boot smoke ok"
+          EOS
       # C24-M6/C30-M1: knip gates on ratchet baselines (package.json
       # --max-issues); a NEW unused file/export/type reddens CI.
-      - run: npm run knip
-      - run: npm run knip:prod
+      - name: knip (dead-code ratchet)
+        run: |
+          bash scripts/ci-run.sh "knip (dead-code ratchet)" <<'EOS'
+          npm run knip
+          EOS
+      - name: knip:prod (dead-code ratchet)
+        run: |
+          bash scripts/ci-run.sh "knip:prod (dead-code ratchet)" <<'EOS'
+          npm run knip:prod
+          EOS
       # eslint: non-gating until the header expiry; step timeout so
       # an OOM/hang is visible instead of eating the job budget.
       - run: npm run lint:eslint
@@ -161,9 +202,21 @@ jobs:
         with:
           node-version: '24.22.1'
           cache: npm
-      - run: node scripts/check-node-engines.mjs
-      - run: npm ci
-      - run: npm test -- --shard=${{ matrix.shard }}/6
+      - name: Check Node engines pin
+        run: |
+          bash scripts/ci-run.sh "Check Node engines pin" <<'EOS'
+          node scripts/check-node-engines.mjs
+          EOS
+      - name: npm ci
+        run: |
+          bash scripts/ci-run.sh "npm ci" <<'EOS'
+          npm ci
+          EOS
+      - name: Test shard ${{ matrix.shard }}/6
+        run: |
+          bash scripts/ci-run.sh "Test shard ${{ matrix.shard }}/6" <<'EOS'
+          npm test -- --shard=${{ matrix.shard }}/6
+          EOS
       # C24-H1: !cancelled() (not failure()) — a job hitting the
       # timeout ends CANCELLED, which is exactly when the per-file
       # logs (streamed, incl. the hung file's partial output and
@@ -189,5 +242,10 @@ jobs:
         run: |
           echo "lint-build: ${{ needs.lint-build.result }}"
           echo "test: ${{ needs.test.result }}"
+          {
+            echo "## CI aggregator"
+            echo "- lint-build: ${{ needs.lint-build.result }}"
+            echo "- test (6 shards): ${{ needs.test.result }}"
+          } >> "$GITHUB_STEP_SUMMARY"
           test "${{ needs.lint-build.result }}" = "success"
           test "${{ needs.test.result }}" = "success"

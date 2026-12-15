@@ -735,7 +735,7 @@ export function isDownloadNotFoundError(err: unknown): boolean {
  * only right after a navigation verb, so a version number like
  * 10.0.0.5 in prose is not treated as a target). Ordinary prose with
  * no URL yields nothing. */
-export const MAX_TASK_NAVIGATION_TARGETS = 20;
+const MAX_TASK_NAVIGATION_TARGETS = 20;
 
 /** Pass3 C07-H2: full extraction result — runBrowseTask fails closed
  * when ordinary targets exceed the DNS-check cap instead of
@@ -4032,7 +4032,7 @@ export function getCookieStoreOwner(store: CookieStoreKind): string | null {
  * was dead code that promised route behaviour the routes never
  * offered; 'legacy' now matches only a store recorded as owned by
  * 'legacy', like any other owner key. */
-export function getCookieStoreClaimedAt(store: CookieStoreKind): number | null {
+function getCookieStoreClaimedAt(store: CookieStoreKind): number | null {
   try {
     return loadCookieStoreClaims()[store]?.claimedAt ?? null;
   } catch {
@@ -4388,15 +4388,9 @@ let retryingPendingCookieStoreMirrors = false;
 // becomes an expired divergence marker (re-import required), exactly
 // like a payload that aged out in memory.
 let pendingMirrorsLoaded = false;
-let pendingMirrorsFileOverride: string | null = null;
 let pendingMirrorRetryTimer: ReturnType<typeof setInterval> | null = null;
-export function setPendingCookieStoreMirrorsFileForTests(filePath: string | null): void {
-  pendingMirrorsFileOverride = filePath;
-  pendingMirrorsLoaded = false;
-}
 function pendingMirrorsFilePath(): string {
-  return pendingMirrorsFileOverride
-    || path.join(path.resolve(process.cwd(), 'data'), 'cookie-store-mirrors.json');
+  return path.join(path.resolve(process.cwd(), 'data'), 'cookie-store-mirrors.json');
 }
 function savePendingCookieStoreMirrors(): void {
   try {
@@ -4443,14 +4437,6 @@ function updatePendingMirrorRetryTimer(): void {
     pendingMirrorRetryTimer = null;
   }
 }
-/** Test-only: drop in-memory pending mirrors and reload from disk
- * (simulated restart). */
-export function reloadPendingCookieStoreMirrorsForTests(): void {
-  pendingCookieStoreMirrors.clear();
-  pendingMirrorsLoaded = false;
-  ensurePendingCookieStoreMirrorsLoaded();
-}
-
 /** R5 M-1: one sequence for every cookie-store mirror write and
  * pending entry. A write stamps its seq when its mirror fetch
  * STARTS, so any entry recorded while that fetch is in flight gets

@@ -14,7 +14,7 @@
 // Key values are never read here — only provider + masked hint.
 import { isRecord } from './guards.ts';
 
-export type BulkKeyStatus = 'added' | 'exists' | 'failed' | 'unrecognized';
+type BulkKeyStatus = 'added' | 'exists' | 'failed' | 'unrecognized';
 
 export interface BulkKeyResultRow {
   provider: string;

@@ -48,4 +48,3 @@ export async function markSessionTombstoned(sessionId: string): Promise<boolean>
   }
   try { await persist(); return true; } catch { return false; }
 }
-export function resetSessionTombstonesForTests(): void { cache = new Map(); }

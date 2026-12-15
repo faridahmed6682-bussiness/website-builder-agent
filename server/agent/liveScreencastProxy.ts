@@ -81,7 +81,7 @@ const attachedServers = new WeakSet<http.Server>();
 /** Pass3 C07-M3: upgrade throttle + pending cap, mirroring voice. */
 const screencastUpgradeBuckets = new SlidingWindowBuckets(2000);
 let pendingScreencastUpgrades = 0;
-export const SCREENCAST_UPGRADE_MAX_PENDING = 20;
+const SCREENCAST_UPGRADE_MAX_PENDING = 20;
 const activeSockets = new Set<WebSocket>();
 /** R2 L-4: owner per proxied socket, so a pairing revoke can close
  * only that pairing's streams (activeSockets alone carries no owner). */

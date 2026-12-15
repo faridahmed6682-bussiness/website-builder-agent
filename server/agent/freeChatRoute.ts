@@ -29,6 +29,7 @@ import {
   type FreeChatCompletionInput,
   type FreeChatCompletionResult,
 } from './freeProviders.ts';
+import { isPlainRecord as isRecord } from './guards.ts';
 import { scrubKeyMaterial } from './keyScrub.ts';
 import type { FreeAdmission, FreeTurnIdentity } from './freeTierCaps.ts';
 
@@ -54,10 +55,6 @@ export interface FreeChatRouteDeps {
     input: FreeChatCompletionInput,
     opts: { signal?: AbortSignal },
   ) => Promise<FreeChatCompletionResult>;
-}
-
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
 function serializedSize(v: unknown): number {

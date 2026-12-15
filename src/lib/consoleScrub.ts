@@ -10,7 +10,7 @@ const KEY_SHAPE_RE = new RegExp([
   String.raw`eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`,
 ].join('|'), 'gi');
 
-export function scrubConsoleText(text: string): string {
+function scrubConsoleText(text: string): string {
   return (text || '').replace(KEY_SHAPE_RE, '[key-redacted]');
 }
 

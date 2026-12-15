@@ -230,7 +230,7 @@ export function stopSpeaking(): void {
  * lookahead is exactly one chunk, not all of them: if the user stops
  * mid-reply, at most one unplayed chunk's quota is already spent.
  */
-export const TTS_MAX_SPEAK_CHUNKS = 12;
+const TTS_MAX_SPEAK_CHUNKS = 12;
 
 export async function speakReply(text: string, opts: SpeakOptions = {}): Promise<void> {
   const spoken = sanitizeForSpeech(text);

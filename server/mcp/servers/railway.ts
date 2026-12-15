@@ -1051,7 +1051,7 @@ export function prefixRailwayToolName(rawName: string): string {
 // destructive gate). Key-shaped values stay scrubbed by
 // scrubKeyMaterial in tools.ts even when values were asked for.
 
-export const RAILWAY_VARIABLE_VALUE_TOOLS: readonly string[] = Object.freeze([
+const RAILWAY_VARIABLE_VALUE_TOOLS: readonly string[] = Object.freeze([
   'list_variables',
   'set_variables',
   'add_reference_variable',

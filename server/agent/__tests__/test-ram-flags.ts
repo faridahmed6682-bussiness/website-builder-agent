@@ -229,6 +229,9 @@ check('worker env is minimal (no Firebase / key-pool / GitHub)', () => {
   assert.deepStrictEqual([...worker.env.keys()].sort(), [
     'MALLOC_ARENA_MAX',
     'MALLOC_TRIM_THRESHOLD_',
+    // Pass4 C1 verify-sandbox kill switch (sync: false, no value —
+    // pinned in the next check); not a key/Firebase/GitHub var.
+    'NEXUS_VERIFY_SANDBOX',
     'NODE_ENV',
     'NODE_VERSION',
     'SERVICE_ROLE',
@@ -244,6 +247,7 @@ check('secrets/URLs are sync: false with no repo value', () => {
     [api, 'WORKER_URL'],
     [api, 'WORKER_SHARED_SECRET'],
     [worker, 'WORKER_SHARED_SECRET'],
+    [worker, 'NEXUS_VERIFY_SANDBOX'],
   ] as const) {
     const entry = svc.env.get(key);
     assert.ok(entry, `${svc.name} must declare ${key}`);

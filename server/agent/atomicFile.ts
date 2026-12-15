@@ -27,7 +27,7 @@ export interface AtomicWriteOpts {
 /** Per-path write lock (Pass3 C05-M3): serializes atomic writes to
  * the same file so parallel coders cannot interleave tmp+rename. */
 const fileWriteLocks = new Map<string, Promise<void>>();
-export async function acquireFileLock(file: string): Promise<() => void> {
+async function acquireFileLock(file: string): Promise<() => void> {
   const key = path.resolve(file);
   const prior = fileWriteLocks.get(key) ?? Promise.resolve();
   let release!: () => void;

@@ -571,7 +571,7 @@ async function getPrimaryEncryptionKey(): Promise<Buffer> {
  // a migration window, not forever: open until 2027-02-01, or when
  // KEY_POOL_LEGACY_DECRYPT=1 explicitly; =0 closes immediately.
  // Rows opened via a legacy path are re-encrypted on read.
-export function legacyDecryptAllowed(nowMs: number = Date.now()): boolean {
+function legacyDecryptAllowed(nowMs: number = Date.now()): boolean {
   const flag = (process.env.KEY_POOL_LEGACY_DECRYPT || '').trim();
   if (flag === '1') return true;
   if (flag === '0') return false;

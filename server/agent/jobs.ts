@@ -126,8 +126,8 @@ const jobsSaver = new CoalescingMirrorSaver<Job[]>();
 /** C09-M3: byte-budget the cloud snapshot (durableRegistries refuses
  * >900 KB, after which durability silently ends). Oldest finished
  * rows shed filesChanged/text first, then drop entirely; live rows
- * are never trimmed. Exported for tests. */
-export const JOBS_CLOUD_SNAPSHOT_BUDGET_BYTES = 850_000;
+ * are never trimmed. */
+const JOBS_CLOUD_SNAPSHOT_BUDGET_BYTES = 850_000;
 export function jobsSnapshotForCloud(list: Job[], budgetBytes = JOBS_CLOUD_SNAPSHOT_BUDGET_BYTES): Job[] {
   const snapshot = list.map((j) => ({ ...j }));
   const bytes = (): number => Buffer.byteLength(JSON.stringify(snapshot), 'utf-8');

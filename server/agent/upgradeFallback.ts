@@ -21,10 +21,6 @@ export function claimUpgradeSocket(socket: Duplex): void {
   claimedSockets.add(socket);
 }
 
-export function isUpgradeSocketClaimed(socket: Duplex): boolean {
-  return claimedSockets.has(socket);
-}
-
 /** Destroy any upgrade socket no earlier handler claimed. Register
  * LAST, after voice/screencast (and after Vite in dev). */
 export function attachUnknownUpgradeFallback(httpServer: http.Server): void {

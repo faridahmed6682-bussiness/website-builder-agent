@@ -533,7 +533,7 @@ export const FREE_PROVIDERS: readonly FreeProvider[] = Object.freeze([
     auth: 'bearer',
     // Hosted-API tool calling unverified — chat fenced.
     models: [
-      { id: 'aisingapore/Qwen-SEA-LION-v4.5-27B-IT', task: 'coding', toolCalling: 'native', contextTokens: 262_000 },
+      { id: 'aisingapore/Qwen-SEA-LION-v4.5-27B-IT', task: 'chat', toolCalling: 'none', contextTokens: 262_000 },
       { id: 'aisingapore/Llama-SEA-LION-v3.5-70B-R', task: 'chat', toolCalling: 'none', contextTokens: 131_000 },
     ],
     freeKind: 'recurring',
@@ -651,7 +651,7 @@ export const FREE_PROVIDER_IDS: readonly string[] = FREE_PROVIDERS.map((p) => p.
 export const FREE_FALLBACK_PROVIDER_IDS: ReadonlySet<string> = new Set([
   'uncloseai', 'pollinations', 'aihorde',
   // Tool calling unverified/mixed/specialist — chat fenced.
-  'nara', 'longcat', 'nscale', 'publicai', 'bytez', 'morph',
+  'nara', 'sealion', 'longcat', 'nscale', 'publicai', 'bytez', 'morph',
 ]);
 
 /** Redistribution/data-sharing caution lanes: labelled, lowest
@@ -874,7 +874,7 @@ export function freeLaneSlotAvailable(providerId: string): boolean {
  * orchestrator rotates to the next lane WITHOUT noting a breaker
  * failure — a busy lane is healthy, just full. Message avoids
  * quota/429/unavailable wording for the same reason. */
-export const FREE_LANE_SLOT_BUSY_CODE = 'free_lane_slot_busy';
+const FREE_LANE_SLOT_BUSY_CODE = 'free_lane_slot_busy';
 export function isFreeLaneSlotBusyError(err: unknown): boolean {
   return !!err && typeof err === 'object'
     && (err as { code?: unknown }).code === FREE_LANE_SLOT_BUSY_CODE;

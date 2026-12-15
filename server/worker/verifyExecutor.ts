@@ -1401,24 +1401,6 @@ export function scriptInvokesViteBuild(script: string): boolean {
     return false;
   });
 }
-/** C19-L8: script actually invokes tsc as a command (not `echo tsc`). */
-export function scriptInvokesTsc(script: string): boolean {
-  const segs = scriptSegments(script);
-  return segs.some((seg, i) => {
-    if (!segmentOnSuccessPath(segs, i)) return false;
-    const words = segmentWords(seg.text);
-    const head = segmentHead(seg.text);
-    if (head === 'tsc') return true;
-    if (head === 'npx' || head === 'bunx') {
-      const rest = words.slice(1).filter((w) => !w.startsWith('-'));
-      return (rest[0] ?? '').replace(/^.*\//, '') === 'tsc';
-    }
-    if ((head === 'pnpm' || head === 'yarn') && words[1] === 'exec') {
-      return (words[2] ?? '').replace(/^.*\//, '') === 'tsc';
-    }
-    return false;
-  });
-}
 
 export function scriptUsesWatchMode(script: string): boolean {
   script = script.replace(/--watch(All)?=(?:false|0|no)\b/gi, '');

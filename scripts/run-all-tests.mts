@@ -519,4 +519,37 @@ if (failed.length > 0) {
     for (const line of f.detail.split('\n')) console.log(`      ${line}`);
   }
 }
+// Owner order (2026-12-14): the GitHub Actions job summary must
+// show the exact failing error lines, so the fix can be made by
+// reading the summary alone (job logs need admin rights). Write
+// the per-shard verdict + every failed file's exact detail tail
+// to $GITHUB_STEP_SUMMARY when running in CI; a write failure
+// warns but never changes the suite's exit code. scripts/ci-run.sh
+// covers crashes before this point (it appends the output tail
+// only when this structured summary was not written).
+const stepSummary = process.env.GITHUB_STEP_SUMMARY;
+if (stepSummary) {
+  try {
+    const shardLabel = shardArg ? ` shard ${shardArg.replace('--shard=', '')}` : '';
+    const verdict = failed.length > 0 || xpassed.length > 0 ? '❌' : '✅';
+    const lines: string[] = [
+      `## ${verdict} Tests${shardLabel} — ${String(passed.length)}/${String(results.length)} files passed`
+        + (xfailed.length ? `, ${String(xfailed.length)} XFAIL` : '')
+        + (skipCount ? `, ${String(skipCount)} SKIP line(s)` : ''),
+      '',
+    ];
+    for (const f of failed) {
+      lines.push(`### ❌ ${f.file}`, '', '````text', f.detail, '````', '');
+    }
+    for (const f of xpassed) {
+      lines.push(`### ❌ XPASS ${f.file}`, '', `Expected-fail file now passes (${f.xfailReason ?? ''}) — remove the EXPECTED_FAIL entry or restore the test.`, '');
+    }
+    for (const f of xfailed) {
+      lines.push(`### ⚠️ XFAIL (expected, owner decision) ${f.file}`, '', '````text', f.detail, '````', '');
+    }
+    fs.appendFileSync(stepSummary, `${lines.join('\n')}\n`);
+  } catch (err) {
+    console.error(`run-all-tests: WARNING could not write GITHUB_STEP_SUMMARY: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
 if (failed.length > 0 || xpassed.length > 0) process.exit(1);

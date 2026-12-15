@@ -116,7 +116,7 @@ export function sanitizePreviewErrorPayload(value: unknown): SanitizedPreviewErr
  * the explorer cache until an explicit refresh or the min retry
  * interval passes — retrying on every render was an unbounded
  * request loop against a down/waking server. Pure — tested. */
-export const SYNTHESIZED_DIR_RETRY_MS = 30_000;
+const SYNTHESIZED_DIR_RETRY_MS = 30_000;
 export function shouldRetrySynthesizedDir(
   synthesizedAt: number | undefined,
   now: number,

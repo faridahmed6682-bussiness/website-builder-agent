@@ -270,7 +270,10 @@ check('C15-M3 autoDeployTrigger checksPass on both services', () => {
 
 check('C15-M1/L1/L2/L3/L7 precache closure, byte guard, SW race, shortcut, Range', () => {
   for (const p of ['assets/entry-*.js', 'assets/vendor-*.js', 'assets/rolldown-runtime-*.js',
-    'assets/useModalKeyboard-*.js', "entryFileNames: 'assets/entry-[hash].js'", 'Buffer.byteLength']) {
+    // Shared chunk the entry actually imports (was useModalKeyboard
+    // before the bundler re-chunked; check-precache.mjs is the
+    // closure gate if this name drifts again).
+    'assets/createLucideIcon-*.js', "entryFileNames: 'assets/entry-[hash].js'", 'Buffer.byteLength']) {
     assert.ok(vite.includes(p), `vite.config missing ${p}`);
   }
   assert.ok(!vite.includes("'assets/index-*.{js,css}'"), 'lazy index chunks must not be precached');
@@ -292,6 +295,12 @@ check('C24-H1/H2/M5/M6/M8 CI artifacts, shards, clean-tree smoke, SHA pins, aggr
   assert.ok(ci.includes('test "$dst_count" = "629"'), 'skills copy count pinned');
   assert.ok(!/@v4\b/.test(ci), 'actions SHA-pinned, no mutable tags');
   assert.ok(ci.includes('ci-ok:') && ci.includes('needs: [lint-build, test]'), 'aggregator job');
+  // Owner order: exact failing lines in the job summary — gating
+  // steps via scripts/ci-run.sh, test detail via the runner.
+  assert.ok(ci.includes('scripts/ci-run.sh'), 'gating steps wrapped for job summary');
+  assert.ok(fs.existsSync(path.join(ROOT, 'scripts/ci-run.sh')), 'ci-run.sh present');
+  assert.ok(read('scripts/ci-run.sh').includes('GITHUB_STEP_SUMMARY'), 'ci-run writes summary');
+  assert.ok(runner.includes('GITHUB_STEP_SUMMARY'), 'runner writes exact failed-file detail to summary');
   // knip steps gate (ratchet in package.json), audit/eslint dated.
   assert.ok(!/run: npm run knip\n\s+continue-on-error/.test(ci), 'knip must gate');
   assert.ok(!/run: npm run knip:prod\n\s+continue-on-error/.test(ci), 'knip:prod must gate');

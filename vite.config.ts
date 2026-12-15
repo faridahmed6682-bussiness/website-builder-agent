@@ -97,7 +97,7 @@ export default defineConfig(() => {
           // B14-M1/C15-M1: precache the shell's whole static
           // closure — index + entry chunk + the vendor/shared
           // chunks the entry imports (vendor-react/motion/firebase,
-          // rolldown-runtime, useModalKeyboard) + css/icons. The
+          // rolldown-runtime, createLucideIcon) + css/icons. The
           // old 'assets/index-*.js' glob precached a LAZY coder
           // chunk and missed every vendor import, so the offline
           // shell blanked after first visit. The entry is renamed
@@ -109,7 +109,7 @@ export default defineConfig(() => {
             'assets/index-*.css',
             'assets/vendor-*.js',
             'assets/rolldown-runtime-*.js',
-            'assets/useModalKeyboard-*.js',
+            'assets/createLucideIcon-*.js',
             '*.{ico,png,svg}',
           ],
           runtimeCaching: [
