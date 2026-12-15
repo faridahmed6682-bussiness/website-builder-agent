@@ -2530,7 +2530,31 @@ function appendHeldReasoningSummaryPath(
  * at position 1 is not thereby choice index 1 (its siblings
  * may carry explicit indices 7, 8, ...), so its held text
  * must not flush into, or combine with, an explicit index-1
- * choice sitting at a different position, and vice versa. */
+ * choice sitting at a different position, and vice versa.
+ *
+ * F2h: matching is two-pass wherever several candidates could
+ * match. An EXACT identity match (explicit-explicit by index,
+ * index-less-index-less by position; heldChoiceExact) always
+ * wins; the positional fallback (mixed explicitness at the
+ * same position — a spelling change of one choice) applies
+ * only when no exact match exists. Without the two passes an
+ * explicit index-1 fragment at position 1 could combine with
+ * an index-less positional held fragment at position 1
+ * instead of its own explicit held fragment from position 0
+ * (combine ambiguous), and explicit held text could flush
+ * into an index-less choice at its old position instead of
+ * the explicit choice that moved (flush ambiguous). */
+function heldChoiceExact(
+  channel: FreeChatSseChannel, index: number, position: number, explicit: boolean,
+): boolean {
+  const channelExplicit = channel.choiceExplicit ?? true;
+  if (channelExplicit && explicit) return channel.choiceIndex === index;
+  if (!channelExplicit && !explicit) {
+    return (channel.choicePosition ?? channel.choiceIndex) === position;
+  }
+  return false;
+}
+
 function heldChoiceMatches(
   channel: FreeChatSseChannel, index: number, position: number, explicit: boolean,
 ): boolean {
@@ -2623,20 +2647,29 @@ function appendHeldToSseEvent(
   // finishing event whose choice omits `index` gains no
   // duplicate synthesised choice, and held text from an
   // index-less positional choice never lands in an explicit
-  // choice at a different position. A synthesised flush event
-  // (flushHeldLines) carries exactly the target choice.
+  // choice at a different position. F2h: the target search is
+  // two-pass — an exact identity match anywhere in the event
+  // wins over an earlier positional-fallback candidate, which
+  // is used only when no exact match exists. A synthesised
+  // flush event (flushHeldLines) carries exactly the target
+  // choice.
   let choice: Record<string, unknown> | undefined;
   if (synthesisedTarget && isRecord(choices[0])) {
     choice = choices[0];
   } else {
+    let fallbackChoice: Record<string, unknown> | undefined;
     choices.forEach((candidate, position) => {
       if (choice || !isRecord(candidate)) return;
       const explicit = typeof candidate.index === 'number';
       const index = explicit ? candidate.index as number : position;
-      if (heldChoiceMatches(held.channel, index, position, explicit)) {
+      if (heldChoiceExact(held.channel, index, position, explicit)) {
         choice = candidate;
+      } else if (!fallbackChoice
+        && heldChoiceMatches(held.channel, index, position, explicit)) {
+        fallbackChoice = candidate;
       }
     });
+    choice ??= fallbackChoice;
   }
   if (!choice) {
     choice = { index: held.channel.choiceIndex, delta: {}, finish_reason: null };
@@ -3051,6 +3084,17 @@ function appendHeldToSseEvent(
  * positional choice no longer flushes into, or combines with,
  * an explicit-index choice at a different position.
  *
+ * F2h: held matching is two-pass everywhere it can be
+ * ambiguous (prior-held combine, appendHeldToSseEvent target
+ * search, finishing flush gate): exact identity
+ * (explicit-explicit by index, index-less-index-less by
+ * position) wins, and the positional fallback (mixed
+ * explicitness at the same position) applies only when no
+ * exact match exists — including reserving a held fragment
+ * for an exact entry later in the same event, and not
+ * flushing a fallback held fragment into a finishing choice
+ * exact-claimed on the same logical channel.
+ *
  * Depth bound / out of scope (deliberate, explicit):
  * inner-shape registration goes ONE level inside the shapes
  * above for audio, logprobs, summary, content, and tool
@@ -3127,7 +3171,15 @@ function scrubFreeChatSseStream(
     // F2g: finishing choices keep (index, position, explicit)
     // so flush matching follows heldChoiceMatches instead of
     // conflating a positional index with an explicit one.
+    // F2h: every choice identity is kept (not just finishing
+    // ones) so the held-flush gate can tell an exact match
+    // that is present but not finishing from a positional
+    // fallback that is finishing — the fallback must not
+    // flush while the exact choice is still open.
     const finishing: Array<{ index: number; position: number; explicit: boolean }> = [];
+    const choiceIdentities: Array<{
+      index: number; position: number; explicit: boolean; finishing: boolean;
+    }> = [];
     interface ChannelEntry {
       channel: FreeChatSseChannel;
       get: () => string;
@@ -3139,7 +3191,13 @@ function scrubFreeChatSseStream(
       const choice = choiceRaw;
       const choiceExplicit = typeof choice.index === 'number';
       const choiceIndex = choiceExplicit ? choice.index as number : position;
-      if (choice.finish_reason !== null && choice.finish_reason !== undefined) {
+      const isFinishing = choice.finish_reason !== null
+        && choice.finish_reason !== undefined;
+      choiceIdentities.push({
+        index: choiceIndex, position, explicit: choiceExplicit,
+        finishing: isFinishing,
+      });
+      if (isFinishing) {
         finishing.push({ index: choiceIndex, position, explicit: choiceExplicit });
       }
       const addStringField = (
@@ -3700,21 +3758,55 @@ function scrubFreeChatSseStream(
       lastEntryForChannel.set(channelKey(entry.channel), entryIndex);
     });
     entries.forEach((entry, entryIndex) => {
-      const priorEntry = [...held].find(([, candidate]) => (
+      // F2h two-pass prior lookup: an exact-identity held
+      // fragment on this logical channel combines first; a
+      // positional-fallback held fragment combines only when
+      // no exact held fragment exists AND no other entry in
+      // this event exact-matches that fallback fragment (the
+      // fragment is reserved for its exact entry, even when
+      // the fallback entry is processed first).
+      const entryPosition = entry.channel.choicePosition
+        ?? entry.channel.choiceIndex;
+      const entryExplicit = entry.channel.choiceExplicit ?? true;
+      const sameLogicalHeld = [...held].filter(([, candidate]) => (
         logicalChannel(candidate.channel) === logicalChannel(entry.channel)
-        && heldChoiceMatches(
+      ));
+      let priorEntry = sameLogicalHeld.find(([, candidate]) => (
+        heldChoiceExact(
           candidate.channel, entry.channel.choiceIndex,
-          entry.channel.choicePosition ?? entry.channel.choiceIndex,
-          entry.channel.choiceExplicit ?? true,
+          entryPosition, entryExplicit,
         )
       ));
+      if (!priorEntry) {
+        const fallbackEntry = sameLogicalHeld.find(([, candidate]) => (
+          heldChoiceMatches(
+            candidate.channel, entry.channel.choiceIndex,
+            entryPosition, entryExplicit,
+          )
+        ));
+        const reservedForExactEntry = fallbackEntry !== undefined
+          && entries.some((other, otherIndex) => (
+            otherIndex !== entryIndex
+            && logicalChannel(other.channel) === logicalChannel(entry.channel)
+            && heldChoiceExact(
+              fallbackEntry[1].channel, other.channel.choiceIndex,
+              other.channel.choicePosition ?? other.channel.choiceIndex,
+              other.channel.choiceExplicit ?? true,
+            )
+          ));
+        if (fallbackEntry && !reservedForExactEntry) priorEntry = fallbackEntry;
+      }
       const priorKey = priorEntry?.[0];
       const prior = priorEntry?.[1];
       const combined = `${prior?.text ?? ''}${entry.get()}`;
       const scrubbed = scrubLaneKeyLiteral(combined, laneKey);
-      const flushHere = finishing.some((choice) => heldChoiceMatches(
+      // F2h: exact finishing identity first, positional
+      // fallback only when no exact finishing choice exists.
+      const flushHere = (finishing.some((choice) => heldChoiceExact(
         entry.channel, choice.index, choice.position, choice.explicit,
-      )) && lastEntryForChannel.get(channelKey(entry.channel)) === entryIndex;
+      )) || finishing.some((choice) => heldChoiceMatches(
+        entry.channel, choice.index, choice.position, choice.explicit,
+      ))) && lastEntryForChannel.get(channelKey(entry.channel)) === entryIndex;
       const holdLen = flushHere
         ? 0
         : laneKeyHoldSuffixLength(scrubbed, forms);
@@ -3736,10 +3828,44 @@ function scrubFreeChatSseStream(
     // empty) — only into a choice matching its identity (F2g);
     // otherwise the held text stays for its own finishing
     // event or the synthesised flush before [DONE].
-    for (const [id, entry] of [...held]) {
-      if (!finishing.some((choice) => heldChoiceMatches(
+    // F2h two-pass gate, aligned with appendHeldToSseEvent's
+    // target search: the target is the exact-identity choice
+    // when one is present in the event, else the positional
+    // fallback; held text flushes only when THAT target is
+    // finishing (a finishing fallback must not flush held
+    // text while its exact choice is present but still open,
+    // nor prematurely into the open exact choice). A fallback
+    // target exact-claimed on the same logical channel by
+    // another held fragment or by an entry in this event is a
+    // different choice from the fallback held fragment, so
+    // that fragment stays held for its own flush instead of
+    // also appending to the exact choice.
+    const heldSnapshot = [...held];
+    for (const [id, entry] of heldSnapshot) {
+      const exactTarget = choiceIdentities.find((choice) => heldChoiceExact(
         entry.channel, choice.index, choice.position, choice.explicit,
-      ))) continue;
+      ));
+      const target = exactTarget ?? choiceIdentities.find((choice) => (
+        heldChoiceMatches(
+          entry.channel, choice.index, choice.position, choice.explicit,
+        )
+      ));
+      if (!target?.finishing) continue;
+      if (!exactTarget) {
+        const claimedExactly = heldSnapshot.some(([otherId, other]) => (
+          otherId !== id
+          && logicalChannel(other.channel) === logicalChannel(entry.channel)
+          && heldChoiceExact(
+            other.channel, target.index, target.position, target.explicit,
+          )
+        )) || entries.some((other) => (
+          logicalChannel(other.channel) === logicalChannel(entry.channel)
+          && heldChoiceExact(
+            other.channel, target.index, target.position, target.explicit,
+          )
+        ));
+        if (claimedExactly) continue;
+      }
       appendHeldToSseEvent(event, entry);
       held.delete(id);
       changed.value = true;

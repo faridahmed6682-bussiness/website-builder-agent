@@ -3148,6 +3148,313 @@ await check('core stream scrub F2g: reasoning array/nested summary splits, path 
   fp.resetFreeProvidersForTests();
 });
 
+// --- core: SSE scrub F2h two-pass held choice matching ---------------------------
+// Exact identity (explicit-explicit by index, index-less-index-less
+// by position) wins over the positional fallback (mixed explicitness
+// at the same position) wherever held text combines or flushes: the
+// fallback is used only when no exact match exists.
+await check('core stream scrub F2h: two-pass held choice matching (P1 combine ambiguous, P2 flush ambiguous, positives)', async () => {
+  const laneKey = 'plainlanevalue123456';
+  const env = { ...KILL_KEYLESS, ZAI_API_KEY: laneKey };
+  const streamText = async (sse: string): Promise<string> => {
+    fp.resetFreeProvidersForTests();
+    const fetchFn = (async () => new Response(sse, {
+      status: 200, headers: { 'Content-Type': 'text/event-stream' },
+    })) as typeof fetch;
+    const out = await fp.freeProviderChatCompletion(
+      { messages: MESSAGES, stream: true }, { env, fetchFn },
+    );
+    assert.equal(out.kind, 'stream');
+    if (out.kind !== 'stream') return '';
+    const text = await out.response.text();
+    out.settle('success');
+    return text;
+  };
+  type Rec = Record<string, unknown>;
+  const rawEv = (event: Rec): string => `data: ${JSON.stringify(event)}\n\n`;
+  const events = (text: string): Rec[] => text
+    .split('\n')
+    .filter((line) => line.startsWith('data: ') && !line.includes('[DONE]'))
+    .map((line) => JSON.parse(line.slice('data: '.length)) as Rec);
+  const choicesOf = (event: Rec): Rec[] => (event.choices as Rec[] | undefined) ?? [];
+  const contentAt = (event: Rec, at: number): unknown => (
+    (choicesOf(event)[at]?.delta as Rec | undefined)?.content
+  );
+
+  // P1 combine ambiguous: two held fragments on the content
+  // channel — an index-less positional one at position 1 (held
+  // first) and an explicit index-1 one at position 0. The next
+  // fragment arrives on explicit index 1 at position 1, so it
+  // matches the positional held fragment by fallback and the
+  // explicit held fragment exactly; exact must win, so the split
+  // key redacts and the positional fragment flushes separately
+  // instead of being stolen (or appended) by the explicit choice.
+  let text = await streamText(
+    rawEv({
+      choices: [
+        { index: 7, delta: { content: 'hi' }, finish_reason: null },
+        { delta: { content: 'hello p' }, finish_reason: null },
+      ],
+    })
+    + rawEv({
+      choices: [{ index: 1, delta: { content: 'plainlane' }, finish_reason: null }],
+    })
+    + rawEv({
+      choices: [
+        { index: 0, delta: {}, finish_reason: null },
+        { index: 1, delta: { content: 'value123456' }, finish_reason: 'stop' },
+      ],
+    })
+    + 'data: [DONE]\n\n',
+  );
+  {
+    const all = events(text);
+    assert.equal(contentAt(all[2] ?? {}, 1), '[key-redacted]',
+      'P1: exact explicit held fragment combines, split key redacted');
+    assert.equal(all.length, 4,
+      'P1: positional held fragment flushes in its own chunk');
+    assert.equal(contentAt(all[3] ?? {}, 0), 'p',
+      'P1: positional held fragment not appended to the explicit choice');
+    assert.ok(!text.includes(laneKey), 'P1: lane key never reassembles');
+  }
+  // P1 same-event variant: the fallback entry precedes the exact
+  // entry in one event; the held fragment is reserved for the
+  // exact entry instead of combining with the fallback entry.
+  text = await streamText(
+    rawEv({
+      choices: [{ index: 1, delta: { content: 'plainlane' }, finish_reason: null }],
+    })
+    + rawEv({
+      choices: [
+        { delta: { content: 'value123456' }, finish_reason: 'stop' },
+        { index: 1, delta: { content: 'value123456' }, finish_reason: 'stop' },
+      ],
+    })
+    + 'data: [DONE]\n\n',
+  );
+  {
+    const all = events(text);
+    assert.equal(all.length, 2, 'P1 same-event: no extra chunk');
+    assert.equal(contentAt(all[1] ?? {}, 0), 'value123456',
+      'P1 same-event: fallback entry gains no held fragment');
+    assert.equal(contentAt(all[1] ?? {}, 1), '[key-redacted]',
+      'P1 same-event: exact entry combines the held fragment');
+  }
+
+  // P2 flush ambiguous: explicit index-1 held text at position 0,
+  // finishing event carries an index-less choice at position 0
+  // (fallback) and explicit index 1 at position 1 (exact); the
+  // held text flushes into the exact choice.
+  text = await streamText(
+    rawEv({
+      choices: [{ index: 1, delta: { content: 'hello p' }, finish_reason: null }],
+    })
+    + rawEv({
+      choices: [
+        { delta: {}, finish_reason: 'stop' },
+        { index: 1, delta: {}, finish_reason: 'stop' },
+      ],
+    })
+    + 'data: [DONE]\n\n',
+  );
+  {
+    const all = events(text);
+    assert.equal(all.length, 2, 'P2: exact flush needs no extra chunk');
+    assert.equal(contentAt(all[1] ?? {}, 0), undefined,
+      'P2: index-less fallback choice gains no held text');
+    assert.equal(contentAt(all[1] ?? {}, 1), 'p',
+      'P2: held text flushes into the exact explicit choice');
+  }
+  // P2 gate variant: the exact choice is present but not
+  // finishing while the fallback choice finishes — the held text
+  // waits (synthesised flush before [DONE]) instead of flushing
+  // into either the fallback choice or prematurely into the
+  // non-finishing exact choice.
+  text = await streamText(
+    rawEv({
+      choices: [{ index: 1, delta: { content: 'hello p' }, finish_reason: null }],
+    })
+    + rawEv({
+      choices: [
+        { delta: {}, finish_reason: 'stop' },
+        { index: 1, delta: {}, finish_reason: null },
+      ],
+    })
+    + 'data: [DONE]\n\n',
+  );
+  {
+    const all = events(text);
+    assert.equal(all.length, 3, 'P2 gate: held text flushes in its own chunk');
+    assert.equal(contentAt(all[1] ?? {}, 0), undefined,
+      'P2 gate: finishing fallback choice gains no held text');
+    assert.equal(contentAt(all[1] ?? {}, 1), undefined,
+      'P2 gate: non-finishing exact choice gains no premature held text');
+    assert.equal(contentAt(all[2] ?? {}, 0), 'p',
+      'P2 gate: held text still flushes before [DONE]');
+  }
+  // P2 cross-held variant: an index-less positional held fragment
+  // and an explicit held fragment both could flush into the
+  // finishing explicit choice (fallback vs exact); only the
+  // exact one does, the positional one flushes separately.
+  text = await streamText(
+    rawEv({
+      choices: [
+        { index: 7, delta: { content: 'hi' }, finish_reason: null },
+        { delta: { content: 'hello p' }, finish_reason: null },
+      ],
+    })
+    + rawEv({
+      choices: [{ index: 1, delta: { content: 'hello pl' }, finish_reason: null }],
+    })
+    + rawEv({
+      choices: [
+        { index: 0, delta: {}, finish_reason: null },
+        { index: 1, delta: {}, finish_reason: 'stop' },
+      ],
+    })
+    + 'data: [DONE]\n\n',
+  );
+  {
+    const all = events(text);
+    assert.equal(contentAt(all[2] ?? {}, 1), 'pl',
+      'P2 cross-held: only the exact held fragment flushes in place');
+    assert.equal(all.length, 4,
+      'P2 cross-held: positional held fragment flushes separately');
+    assert.equal(contentAt(all[3] ?? {}, 0), 'p',
+      'P2 cross-held: positional fragment preserved');
+  }
+
+  // Positives: with no exact match the positional fallback still
+  // combines and flushes (spelling change at the same position),
+  // in both directions, and index-less-index-less exact identity
+  // still wins over a same-numbered explicit choice elsewhere.
+  text = await streamText(
+    rawEv({
+      choices: [
+        { index: 7, delta: { content: 'hi' }, finish_reason: null },
+        { delta: { content: 'plainlane' }, finish_reason: null },
+      ],
+    })
+    + rawEv({
+      choices: [
+        { index: 0, delta: {}, finish_reason: null },
+        { index: 1, delta: { content: 'value123456' }, finish_reason: 'stop' },
+      ],
+    })
+    + 'data: [DONE]\n\n',
+  );
+  {
+    const all = events(text);
+    assert.equal(all.length, 2, 'positive: fallback combine needs no extra chunk');
+    assert.equal(contentAt(all[1] ?? {}, 1), '[key-redacted]',
+      'positive: index-less held combines into explicit same-position fragment');
+  }
+  text = await streamText(
+    rawEv({
+      choices: [{ index: 1, delta: { content: 'plainlane' }, finish_reason: null }],
+    })
+    + rawEv({
+      choices: [{ delta: { content: 'value123456' }, finish_reason: 'stop' }],
+    })
+    + 'data: [DONE]\n\n',
+  );
+  {
+    const all = events(text);
+    assert.equal(contentAt(all[1] ?? {}, 0), '[key-redacted]',
+      'positive: explicit held combines into index-less same-position fragment');
+  }
+  text = await streamText(
+    rawEv({
+      choices: [
+        { index: 7, delta: { content: 'hi' }, finish_reason: null },
+        { delta: { content: 'hello p' }, finish_reason: null },
+      ],
+    })
+    + rawEv({
+      choices: [
+        { index: 0, delta: {}, finish_reason: null },
+        { index: 1, delta: {}, finish_reason: 'stop' },
+      ],
+    })
+    + 'data: [DONE]\n\n',
+  );
+  {
+    const all = events(text);
+    assert.equal(all.length, 2, 'positive: fallback flush needs no extra chunk');
+    assert.equal(contentAt(all[1] ?? {}, 1), 'p',
+      'positive: index-less held flushes into explicit same-position choice');
+  }
+  text = await streamText(
+    rawEv({
+      choices: [
+        { index: 7, delta: { content: 'hi' }, finish_reason: null },
+        { delta: { content: 'hello p' }, finish_reason: null },
+      ],
+    })
+    + rawEv({
+      choices: [
+        { index: 1, delta: {}, finish_reason: 'stop' },
+        { delta: {}, finish_reason: 'stop' },
+      ],
+    })
+    + 'data: [DONE]\n\n',
+  );
+  {
+    const all = events(text);
+    assert.equal(contentAt(all[1] ?? {}, 0), undefined,
+      'positive: explicit index-1 at another position gains no positional held text');
+    assert.equal(contentAt(all[1] ?? {}, 1), 'p',
+      'positive: index-less held flushes into index-less same-position choice');
+  }
+  // Positive: an exact-identity entry on a DIFFERENT channel does
+  // not block the fallback — held content still flushes into the
+  // finishing explicit choice carrying a reasoning fragment, and
+  // still combines with a fallback content fragment when the
+  // exact entry is reasoning.
+  text = await streamText(
+    rawEv({
+      choices: [
+        { index: 7, delta: { content: 'hi' }, finish_reason: null },
+        { delta: { content: 'hello p' }, finish_reason: null },
+      ],
+    })
+    + rawEv({
+      choices: [
+        { index: 0, delta: {}, finish_reason: null },
+        {
+          index: 1, delta: { reasoning_content: 'think' }, finish_reason: 'stop',
+        },
+      ],
+    })
+    + 'data: [DONE]\n\n',
+  );
+  {
+    const all = events(text);
+    assert.equal(all.length, 2,
+      'positive: different-channel exact entry does not block fallback flush');
+    assert.equal(contentAt(all[1] ?? {}, 1), 'p',
+      'positive: held content flushes beside the reasoning fragment');
+  }
+  text = await streamText(
+    rawEv({
+      choices: [{ index: 1, delta: { content: 'plainlane' }, finish_reason: null }],
+    })
+    + rawEv({
+      choices: [
+        { delta: { content: 'value123456' }, finish_reason: 'stop' },
+        { index: 1, delta: { reasoning_content: 'think' }, finish_reason: 'stop' },
+      ],
+    })
+    + 'data: [DONE]\n\n',
+  );
+  {
+    const all = events(text);
+    assert.equal(contentAt(all[1] ?? {}, 0), '[key-redacted]',
+      'positive: different-channel exact entry does not block fallback combine');
+  }
+  fp.resetFreeProvidersForTests();
+});
+
 // --- body-limit seam ----------------------------------------------------------------
 await check('body seam: byte caps fit scoped parser; >2MB validator-legal body parses', async () => {
   assert.ok(
