@@ -87,7 +87,7 @@ await check('registry valid: 24 lanes, spec fields, env names exact', () => {
   assert.equal(fp.freeProviderById('nara')?.baseUrl, 'https://router.bynara.id/v1');
   assert.equal(fp.freeProviderById('tokenharbor')?.baseUrl, 'https://tokenharbor.ai/v1');
   assert.equal(fp.freeProviderById('nscale')?.baseUrl, 'https://inference.api.nscale.com/v1');
-  assert.equal(fp.freeProviderById('novita')?.baseUrl, 'https://api.novita.ai/openai/v1');
+  assert.equal(fp.freeProviderById('novita')?.baseUrl, 'https://api.novita.ai/v3/openai');
   assert.equal(fp.freeProviderById('sealion')?.baseUrl, 'https://api.sea-lion.ai/v1');
   assert.equal(fp.freeProviderById('bytez')?.baseUrl, 'https://api.bytez.com/models/v2/openai/v1');
   assert.equal(fp.freeProviderById('morph')?.baseUrl, 'https://api.morphllm.com/v1');

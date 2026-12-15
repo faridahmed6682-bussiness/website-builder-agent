@@ -108,19 +108,17 @@ await check('M3 acquire at cap fails with busy code (concurrency 1 lane)', () =>
   assert.strictEqual(again, 'routeway');
   free.releaseFreeLaneSlot(again);
 });
-await check('M3 cap is the lane concurrency (2), non-free keys hold no slot', () => {
+await check('M3 cap is the lane concurrency (zai 1), non-free keys hold no slot', () => {
   assert.strictEqual(free.acquireFreeLaneSlot('owner-key-1'), null);
   assert.strictEqual(free.acquireFreeLaneSlot(null), null);
   const a = free.acquireFreeLaneSlot('env-free-zai-1');
-  const b = free.acquireFreeLaneSlot('env-free-zai-2');
   try {
     assert.throws(
-      () => free.acquireFreeLaneSlot('env-free-zai-1'),
+      () => free.acquireFreeLaneSlot('env-free-zai-2'),
       (err: unknown) => free.isFreeLaneSlotBusyError(err),
     );
   } finally {
     free.releaseFreeLaneSlot(a);
-    free.releaseFreeLaneSlot(b);
   }
 });
 await check('M3 orchestrator rotates on busy without noting a breaker failure', () => {

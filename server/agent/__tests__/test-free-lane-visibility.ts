@@ -402,13 +402,16 @@ await check('diagnose: one tiny probe per configured lane, categories only, cach
   assert.equal(byId.get('requesty')?.status, 'not-configured');
   assert.equal(byId.get('requesty')?.configured, false);
   assert.ok(!posts.some((p) => p.url.includes('morph')), 'morph never probed');
-  // Exactly one probe per configured general lane (zai, sambanova,
-  // agnes, novita), bounded concurrency, tiny max_tokens.
-  assert.equal(posts.length, 4, JSON.stringify(posts.map((p) => p.url)));
+  // Exactly one probe per configured general lane with a model
+  // (zai, sambanova, agnes; novita discovery empty = no-models),
+  // bounded concurrency, probe max_tokens >= 1024.
+  assert.equal(byId.get('novita')?.status, 'fail');
+  assert.equal(byId.get('novita')?.reason, 'no-models');
+  assert.equal(posts.length, 3, JSON.stringify(posts.map((p) => p.url)));
   assert.ok(maxInFlight <= 3, `concurrency bounded, saw ${String(maxInFlight)}`);
   for (const p of posts) {
     const maxTokens = p.body.max_tokens as number;
-    assert.ok(maxTokens === 16 || maxTokens === 8000, `tiny probe (floor only), got ${String(maxTokens)}`);
+    assert.ok(maxTokens === 1024 || maxTokens === 8000, `probe >=1024 (floor wins), got ${String(maxTokens)}`);
     assert.deepEqual(p.body.messages, [{ role: 'user', content: 'ping' }]);
   }
   const json = JSON.stringify(report);
@@ -418,7 +421,7 @@ await check('diagnose: one tiny probe per configured lane, categories only, cach
   // Cache: second call inside 5 min probes nothing again.
   const cached = await fp.diagnoseFreeLanes({ env, fetchFn });
   assert.equal(cached.cached, true);
-  assert.equal(posts.length, 4, 'cached diagnose burns no quota');
+  assert.equal(posts.length, 3, 'cached diagnose burns no quota');
   fp.resetFreeProvidersForTests();
 });
 
@@ -481,6 +484,12 @@ await check('diagnose: force during a plain run serializes and still probes park
   fp.noteFreeProviderFailure('zai', { status: 429, retryAfterSeconds: 600 }, env);
   const probed: string[] = [];
   const fetchFn = (async (url: string, init?: RequestInit) => {
+    if (init?.method !== 'POST' && String(url).includes('novita')) {
+      return new Response(JSON.stringify({ data: [{
+        id: 'vendor/coder', features: ['tools'],
+        pricing: { input: { price_per_m_decimal: '0.1' }, output: { price_per_m_decimal: '0.1' } },
+      }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
     if (init?.method === 'POST') {
       probed.push(String(url));
       await new Promise((r) => { setTimeout(r, 30); });
@@ -514,10 +523,8 @@ await check('diagnose: partial force (busy lane) never overwrites the good cache
   assert.equal(good.lanes.find((l) => l.id === 'zai')?.status, 'ok');
   assert.equal(posts, 1);
   // Fill the lane's concurrency cap so the force probe skips it.
-  assert.equal(fp.acquireFreeLaneSlot('env-free-zai-1'), 'zai');
-  assert.equal(fp.acquireFreeLaneSlot('env-free-zai-1'), 'zai');
+  assert.equal(fp.acquireFreeLaneSlot('env-free-zai-1'), 'zai'); // zai concurrency cap is 1
   const partial = await fp.diagnoseFreeLanes({ env, fetchFn, force: true });
-  fp.releaseFreeLaneSlot('zai');
   fp.releaseFreeLaneSlot('zai');
   assert.equal(partial.lanes.find((l) => l.id === 'zai')?.status, 'skipped');
   assert.equal(partial.lanes.find((l) => l.id === 'zai')?.reason, 'busy');
@@ -536,6 +543,12 @@ await check('diagnose: changed-state partial never overwrites good cache, plain 
   let novita429 = false;
   const posts: string[] = [];
   const fetchFn = (async (url: string, init?: RequestInit) => {
+    if (init?.method !== 'POST' && String(url).includes('novita')) {
+      return new Response(JSON.stringify({ data: [{
+        id: 'vendor/coder', features: ['tools'],
+        pricing: { input: { price_per_m_decimal: '0.1' }, output: { price_per_m_decimal: '0.1' } },
+      }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
     if (init?.method === 'POST') {
       posts.push(String(url));
       if (novita429 && String(url).includes('novita')) {
@@ -554,11 +567,9 @@ await check('diagnose: changed-state partial never overwrites good cache, plain 
   // partial must not replace the good cache under the new
   // fingerprint (busy is not fingerprinted, so it would serve
   // the busy skip after the slots free).
-  assert.equal(fp.acquireFreeLaneSlot('env-free-zai-1'), 'zai');
-  assert.equal(fp.acquireFreeLaneSlot('env-free-zai-1'), 'zai');
+  assert.equal(fp.acquireFreeLaneSlot('env-free-zai-1'), 'zai'); // zai concurrency cap is 1
   novita429 = true;
   const partial = await fp.diagnoseFreeLanes({ env, fetchFn, force: true });
-  fp.releaseFreeLaneSlot('zai');
   fp.releaseFreeLaneSlot('zai');
   assert.equal(partial.lanes.find((l) => l.id === 'zai')?.status, 'skipped');
   assert.equal(partial.lanes.find((l) => l.id === 'zai')?.reason, 'busy');
@@ -671,6 +682,12 @@ await check('diagnose: park noted by traffic during a run is not frozen into the
   const env = { ...KILL_KEYLESS, ZAI_API_KEY: 'test-key-zai', NOVITA_API_KEY: 'test-key-novita' };
   let posts = 0;
   const fetchFn = (async (url: string, init?: RequestInit) => {
+    if (init?.method !== 'POST' && String(url).includes('novita')) {
+      return new Response(JSON.stringify({ data: [{
+        id: 'vendor/coder', features: ['tools'],
+        pricing: { input: { price_per_m_decimal: '0.1' }, output: { price_per_m_decimal: '0.1' } },
+      }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
     if (init?.method === 'POST') {
       posts += 1;
       // Zai answers at once; novita holds the run open while

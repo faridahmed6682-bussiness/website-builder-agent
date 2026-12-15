@@ -151,7 +151,7 @@ export const FREE_PROVIDERS: readonly FreeProvider[] = Object.freeze([
       { id: 'glm-4.5-flash', task: 'cheap', toolCalling: 'native', maxTokensFloor: 8000 },
     ],
     freeKind: 'recurring',
-    limits: { concurrency: 2, reset: 'none', note: 'GLM Flash models permanent $0; unpublished concurrency throttling (429 under load)' },
+    limits: { concurrency: 1, rpm: 10, reset: 'none', note: 'GLM Flash models permanent $0; concurrency throttling under load — 1 in flight + 10 RPM local pacing' },
     terms: { serveVisitors: 'allowed', note: 'Terms cover end-user/API services; competing-model ban only' },
     priority: 10,
     // Z.ai rejects stream_options (and reasoning_effort) outright;
@@ -189,7 +189,6 @@ export const FREE_PROVIDERS: readonly FreeProvider[] = Object.freeze([
     models: [
       { id: 'agnes-3.0-flash', task: 'coding', toolCalling: 'native', contextTokens: 256_000 },
       { id: 'agnes-2.5-flash', task: 'coding', toolCalling: 'native', contextTokens: 256_000 },
-      { id: 'agnes-2.0-flash', task: 'cheap', toolCalling: 'native', contextTokens: 256_000 },
     ],
     freeKind: 'promo-model',
     limits: { rpm: 10, reset: 'none', note: 'Flash models zero-priced (promotional, end subject to announcement); ~10-20 effective RPM' },
@@ -248,6 +247,7 @@ export const FREE_PROVIDERS: readonly FreeProvider[] = Object.freeze([
     envKeyName: 'CLOUDFLARE_WORKERS_AI_TOKEN',
     extraEnvNames: ['CLOUDFLARE_ACCOUNT_ID'],
     auth: 'bearer',
+    extraHeaders: { 'cf-aig-gateway-id': 'default' } as Record<string, string>,
     // Native-tool models only in the coding loop (tool support is
     // model-dependent on Workers AI; argument shape varies by
     // family, so this lane sits behind the proven lanes).
@@ -323,7 +323,11 @@ export const FREE_PROVIDERS: readonly FreeProvider[] = Object.freeze([
     auth: 'bearer',
     // ~6 free models, ids rotate; gateway tool flow verified,
     // per-model support checked at discovery when advertised.
-    models: [],
+    // Static floor: the documented auto route keeps the lane
+    // usable (chat) when discovery yields nothing.
+    models: [
+      { id: 'auto:free', task: 'chat', toolCalling: 'none', maxTokensFloor: 4096 },
+    ],
     freeKind: 'recurring',
     limits: { rpm: 10, concurrency: 2, reset: 'daily', note: '10 RPM + 60 weighted units/day shared across free models, reset 00:00 UTC; paid fallback must stay OFF' },
     terms: { serveVisitors: 'caution', note: 'Taiwan-based; global availability not established; data handling varies by upstream route' },
@@ -337,14 +341,16 @@ export const FREE_PROVIDERS: readonly FreeProvider[] = Object.freeze([
   {
     id: 'novita',
     label: 'Novita AI',
-    baseUrl: 'https://api.novita.ai/openai/v1',
+    baseUrl: 'https://api.novita.ai/v3/openai',
+    chatCompletionsPath: '/chat/completions',
     envKeyName: 'NOVITA_API_KEY',
     auth: 'bearer',
-    models: [
-      { id: 'apodex/apodex-1.1-mini', task: 'coding', toolCalling: 'native', contextTokens: 256_000, expiresAt: '2027-06-30' },
-    ],
+    // No static model: the former apodex promo id is gone from
+    // the catalog; discovery (price_per_m_decimal + features)
+    // is the only source, bounded by the starter ceiling.
+    models: [],
     freeKind: 'starter',
-    limits: { rpm: 30, reset: 'none', note: 'Starter voucher + one $0 promo model (may be balance-gated/gone — 402 parks the lane); no recurring tier' },
+    limits: { rpm: 30, reset: 'none', note: 'Starter voucher spent via discovery under the price ceiling (402 parks the lane); no recurring tier' },
     terms: { serveVisitors: 'allowed', note: 'No training by default, end-user use allowed; promo model can graduate to paid' },
     priority: 48,
     stripParams: ['reasoning_effort'],
@@ -378,7 +384,10 @@ export const FREE_PROVIDERS: readonly FreeProvider[] = Object.freeze([
     label: 'Kilo Gateway',
     baseUrl: 'https://ai-gateway.kilo.ai/api/v1',
     envKeyName: null,
-    auth: 'any-string',
+    // Auth NONE: a placeholder Bearer makes Kilo reject/route as
+    // an unknown account; free models are served keyless only
+    // when no Authorization header is sent at all.
+    auth: 'none',
     // Keyless for :free models; lineup rotates, discovered live.
     // Static entries are the documented auto routes.
     models: [
@@ -456,8 +465,12 @@ export const FREE_PROVIDERS: readonly FreeProvider[] = Object.freeze([
     baseUrl: 'https://hermes.ai.unturf.com/v1',
     envKeyName: null,
     auth: 'any-string',
-    // One volunteered GPU, rotating model: discover, never hardcode.
-    models: [],
+    // One volunteered GPU, rotating model: discover first; the
+    // hermes2 static fallback keeps the lane usable when the
+    // /models probe times out (chat/emulated only, floored).
+    models: [
+      { id: 'hermes2', task: 'chat', toolCalling: 'emulated', maxTokensFloor: 8000 },
+    ],
     freeKind: 'keyless',
     limits: { rpm: 6, concurrency: 1, reset: 'none', note: 'No published quota/SLA; self-limit hard, best-effort availability' },
     terms: { serveVisitors: 'allowed', note: 'Public domain, build-on-it encouraged' },
@@ -522,7 +535,7 @@ export const FREE_PROVIDERS: readonly FreeProvider[] = Object.freeze([
     stripParams: ['reasoning_effort', 'stream_options'],
     discoverModels: true,
     discoverTask: 'chat',
-    discoverFreeOnly: false,
+    discoverFreeOnly: true,
     rpmLimit: 10,
   },
   {
@@ -533,8 +546,8 @@ export const FREE_PROVIDERS: readonly FreeProvider[] = Object.freeze([
     auth: 'bearer',
     // Hosted-API tool calling unverified — chat fenced.
     models: [
-      { id: 'aisingapore/Qwen-SEA-LION-v4.5-27B-IT', task: 'chat', toolCalling: 'none', contextTokens: 262_000 },
-      { id: 'aisingapore/Llama-SEA-LION-v3.5-70B-R', task: 'chat', toolCalling: 'none', contextTokens: 131_000 },
+      { id: 'aisingapore/Qwen-SEA-LION-v4.5-27B-IT', task: 'chat', toolCalling: 'none', contextTokens: 262_000, maxTokensFloor: 4096 },
+      { id: 'aisingapore/Llama-SEA-LION-v3.5-70B-R', task: 'chat', toolCalling: 'none', contextTokens: 131_000, maxTokensFloor: 4096 },
     ],
     freeKind: 'recurring',
     limits: { rpm: 10, reset: 'none', note: '10 req/min per user; no published daily cap' },
@@ -611,7 +624,8 @@ export const FREE_PROVIDERS: readonly FreeProvider[] = Object.freeze([
     auth: 'bearer',
     // <=7B open models, tool reliability poor — utility chat only.
     models: [
-      { id: 'Qwen/Qwen3-4B', task: 'chat', toolCalling: 'none' },
+      { id: 'Qwen/Qwen3-4B', task: 'chat', toolCalling: 'none', maxTokensFloor: 4096 },
+      { id: 'Qwen/Qwen3-1.7B', task: 'chat', toolCalling: 'none', maxTokensFloor: 4096 },
     ],
     freeKind: 'starter',
     limits: { concurrency: 1, reset: 'monthly', note: '$1 credit refreshed every 4 weeks (grant expires), open models <=7B, 1 concurrent' },
@@ -805,25 +819,42 @@ export function isFreeProviderLaneEnabled(p: FreeProvider, env: EnvLike = proces
  * required env value present. Keyless lanes need no env — they
  * are on unless killed (FREE_TIER_ENABLED / per-lane switch). */
 const registryDisabledLanes = new Set<string>();
+/** Why a lane is (not) configured — category only, never an env
+ * name or value. Splits the old blanket 'not-configured' so the
+ * owner can tell a missing key (LongCat) from a kill switch, an
+ * expired promo or a malformed extra env value. */
+export type FreeLaneConfiguredReason =
+  | 'configured' | 'missing-key' | 'missing-extra-env'
+  | 'invalid-extra-env' | 'lane-disabled' | 'tier-disabled'
+  | 'expired' | 'terms-blocked' | 'registry-disabled';
+
+export function freeLaneConfiguredReason(
+  p: FreeProvider,
+  env: EnvLike = process.env,
+  nowMs: number = Date.now(),
+): FreeLaneConfiguredReason {
+  if (registryDisabledLanes.has(p.id)) return 'registry-disabled';
+  if (!isFreeProviderLaneEnabled(p, env)) return 'lane-disabled';
+  if (p.terms.serveVisitors === 'blocked') return 'terms-blocked';
+  if (p.expiresAt !== undefined && freeExpiryEndMs(p.expiresAt) < nowMs) return 'expired';
+  if (p.id === 'freeai') return isFreeAiConfigured(env) ? 'configured' : 'missing-key';
+  if (p.envKeyName !== null && envValue(env, p.envKeyName).length === 0) return 'missing-key';
+  for (const extra of p.extraEnvNames ?? []) {
+    const value = envValue(env, extra);
+    if (!value) return 'missing-extra-env';
+    // Account-id-shaped values land in a URL path: charset-gate
+    // them so a malformed env value can never reshape the host.
+    if (!/^[A-Za-z0-9_-]{4,128}$/.test(value)) return 'invalid-extra-env';
+  }
+  return 'configured';
+}
+
 export function isFreeProviderLaneConfigured(
   p: FreeProvider,
   env: EnvLike = process.env,
   nowMs: number = Date.now(),
 ): boolean {
-  if (registryDisabledLanes.has(p.id)) return false;
-  if (!isFreeProviderLaneEnabled(p, env)) return false;
-  if (p.terms.serveVisitors === 'blocked') return false;
-  if (p.expiresAt !== undefined && freeExpiryEndMs(p.expiresAt) < nowMs) return false;
-  if (p.id === 'freeai') return isFreeAiConfigured(env);
-  if (p.envKeyName !== null && envValue(env, p.envKeyName).length === 0) return false;
-  for (const extra of p.extraEnvNames ?? []) {
-    const value = envValue(env, extra);
-    if (!value) return false;
-    // Account-id-shaped values land in a URL path: charset-gate
-    // them so a malformed env value can never reshape the host.
-    if (!/^[A-Za-z0-9_-]{4,128}$/.test(value)) return false;
-  }
-  return true;
+  return freeLaneConfiguredReason(p, env, nowMs) === 'configured';
 }
 
 /** Any lane at all (kill switch honoured). This — not a single
@@ -993,7 +1024,7 @@ export function noteFreeProviderFailure(
     laneReprobeCounts.set(p.id, reprobes);
     // Pass3 merge (C11-L5 + C03-M10): bounded re-probes park at most
     // 2 h each; after >5 reprobes the lane is treated as dead (30 d).
-    const parkMs = reprobes > 5 ? 30 * 24 * 60 * 60_000 : Math.min(30 * 60_000 * 2 ** Math.min(failures - 1, 2), 2 * 60 * 60_000);
+    const parkMs = reprobes > 5 ? 24 * 60 * 60_000 : Math.min(15 * 60_000 * 2 ** Math.min(failures - 1, 2), 60 * 60_000);
     if (!preserveDisabled) laneBreakers.set(p.id, { untilMs: Math.max(existing?.untilMs ?? 0, nowMs + parkMs), updatedAtMs: nowMs });
     return;
   }
@@ -1002,8 +1033,8 @@ export function noteFreeProviderFailure(
     // on repeated failures instead of a flat 5m park per hit.
     const retrySec = input.retryAfterSeconds && input.retryAfterSeconds > 0
       ? input.retryAfterSeconds
-      : Math.min(60 * 2 ** (failures - 1), 3600);
-    const parkSec = Math.min(Math.max(retrySec, input.retryAfterSeconds ? 1 : 60), 3600); // Retry-After wins, even when short
+      : Math.min(30 * 2 ** (failures - 1), 900);
+    const parkSec = Math.min(Math.max(retrySec, input.retryAfterSeconds ? 1 : 30), 900); // Retry-After wins, even when short; softened cap 15m
     laneBreakers.set(p.id, {
       untilMs: Math.max(existing?.untilMs ?? 0, nowMs + parkSec * 1000),
       ...(preserveDisabled ? { disabledFingerprint: preserveDisabled } : {}),
@@ -1014,8 +1045,9 @@ export function noteFreeProviderFailure(
   if (status === 402) {
     const reprobes = (laneReprobeCounts.get(p.id) ?? 0) + 1;
     laneReprobeCounts.set(p.id, reprobes);
-    const parkMs = reprobes > 5 ? 30 * 24 * 60 * 60_000
-      : Math.min((p.freeKind === 'starter' ? 24 * 60 * 60_000 : 60 * 60_000) * 2 ** Math.min(failures - 1, 3), 7 * 24 * 60 * 60_000);
+    const parkMs = reprobes > 5
+      ? (p.freeKind === 'starter' ? 7 * 24 * 60 * 60_000 : 24 * 60 * 60_000)
+      : (p.freeKind === 'starter' ? 24 * 60 * 60_000 : 60 * 60_000);
     laneBreakers.set(p.id, {
       untilMs: Math.max(existing?.untilMs ?? 0, nowMs + parkMs),
       ...(preserveDisabled ? { disabledFingerprint: preserveDisabled } : {}),
@@ -1026,7 +1058,7 @@ export function noteFreeProviderFailure(
   // 5xx / network: brief park first, longer on repeats — one
   // transient failure must not hide a lane for long.
   if (!preserveDisabled) {
-    const parkMs = failures < 2 ? 10_000 : 30_000;
+    const parkMs = failures < 2 ? 5_000 : 30_000;
     laneBreakers.set(p.id, { untilMs: Math.max(existing?.untilMs ?? 0, nowMs + parkMs), updatedAtMs: nowMs });
   }
 }
@@ -1090,6 +1122,9 @@ export interface FreeProviderLaneStatus {
   id: string;
   label: string;
   configured: boolean;
+  /** Category split of the configured state (missing-key /
+   * lane-disabled / tier-disabled / expired / ...). */
+  configuredReason: FreeLaneConfiguredReason;
   available: boolean;
   trainOnPrompts: boolean;
   /** Redistribution/data-sharing caution lane (labelled, fenced
@@ -1135,6 +1170,9 @@ export function freeProviderLaneStatus(
       id: p.id,
       label: p.label,
       configured,
+      configuredReason: tierOff
+        ? 'tier-disabled'
+        : freeLaneConfiguredReason(p, env, nowMs),
       available: configured && p.id !== 'morph' && !parked,
       trainOnPrompts: p.terms.trainOnPrompts === true,
       caution: p.cautionLabel === true,
@@ -1243,6 +1281,9 @@ const DISCOVERY_TTL_MS = 60 * 60_000;
 const DISCOVERY_FAILURE_TTL_MS = 5 * 60_000;
 const DISCOVERY_TIMEOUT_MS = 8_000;
 const DISCOVERY_MODEL_CAP = 128; // all free models, not a sample
+/** Catalog payloads (Bytez/Novita) exceed the 1 MiB default JSON
+ * cap; discovery reads up to 8 MiB, still streaming-capped. */
+const DISCOVERY_BODY_CAP_BYTES = 8 * 1024 * 1024;
 
 type FetchFn = typeof fetch;
 
@@ -1267,10 +1308,34 @@ function priceValue(value: unknown): number | null {
 }
 /** Prompt+completion per-token price, or null when unpriced/partial. */
 function nestedPrice(v: unknown): number | null {
-  if (isRecord(v)) { const pm = priceValue(v.price_per_million_t ?? v.per_million); if (pm !== null) return pm / 1_000_000; return priceValue(v.price); }
+  if (isRecord(v)) {
+    const pm = priceValue(v.price_per_million_t ?? v.per_million
+      ?? v.price_per_m_decimal ?? v.price_per_million_decimal
+      ?? v.price_per_million ?? v.per_million_tokens);
+    if (pm !== null) return pm / 1_000_000;
+    return priceValue(v.price);
+  }
   return priceValue(v);
 }
+/** PublicAI/Nscale catalog shape: pricingPerMillion {input,output}
+ * (also nested under pricing, or prompt/completion spellings).
+ * Normalised to per-token prompt+completion, null when partial. */
+function pricingPerMillionPrice(entry: Record<string, unknown>): number | null {
+  const holder = isRecord(entry.pricingPerMillion) ? entry.pricingPerMillion
+    : isRecord(entry.pricing) && isRecord(entry.pricing.pricingPerMillion)
+      ? entry.pricing.pricingPerMillion : null;
+  if (!holder) return null;
+  const a = priceValue(holder.input ?? holder.prompt ?? holder.input_price);
+  const b = priceValue(holder.output ?? holder.completion ?? holder.output_price);
+  return a !== null && b !== null ? (a + b) / 1_000_000 : null;
+}
+function hasPricingPerMillion(entry: Record<string, unknown>): boolean {
+  return isRecord(entry.pricingPerMillion)
+    || (isRecord(entry.pricing) && isRecord(entry.pricing.pricingPerMillion));
+}
 function entryPrice(entry: Record<string, unknown>): number | null {
+  const perMillion = pricingPerMillionPrice(entry);
+  if (perMillion !== null) return perMillion;
   if (!isRecord(entry.pricing)) {
     const directA = priceValue(entry.input_price); const directB = priceValue(entry.output_price);
     return directA !== null && directB !== null ? directA + directB : null;
@@ -1285,6 +1350,7 @@ function entryPrice(entry: Record<string, unknown>): number | null {
 }
 function pricingMalformed(entry: Record<string, unknown>): boolean {
   // C11-M8: a pricing object present must parse fully, non-negative.
+  if (hasPricingPerMillion(entry) && pricingPerMillionPrice(entry) === null) return true;
   if (!isRecord(entry.pricing)) return false;
   return entryPrice(entry) === null;
 }
@@ -1296,6 +1362,8 @@ export function isExpiredPromoModel(id: string, nowMs: number = Date.now()): boo
 }
 /** C03-M10: any single nonzero price component vetoes free-only. */
 function hasNonzeroPriceComponent(entry: Record<string, unknown>): boolean {
+  const perMillion = pricingPerMillionPrice(entry);
+  if (perMillion !== null && perMillion > 0) return true;
   if (!isRecord(entry.pricing)) {
     const a = priceValue(entry.input_price); const b = priceValue(entry.output_price);
     return (a !== null && a > 0) || (b !== null && b > 0);
@@ -1309,9 +1377,10 @@ function truthyFlag(v: unknown): boolean {
 }
 function trainFlagOf(entry: Record<string, unknown>): boolean {
   const nested = [entry.data_policy, entry.dataPolicy, entry.privacy, entry.terms]
-    .filter(isRecord).flatMap((o) => [o.trainingPermitted, o.training_permitted, o.mayTrainOnYourPrompts, o.may_train_on_prompts, o.train_on_prompts, o.trains_on_prompts]);
+    .filter(isRecord).flatMap((o) => [o.trainingPermitted, o.training_permitted, o.mayTrainOnYourPrompts, o.may_train_on_prompts, o.train_on_prompts, o.trains_on_prompts, o.data_used_for_training, o.dataUsedForTraining]);
   return [entry.trainingPermitted, entry.training_permitted, entry.mayTrainOnYourPrompts,
-    entry.may_train_on_prompts, entry.train_on_prompts, entry.trains_on_prompts, ...nested].some(truthyFlag);
+    entry.may_train_on_prompts, entry.train_on_prompts, entry.trains_on_prompts,
+    entry.data_used_for_training, entry.dataUsedForTraining, ...nested].some(truthyFlag);
 }
 /** Reject advertised non-chat modalities (embedding/TTS/image/...). */
 function isNonChatEntry(entry: Record<string, unknown>, id: string): boolean {
@@ -1334,15 +1403,22 @@ export function parseDiscoveredModels(
 ): FreeModel[] {
   const rawData = isRecord(payload) && Array.isArray(payload.data) ? payload.data : [];
   const priceOf = (e: unknown): number => {
-    if (!isRecord(e) || !isRecord(e.pricing)) return Number.POSITIVE_INFINITY;
-    const a = Number(e.pricing.prompt ?? e.pricing.input);
-    const b = Number(e.pricing.completion ?? e.pricing.output);
-    return (Number.isFinite(a) ? a : 1e9) + (Number.isFinite(b) ? b : 1e9);
+    if (!isRecord(e)) return Number.POSITIVE_INFINITY;
+    return entryPrice(e) ?? Number.POSITIVE_INFINITY;
   };
-  // Starter-credit lanes: cheapest first, never arbitrary catalog order.
-  const data = p.freeKind === 'starter' && !p.discoverFreeOnly
-    ? [...rawData].sort((a, b) => priceOf(a) - priceOf(b))
-    : rawData;
+  const workerCount = (e: unknown): number => {
+    if (!isRecord(e)) return 0;
+    const n = Number(e.workers ?? e.worker_count ?? e.workerCount ?? e.count ?? 0);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  // Starter-credit lanes: cheapest first, never arbitrary catalog
+  // order. AI Horde: most workers first (queue latency), so the
+  // diagnose/chat head model is the one most likely to answer.
+  const data = p.id === 'aihorde'
+    ? [...rawData].sort((a, b) => workerCount(b) - workerCount(a))
+    : p.freeKind === 'starter' && !p.discoverFreeOnly
+      ? [...rawData].sort((a, b) => priceOf(a) - priceOf(b))
+      : rawData;
   const out: FreeModel[] = [];
   for (const entry of data) {
     if (!isRecord(entry) || typeof entry.id !== 'string' || !entry.id.trim() || entry.id.trim().length > 200) continue;
@@ -1356,9 +1432,18 @@ export function parseDiscoveredModels(
       ? entry.supported_parameters.filter((x): x is string => typeof x === 'string')
       : null;
     const caps = isRecord(entry.capabilities) ? entry.capabilities : null;
+    const featureList = [entry.features, entry.supported_features]
+      .flatMap((f) => (Array.isArray(f)
+        ? f.filter((x): x is string => typeof x === 'string').map((x) => x.toLowerCase())
+        : []));
+    const featureRecord = isRecord(entry.features) ? entry.features : null;
     const toolsSupported = supported?.includes('tools') === true
       || truthyFlag(entry.supports_tool_calling) || truthyFlag(entry.supports_tools)
-      || truthyFlag(caps?.tools) || truthyFlag(caps?.function_call) || truthyFlag(caps?.tool_calling);
+      || truthyFlag(caps?.tools) || truthyFlag(caps?.function_call) || truthyFlag(caps?.tool_calling)
+      // Novita advertises tool support via features[], not caps.
+      || featureList.some((f) => f === 'tools' || f === 'tool_calling' || f === 'function_calling' || f === 'function_call')
+      || truthyFlag(featureRecord?.tools) || truthyFlag(featureRecord?.tool_calling)
+      || truthyFlag(featureRecord?.function_calling);
     if (isNonChatEntry(entry, id)) continue;
     if (isExpiredPromoModel(id, nowMs)) continue; // C11-M9
     if (pricingMalformed(entry)) continue; // C11-M8
@@ -1381,6 +1466,17 @@ export function parseDiscoveredModels(
       if (trainFlagOf(entry)) continue;
       if (!toolsSupported) continue;
       out.push({ id, task: 'coding', toolCalling: 'native' });
+    } else if (p.id === 'bytez') {
+      // Bytez catalog is unpriced: the starter price gate would
+      // refuse every model. Chat-only, open-weight namespaces
+      // only — closed/proprietary prefixes are never called on
+      // the tiny credit, and a nonzero price above the starter
+      // ceiling still vetoes. Reasoning floor: Qwen3-class
+      // models think before answering.
+      if (/^(openai|anthropic|google|xai|cohere|ai21|amazon|azure|bedrock)\//i.test(id)) continue;
+      if (price !== null && price > STARTER_PRICE_CEILING_PER_TOKEN) continue;
+      if (trainFlagOf(entry)) continue;
+      out.push({ id, task: 'chat', toolCalling: 'none', maxTokensFloor: 4096 });
     } else if (p.id === 'uncloseai') {
       out.push({ id, task: 'chat', toolCalling: 'emulated', maxTokensFloor: 8000 });
     } else if (p.id === 'aihorde') {
@@ -1393,6 +1489,10 @@ export function parseDiscoveredModels(
       // the catalog as listed, bounded by caps + the 402 breaker.
       const zeroPriced = price === 0;
       const freeFlag = [entry.free, entry.is_free, entry.isFree, entry.free_tier].some(truthyFlag) || entry.access_tier === 'free' || id.endsWith('-free');
+      // xKiro: a non-free access_tier vetoes even a :free-looking
+      // id — the tier field is the billing truth on that catalog.
+      if (p.id === 'xkiro' && typeof entry.access_tier === 'string'
+        && entry.access_tier.trim().toLowerCase() !== 'free') continue;
       if (p.discoverFreeOnly) {
         if (nonzeroPriced) continue; // pricing vetoes :free/free-flag
         if (!id.endsWith(':free') && !zeroPriced && !freeFlag) continue;
@@ -1419,14 +1519,34 @@ export function parseDiscoveredModels(
         }
         out.push({ id, task: 'coding', toolCalling: 'native' });
       } else {
-        out.push({ id, task: 'chat', toolCalling: 'none' });
+        out.push({
+          id, task: 'chat', toolCalling: 'none',
+          ...(p.id === 'sealion' ? { maxTokensFloor: 4096 } : {}),
+        });
       }
     } else {
       continue;
     }
     if (out.length >= DISCOVERY_MODEL_CAP) break;
   }
-  return out;
+  // Reasoning floor: discovered reasoning/thinking models return
+  // empty content on a small max_tokens budget. Floor them in
+  // the parser so every walker/diagnose inherits it (a hard cap
+  // below the floor still wins at send time).
+  const reasoningIds = new Set<string>();
+  for (const entry of data) {
+    if (!isRecord(entry) || typeof entry.id !== 'string') continue;
+    const id = entry.id.trim();
+    if (truthyFlag(entry.reasoning) || truthyFlag(entry.thinking)
+      || truthyFlag(entry.supports_reasoning) || truthyFlag(entry.is_reasoning)
+      || /(reason|thinking|qwq|deepseek-r\d|[-_/]r1\b|glm-4\.[57])/i.test(id)) {
+      reasoningIds.add(id);
+    }
+  }
+  return out.map((m) => (reasoningIds.has(m.id) && !m.maxTokensFloor
+    && (m.maxTokensCap === undefined || m.maxTokensCap >= 4096)
+    ? { ...m, maxTokensFloor: 4096 }
+    : m));
 }
 
 export async function discoverFreeProviderModels(
@@ -1468,16 +1588,26 @@ export async function discoverFreeProviderModels(
       });
       if (!res.ok) {
         await cancelResponseBody(res);
+        console.error(`[freeProviders] discovery lane=${p.id} outcome=http-${String(res.status)} models=0`);
         setDiscoveryCache(cacheKey, { atMs: nowMs, models: [], failed: true });
         return [];
       }
-      const payload: unknown = await readCappedJson(res);
+      const payload: unknown = await readCappedJson(res, DISCOVERY_BODY_CAP_BYTES);
+      const rawCount = isRecord(payload) && Array.isArray(payload.data) ? payload.data.length : 0;
       const models = parseDiscoveredModels(p, payload, opts.nowMs ?? nowMs, laneKeyToScrub(p, env));
       if (models.length > 0) discoveryYielded.add(p.id);
-      else console.error(`[freeProviders] discovery yielded 0 usable models for lane ${p.id}`);
+      // Outcome logging: lane + counts only — never bodies/keys.
+      console.error(
+        `[freeProviders] discovery lane=${p.id} outcome=${models.length > 0 ? 'ok' : 'empty'}`
+        + ` raw=${String(rawCount)} usable=${String(models.length)}`,
+      );
       setDiscoveryCache(cacheKey, { atMs: nowMs, models, failed: models.length === 0 });
       return models;
-    } catch {
+    } catch (err) {
+      const timedOut = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+      console.error(
+        `[freeProviders] discovery lane=${p.id} outcome=${opts.signal?.aborted ? 'aborted' : timedOut ? 'timeout' : 'network'} models=0`,
+      );
       // Caller-abort failures are not cached for everyone.
       if (!opts.signal?.aborted) setDiscoveryCache(cacheKey, { atMs: nowMs, models: [], failed: true });
       return [];
@@ -1510,6 +1640,35 @@ export async function resolveFreeProviderModels(
     out.push(m);
   }
   return out;
+}
+
+/** Boot warm-up (re-created dc19c50 essential): discover every
+ * configured lane once at startup (bounded concurrency) so the
+ * first visitor turn does not pay discovery latency and lane
+ * admission knows which discovery lanes actually yield. Fire
+ * and forget at boot; never throws, never probes chat. */
+export async function warmUpFreeLanesDiscovery(
+  opts: { env?: EnvLike; fetchFn?: FetchFn } = {},
+): Promise<{ lanes: number; yielded: number }> {
+  const env = opts.env ?? process.env;
+  if (flagOff(env.FREE_TIER_ENABLED)) return { lanes: 0, yielded: 0 };
+  const lanes = configuredFreeProviders(env).filter((p) => p.discoverModels);
+  let yielded = 0;
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(3, lanes.length) }, async () => {
+    while (cursor < lanes.length) {
+      const lane = lanes[cursor] as FreeProvider;
+      cursor += 1;
+      const models = await discoverFreeProviderModels(lane, { env, fetchFn: opts.fetchFn })
+        .catch(() => []);
+      if (models.length > 0) yielded += 1;
+    }
+  });
+  await Promise.all(workers);
+  console.error(
+    `[freeProviders] discovery warm-up lanes=${String(lanes.length)} yielded=${String(yielded)}`,
+  );
+  return { lanes: lanes.length, yielded };
 }
 
 // ---------------------------------------------------------------------------
@@ -1590,6 +1749,14 @@ export function freeProviderEndpointForKeyId(
 
 export function freeProviderHeadersForKeyId(id: string | null | undefined): Record<string, string> {
   return { ...(freeProviderForKeyId(id)?.extraHeaders ?? {}) };
+}
+
+/** True when the synthetic entry's lane must be called with NO
+ * Authorization header at all (Kilo/Pollinations auth:'none').
+ * The coding loop checks this instead of sending the placeholder
+ * synthetic key as a Bearer credential. */
+export function freeProviderAuthOmittedForKeyId(id: string | null | undefined): boolean {
+  return freeProviderForKeyId(id)?.auth === 'none';
 }
 
 export function freeProviderStripParamsForKeyId(id: string | null | undefined): readonly string[] {
@@ -1690,6 +1857,10 @@ export async function buildFreeProviderKeyConfigs(
 // ---------------------------------------------------------------------------
 
 export const FREE_TIER_UNAVAILABLE_CODE = 'FREE_TIER_UNAVAILABLE';
+/** Privileged (owner/admin) auto walk found ONLY train/caution
+ * lanes configured: they are never auto-served to a privileged
+ * caller — an explicit free:<lane> pin is the consent path. */
+export const FREE_TRAIN_ONLY_PRIVILEGED_CODE = 'FREE_TRAIN_ONLY_PRIVILEGED';
 
 export interface FreeProviderChatResult {
   text: string;
@@ -1913,6 +2084,9 @@ interface FreeLaneDiagnoseResult {
    * invalid-response. Never upstream text. */
   reason?: string;
   errorCode?: string;
+  /** Allowlisted upstream error code only (scrubbed, shape-gated);
+   * never upstream message text. */
+  upstreamCode?: string;
   httpStatus?: number;
   latencyMs?: number;
   /** Served (or attempted) model id, lane-key scrubbed. */
@@ -1935,6 +2109,10 @@ const DIAGNOSE_CACHE_TTL_MS = 5 * 60_000;
 const DIAGNOSE_FORCE_COOLDOWN_MS = 30_000;
 const DIAGNOSE_CONCURRENCY = 3;
 const DIAGNOSE_LANE_TIMEOUT_MS = 10_000;
+/** Volunteer-queue lanes (AI Horde queue, UncloseAI single GPU)
+ * legitimately take longer than the standard probe budget. */
+const DIAGNOSE_SLOW_LANE_TIMEOUT_MS = 30_000;
+const DIAGNOSE_SLOW_LANES = new Set(['aihorde', 'uncloseai']);
 const DIAGNOSE_TOTAL_TIMEOUT_MS = 60_000;
 let diagnoseCache: {
   atMs: number; fingerprint: string; report: FreeLanesDiagnoseReport; fromForce: boolean;
@@ -2083,6 +2261,21 @@ function diagnoseErrorCategory(status: number): string {
   return 'upstream';
 }
 
+/** Capture ONLY an allowlisted upstream error code: short,
+ * lowercase machine-code shape, lane-key scrubbed. Message text
+ * is never read into a result or log. */
+async function readUpstreamErrorCode(
+  res: Response, p: FreeProvider, env: EnvLike,
+): Promise<string | undefined> {
+  const data: unknown = await readCappedJson(res, 16 * 1024).catch(() => null);
+  if (!isRecord(data)) return undefined;
+  const errObj = isRecord(data.error) ? data.error : null;
+  const raw = errObj?.code ?? data.code ?? errObj?.type;
+  if (typeof raw !== 'string' && typeof raw !== 'number') return undefined;
+  const code = scrubLaneKeyLiteral(String(raw).trim(), laneKeyToScrub(p, env));
+  return /^[a-z0-9][a-z0-9_.\-]{0,63}$/i.test(code) ? code : undefined;
+}
+
 async function diagnoseOneLane(
   p: FreeProvider,
   base: FreeLaneDiagnoseResult,
@@ -2091,7 +2284,11 @@ async function diagnoseOneLane(
   deadlineMs: number,
 ): Promise<FreeLaneDiagnoseResult> {
   const startedAt = Date.now();
-  const laneDeadline = Math.min(deadlineMs, startedAt + DIAGNOSE_LANE_TIMEOUT_MS);
+  const laneDeadline = Math.min(
+    deadlineMs,
+    startedAt + (DIAGNOSE_SLOW_LANES.has(p.id)
+      ? DIAGNOSE_SLOW_LANE_TIMEOUT_MS : DIAGNOSE_LANE_TIMEOUT_MS),
+  );
   const done = (patch: Partial<FreeLaneDiagnoseResult>): FreeLaneDiagnoseResult => ({
     ...base, latencyMs: Math.max(0, Date.now() - startedAt), ...patch,
   });
@@ -2124,8 +2321,7 @@ async function diagnoseOneLane(
         const rank = (m: FreeModel): number => (m.task === 'cheap' ? 0 : m.task === 'chat' ? 1 : 2);
         return rank(a) - rank(b);
       });
-    const model = models[0];
-    if (!model) {
+    if (models.length === 0) {
       // No usable model (discovery empty/failed, every model
       // expired or model-parked) is a lane failure: note it so
       // the brief breaker park makes lane status agree with
@@ -2134,90 +2330,105 @@ async function diagnoseOneLane(
       noteFreeProviderFailure(p.id, { status: 502 }, env);
       return fail({ status: 'fail', reason: 'no-models', errorCode: 'no-models' });
     }
-    const modelId = scrubbedModelId(model.id, p, env).slice(0, 200);
-    const remainingMs = laneDeadline - Date.now();
-    if (remainingMs <= 0) {
-      return fail({ status: 'fail', reason: 'timeout', errorCode: 'timeout', model: modelId });
-    }
-    const floor = model.maxTokensFloor ?? 0;
-    const maxCap = model.maxTokensCap ?? Number.MAX_SAFE_INTEGER;
-    const payload: Record<string, unknown> = {
-      model: model.id,
-      messages: [{ role: 'user', content: 'ping' }],
-      stream: false,
-      // Tiny probe: a handful of tokens, honouring a lane/model
-      // floor only where the upstream requires one to answer.
-      max_tokens: Math.min(maxCap, Math.max(floor, 16)),
-    };
-    if (!p.stripParams?.includes('reasoning_effort')) payload.reasoning_effort = 'low';
-    const attemptStartedAtMs = Date.now();
-    let res: Response;
-    try {
-      res = await fetchFn(freeProviderChatCompletionsUrl(p, env), {
-        method: 'POST',
-        redirect: 'error', // Audit5: lane Bearer credential must never ride a redirect
-        headers: laneHeaders(p, env),
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(remainingMs),
-      });
-    } catch (err) {
-      const timedOut = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
-      noteFreeProviderFailure(p.id, { model: model.id }, env);
-      const reason = timedOut ? 'timeout' : 'network';
-      return fail({ status: 'fail', reason, errorCode: reason, model: modelId });
-    }
-    if (!res.ok) {
-      const retryAfterSeconds = parseRetryAfterSeconds(res.headers.get('retry-after'));
-      await cancelResponseBody(res); // cancel, never drain/read
-      noteFreeProviderFailure(p.id, { status: res.status, retryAfterSeconds, model: model.id }, env);
-      const reason = diagnoseErrorCategory(res.status);
-      return fail({
-        status: 'fail', reason, errorCode: reason, httpStatus: res.status,
-        model: modelId,
-        ...(retryAfterSeconds ? { retryAfterSeconds } : {}),
-      });
-    }
-    const data: unknown = await readCappedJson(res).catch(() => null);
-    const choice = (data as { choices?: Array<{ message?: { content?: unknown } }> } | null)?.choices?.[0];
-    const text = contentToText(choice?.message?.content);
-    if (!text.trim()) {
-      noteFreeProviderFailure(p.id, { status: 502, model: model.id }, env);
-      const reason = data === null ? 'invalid-response' : 'empty-response';
-      return fail({ status: 'fail', reason, errorCode: reason, httpStatus: res.status, model: modelId });
-    }
-    // Auth-disable clearing, diagnose-only: noteFreeProviderSuccess
-    // never clears an auth-disable (traffic success cannot prove
-    // the rejected key works — the lane is parked, so traffic
-    // never tries it). A force probe is the one path that does
-    // try it, so when the probe returns real content with the
-    // EXACT env value that was rejected (same fingerprint) and
-    // the disable predates this attempt, the disable is stale
-    // (provider-side fix / transient 401) and is cleared here.
-    // Any other case — value rotated mid-probe, or a newer
-    // auth-disable noted by concurrent traffic during the probe
-    // — keeps the park and is reported parked below, never ok.
-    const breaker = laneBreakers.get(p.id);
-    if (breaker?.disabledFingerprint && (breaker.updatedAtMs ?? 0) <= attemptStartedAtMs) {
-      const current = p.envKeyName ? envValue(env, p.envKeyName) : '';
-      if (current && fingerprint(current) === breaker.disabledFingerprint) {
-        laneBreakers.delete(p.id);
+    // Probe up to 3 models: a 404/5xx on one model (dead id,
+    // Agnes-style rotating flash) tries the next model instead
+    // of condemning the lane; auth/billing/rate verdicts are
+    // lane-shaped and stop immediately.
+    let lastFail: FreeLaneDiagnoseResult | null = null;
+    for (const model of models.slice(0, 3)) {
+      const modelId = scrubbedModelId(model.id, p, env).slice(0, 200);
+      const floor = model.maxTokensFloor ?? 0;
+      const maxCap = model.maxTokensCap ?? Number.MAX_SAFE_INTEGER;
+      // Reasoning models burn a tiny probe budget thinking and
+      // return empty: probe at >=1024 (or the model floor), and
+      // retry once at 4x on an empty/length response.
+      let probeTokens = Math.min(maxCap, Math.max(floor, 1024));
+      for (let emptyRetry = 0; emptyRetry < 2; emptyRetry += 1) {
+        const remainingMs = laneDeadline - Date.now();
+        if (remainingMs <= 0) {
+          return lastFail ?? fail({ status: 'fail', reason: 'timeout', errorCode: 'timeout', model: modelId });
+        }
+        const payload: Record<string, unknown> = {
+          model: model.id,
+          messages: [{ role: 'user', content: 'ping' }],
+          stream: false,
+          max_tokens: probeTokens,
+        };
+        if (!p.stripParams?.includes('reasoning_effort')) payload.reasoning_effort = 'low';
+        const attemptStartedAtMs = Date.now();
+        let res: Response;
+        try {
+          res = await fetchFn(freeProviderChatCompletionsUrl(p, env), {
+            method: 'POST',
+            redirect: 'error', // Audit5: lane Bearer credential must never ride a redirect
+            headers: laneHeaders(p, env),
+            body: JSON.stringify(payload),
+            signal: AbortSignal.timeout(remainingMs),
+          });
+        } catch (err) {
+          const timedOut = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+          noteFreeProviderFailure(p.id, { model: model.id }, env);
+          const reason = timedOut ? 'timeout' : 'network';
+          return fail({ status: 'fail', reason, errorCode: reason, model: modelId });
+        }
+        if (!res.ok) {
+          const retryAfterSeconds = parseRetryAfterSeconds(res.headers.get('retry-after'));
+          const upstreamCode = await readUpstreamErrorCode(res, p, env);
+          noteFreeProviderFailure(p.id, { status: res.status, retryAfterSeconds, model: model.id }, env);
+          const reason = diagnoseErrorCategory(res.status);
+          lastFail = fail({
+            status: 'fail', reason, errorCode: reason, httpStatus: res.status,
+            model: modelId,
+            ...(upstreamCode ? { upstreamCode } : {}),
+            ...(retryAfterSeconds ? { retryAfterSeconds } : {}),
+          });
+          break; // next model only for 404/5xx (checked below)
+        }
+        const data: unknown = await readCappedJson(res).catch(() => null);
+        const choice = (data as { choices?: Array<{ message?: { content?: unknown }; finish_reason?: unknown }> } | null)?.choices?.[0];
+        const text = contentToText(choice?.message?.content);
+        if (!text.trim()) {
+          const bigger = Math.min(maxCap, Math.max(probeTokens * 4, 4096));
+          if (emptyRetry === 0 && bigger > probeTokens) {
+            probeTokens = bigger;
+            continue;
+          }
+          noteFreeProviderFailure(p.id, { status: 502, model: model.id }, env);
+          const reason = data === null ? 'invalid-response' : 'empty-response';
+          lastFail = fail({ status: 'fail', reason, errorCode: reason, httpStatus: res.status, model: modelId });
+          break;
+        }
+        // Auth-disable clearing, diagnose-only (see git history):
+        // a force probe succeeding with the EXACT rejected env
+        // value clears the stale disable; any other case keeps
+        // the park and reports parked below, never ok.
+        const breaker = laneBreakers.get(p.id);
+        if (breaker?.disabledFingerprint && (breaker.updatedAtMs ?? 0) <= attemptStartedAtMs) {
+          const current = p.envKeyName ? envValue(env, p.envKeyName) : '';
+          if (current && fingerprint(current) === breaker.disabledFingerprint) {
+            laneBreakers.delete(p.id);
+          }
+        }
+        noteFreeProviderSuccess(p.id, attemptStartedAtMs, model.id);
+        const servedRaw = (data as { model?: unknown } | null)?.model;
+        const served = typeof servedRaw === 'string' && servedRaw.trim()
+          ? scrubbedModelId(servedRaw.trim(), p, env).slice(0, 200)
+          : modelId;
+        const stillParked = diagnoseBreakerParked(p, env, Date.now());
+        if (stillParked.parked) {
+          return done({
+            status: 'parked', reason: stillParked.reason, errorCode: stillParked.reason,
+            httpStatus: res.status, model: served, available: false, parked: true,
+            ...(stillParked.retryAfterSeconds
+              ? { retryAfterSeconds: stillParked.retryAfterSeconds } : {}),
+          });
+        }
+        return done({ status: 'ok', httpStatus: res.status, model: served, available: true, parked: false });
       }
+      const status = lastFail?.httpStatus ?? 0;
+      if (!(status === 404 || status >= 500)) break;
     }
-    noteFreeProviderSuccess(p.id, attemptStartedAtMs, model.id);
-    const servedRaw = (data as { model?: unknown } | null)?.model;
-    const served = typeof servedRaw === 'string' && servedRaw.trim()
-      ? scrubbedModelId(servedRaw.trim(), p, env).slice(0, 200)
-      : modelId;
-    const stillParked = diagnoseBreakerParked(p, env, Date.now());
-    if (stillParked.parked) {
-      return done({
-        status: 'parked', reason: stillParked.reason, errorCode: stillParked.reason,
-        httpStatus: res.status, model: served, available: false, parked: true,
-        ...(stillParked.retryAfterSeconds
-          ? { retryAfterSeconds: stillParked.retryAfterSeconds } : {}),
-      });
-    }
-    return done({ status: 'ok', httpStatus: res.status, model: served, available: true, parked: false });
+    return lastFail ?? fail({ status: 'fail', reason: 'no-models', errorCode: 'no-models' });
   } finally {
     laneInFlight.set(p.id, Math.max(0, (laneInFlight.get(p.id) ?? 1) - 1));
   }
@@ -2283,8 +2494,12 @@ export async function diagnoseFreeLanes(opts: {
       const base = results[index] as FreeLaneDiagnoseResult;
       if (!s.configured) {
         base.status = 'not-configured';
-        base.reason = 'not-configured';
-        base.errorCode = 'not-configured';
+        // Split cause (missing-key vs lane-disabled vs expired
+        // ...): LongCat missing its key must not read the same
+        // as a kill-switched lane. Category only.
+        base.reason = s.configuredReason === 'configured'
+          ? 'not-configured' : s.configuredReason;
+        base.errorCode = base.reason;
         return;
       }
       if (p.id === 'morph') {
@@ -4881,6 +5096,18 @@ export async function freeProviderChatCompletion(
     );
   }
   if (lanes.length === 0 || attemptStatuses.length === 0) {
+    // Privileged auto with only train/caution lanes configured:
+    // distinct code so the caller can ask for an explicit pin
+    // instead of reading a generic outage.
+    if (input.privileged === true && lanes.length === 0
+      && !freeChatPreferredLaneId(input.requestedModel)
+      && configuredFreeProviders(env, opts.nowMs ?? Date.now())
+        .some((p) => p.id !== 'morph' && isFreeTrainOrCautionLane(p))) {
+      throw new FreeChatCompletionError(
+        'Only train/caution free lanes are configured; pin one explicitly (free:<laneId>) to use it.',
+        FREE_TRAIN_ONLY_PRIVILEGED_CODE, 503, retryAfterSeconds ?? 120,
+      );
+    }
     // Kill switch / nothing configured / every lane parked or full.
     throw new FreeChatCompletionError(
       FREE_TIER_UNAVAILABLE_MESSAGE_BN,

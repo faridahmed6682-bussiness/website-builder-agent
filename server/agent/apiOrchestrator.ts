@@ -30,7 +30,7 @@ import {
 import {
   isFreeTierConfigured, isFreeTierKeyId, freeProviderIdForKeyId,
   freeProviderForKeyId, freeProviderKeyPriority,
-  freeProviderEndpointForKeyId, freeProviderHeadersForKeyId,
+  freeProviderEndpointForKeyId, freeProviderHeadersForKeyId, freeProviderAuthOmittedForKeyId,
   freeProviderStripParamsForKeyId, isFreeLaneModel,
   isFreeProviderCircuitOpen, noteFreeProviderFailure,
   noteFreeProviderSuccess, buildFreeProviderKeyConfigs, noteFreeProviderAttempt, freeProviderById,
@@ -7235,7 +7235,8 @@ export async function runReviewerPass(
     const res = await providerEndpointFetch(trackedKey?.provider ?? '', endpoint, {
       method: 'POST',
       headers: {
-        'Authorization': `Bearer ${apiKey}`,
+        ...(freeProviderAuthOmittedForKeyId(trackedKey?.id)
+          ? {} : { 'Authorization': `Bearer ${apiKey}` }),
         'Content-Type': 'application/json',
         ...headers,
       },
@@ -7605,6 +7606,14 @@ async function streamOpenAICompatibleInner(
     ]
     : [];
   let targetModel = model;
+  // Auth-none free lanes (Kilo) must receive NO Authorization
+  // header — the placeholder synthetic key is not a credential.
+  const loopHeaders = (): Record<string, string> => ({
+    ...(freeProviderAuthOmittedForKeyId(trackedKey?.id)
+      ? {} : { 'Authorization': `Bearer ${apiKey}` }),
+    'Content-Type': 'application/json',
+    ...headers,
+  });
   let toolsEnabled = allowTools;
   let committedText = checkpoint?.committedText ?? '';
   let didMutateFiles = checkpoint?.didMutateFiles ?? false;
@@ -8179,11 +8188,7 @@ async function streamOpenAICompatibleInner(
       try {
         let res = await providerEndpointFetch(trackedKey?.provider ?? '', endpoint, {
           method: 'POST',
-          headers: {
-            'Authorization': `Bearer ${apiKey}`,
-            'Content-Type': 'application/json',
-            ...headers
-          },
+          headers: loopHeaders(),
           signal: turnAbort.signal,
           body: buildPayload(targetModel, sendToolsThisRound)
         }, trackedKey?.baseUrl);
@@ -8233,11 +8238,7 @@ async function streamOpenAICompatibleInner(
             });
             res = await providerEndpointFetch(trackedKey?.provider ?? '', endpoint, {
               method: 'POST',
-              headers: {
-                'Authorization': `Bearer ${apiKey}`,
-                'Content-Type': 'application/json',
-                ...headers
-              },
+              headers: loopHeaders(),
               signal: turnAbort.signal,
               body: buildPayload(targetModel, sendToolsThisRound)
             }, trackedKey?.baseUrl);
@@ -8257,11 +8258,7 @@ The server will execute it immediately and send back the result so you can conti
             });
             res = await providerEndpointFetch(trackedKey?.provider ?? '', endpoint, {
               method: 'POST',
-              headers: {
-                'Authorization': `Bearer ${apiKey}`,
-                'Content-Type': 'application/json',
-                ...headers
-              },
+              headers: loopHeaders(),
               signal: turnAbort.signal,
               body: buildPayload(targetModel, false)
             }, trackedKey?.baseUrl);
@@ -8273,11 +8270,7 @@ The server will execute it immediately and send back the result so you can conti
             });
             res = await providerEndpointFetch(trackedKey?.provider ?? '', endpoint, {
               method: 'POST',
-              headers: {
-                'Authorization': `Bearer ${apiKey}`,
-                'Content-Type': 'application/json',
-                ...headers
-              },
+              headers: loopHeaders(),
               signal: turnAbort.signal,
               body: buildPayload(targetModel, sendToolsThisRound)
             }, trackedKey?.baseUrl);
@@ -8295,11 +8288,7 @@ The server will execute it immediately and send back the result so you can conti
               switchModel(next.model, `OpenRouter provider error (${String(res.status)})`);
               res = await providerEndpointFetch(trackedKey?.provider ?? '', endpoint, {
                 method: 'POST',
-                headers: {
-                  'Authorization': `Bearer ${apiKey}`,
-                  'Content-Type': 'application/json',
-                  ...headers
-                },
+                headers: loopHeaders(),
                 signal: turnAbort.signal,
                 body: buildPayload(targetModel, sendToolsThisRound)
               }, trackedKey?.baseUrl);
@@ -8317,11 +8306,7 @@ The server will execute it immediately and send back the result so you can conti
               switchModel(next.model, `FreeLLMAPI error (${String(res.status)})`);
               res = await providerEndpointFetch(trackedKey?.provider ?? '', endpoint, {
                 method: 'POST',
-                headers: {
-                  'Authorization': `Bearer ${apiKey}`,
-                  'Content-Type': 'application/json',
-                  ...headers
-                },
+                headers: loopHeaders(),
                 signal: turnAbort.signal,
                 body: buildPayload(targetModel, sendToolsThisRound)
               }, trackedKey?.baseUrl);
@@ -8331,11 +8316,7 @@ The server will execute it immediately and send back the result so you can conti
                 switchModel(strategies[round % strategies.length], 'FreeLLMAPI error — rotating auto strategy');
                 res = await providerEndpointFetch(trackedKey?.provider ?? '', endpoint, {
                   method: 'POST',
-                  headers: {
-                    'Authorization': `Bearer ${apiKey}`,
-                    'Content-Type': 'application/json',
-                    ...headers
-                  },
+                  headers: loopHeaders(),
                   signal: turnAbort.signal,
                   body: buildPayload(targetModel, sendToolsThisRound)
                 }, trackedKey?.baseUrl);

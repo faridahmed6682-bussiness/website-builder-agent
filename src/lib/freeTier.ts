@@ -48,6 +48,7 @@ export interface FreeLaneStatus {
   id: string;
   label: string;
   configured: boolean;
+  configuredReason?: string;
   available: boolean;
   trainOnPrompts: boolean;
   caution: boolean;
@@ -71,6 +72,7 @@ export interface FreeLaneDiagnoseResult {
   status: 'ok' | 'fail' | 'parked' | 'not-configured' | 'skipped';
   reason?: string;
   errorCode?: string;
+  upstreamCode?: string;
   httpStatus?: number;
   latencyMs?: number;
   model?: string;
@@ -100,11 +102,14 @@ function parseFreeLanesDiagnose(payload: unknown): FreeLanesDiagnoseReport | nul
       id: l.id as string,
       label: (l.label as string).slice(0, 80),
       configured: l.configured as boolean,
+      ...(typeof l.configuredReason === 'string' && /^[a-z][a-z-]*$/.test(l.configuredReason)
+        ? { configuredReason: l.configuredReason } : {}),
       available: l.available === true,
       parked: l.parked === true,
       status: l.status as FreeLaneDiagnoseResult['status'],
       ...(typeof l.reason === 'string' && /^[a-z][a-z-]*$/.test(l.reason) ? { reason: l.reason } : {}),
       ...(typeof l.errorCode === 'string' && /^[a-z][a-z-]*$/.test(l.errorCode) ? { errorCode: l.errorCode } : {}),
+      ...(typeof l.upstreamCode === 'string' && /^[a-z0-9][a-z0-9_.-]{0,63}$/i.test(l.upstreamCode) ? { upstreamCode: l.upstreamCode } : {}),
       ...(asNonNegativeInt(l.httpStatus) !== undefined ? { httpStatus: asNonNegativeInt(l.httpStatus) } : {}),
       ...(asNonNegativeInt(l.latencyMs) !== undefined ? { latencyMs: asNonNegativeInt(l.latencyMs) } : {}),
       ...(typeof l.model === 'string' && l.model ? { model: l.model.slice(0, 200) } : {}),

@@ -101,7 +101,7 @@ import { addRouterKey, addRouterKeysBulk, isRouterKeyDuplicate, invalidatePoolDu
 import { classifyTask } from './server/agent/llmClient.ts';
 import { freeTierEnabled, shouldApplyFreeTierCaps, admitFreeTurn, releaseFreeSlot, ensureFreeTierCapsReady, noteFreeTierOwnerTurnStart, noteFreeTierOwnerTurnEnd, touchFreeTierOwnerTurn, touchFreeSlot, freeTierVisitorStatus, recordFreeTurnUsage, FREE_TIER_MESSAGES } from './server/agent/freeTierCaps.ts';
 import { FREE_CHAT_MAX_BODY_BYTES, createFreeChatBodyParser, registerFreeChatRoute } from './server/agent/freeChatRoute.ts';
-import { freeProviderById, freeProviderLaneStatus, diagnoseFreeLanes, isFreeProviderLaneConfigured, normalizePreferredFreeLaneId, validateFreeProviderRegistryAtBoot, isFreeTierConfigured } from './server/agent/freeProviders.ts';
+import { freeProviderById, freeProviderLaneStatus, diagnoseFreeLanes, isFreeProviderLaneConfigured, normalizePreferredFreeLaneId, validateFreeProviderRegistryAtBoot, isFreeTierConfigured, warmUpFreeLanesDiscovery } from './server/agent/freeProviders.ts';
 import { recordKeySuccess, recordKeyFailure, normalizeKeyGroup, isKeyUsable, reserveDailyUse, refundDailyUse, setProjectId, setKeyGroup, leaseKey, releaseKey } from './server/agent/keyState.ts';
 export { normalizeKeyGroup } from './server/agent/keyState.ts';
 import {
@@ -11231,6 +11231,9 @@ service cloud.firestore {
   // the same promise before admission, so a slow hydrate delays
   // only the first free turn, never boot or the owner path.
   validateFreeProviderRegistryAtBoot();
+  // Boot warm-up: discover configured free lanes once (bounded,
+  // fire-and-forget) so first visitor turns skip discovery lag.
+  if (freeTierEnabled()) void warmUpFreeLanesDiscovery().catch(() => undefined);
   if (freeTierEnabled()) void ensureFreeTierCapsReady();
 
   wireNexusScheduler();
