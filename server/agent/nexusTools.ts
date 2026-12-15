@@ -23,7 +23,7 @@ import { pushFilesToGitHub, resolveGitHubToken, sanitizeRepoPath, containsKeyMat
 import { mintGitHubAppInstallationToken } from './githubAppToken.ts';
 import { isOwnerPairing } from './pairingRegistry.ts';
 import { normalizePairingId } from './githubAuth.ts';
-import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, getLiveSnapshot, getLiveHistory, isLiveRef, snapshotHasRef, isPoolFullError, isWorkerPausedError, isWorkerBodyTooLargeError, liveFindText, livePageText, getLiveSessionCookies, setLiveSessionCookies, adoptLiveSession, livePermissionLabel, liveReaderText, liveSetViewport, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_PAGE_TEXT_CHARS, canAccessLiveSession, validateLiveUrl, normalizeBrowserUrl, assertLiveStartCookieStoreAllowed } from './browserWorker.ts';
+import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, getLiveSnapshot, getLiveHistory, isLiveRef, snapshotHasRef, isPoolFullError, isWorkerPausedError, isWorkerBodyTooLargeError, liveFindText, livePageText, getLiveSessionCookies, setLiveSessionCookies, adoptLiveSession, livePermissionLabel, liveReaderText, liveSetViewport, liveSetDeviceMode, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_PAGE_TEXT_CHARS, canAccessLiveSession, validateLiveUrl, normalizeBrowserUrl, assertLiveStartCookieStoreAllowed } from './browserWorker.ts';
 import { translateLivePage, normalizeTranslateLang, TRANSLATE_TARGET_LANGS } from './liveTranslate.ts';
 import { searchWeb, formatSearchResults } from './webSearch.ts';
 import { chatOnce, codingChain } from './llmClient.ts';
@@ -1311,7 +1311,7 @@ export const nexusTools: FunctionDeclaration[] = [
   },
   {
     name: 'browser_viewport',
-    description: 'Switch the live browser tab between desktop width (1366px) and mobile width (360px) (browser_goto first) — check how the page looks on a phone. Only the layout width changes: the worker is still a desktop Chromium (no touch, no mobile user agent), so this is a width check, not full mobile emulation. Needs BROWSER_WORKER_URL + BROWSER_WORKER_KEY.',
+    description: 'Switch the live browser tab between desktop mode (1366px + desktop user agent) and mobile mode (360px + mobile user agent + touch) (browser_goto first) — check how the page looks on a phone, or force the desktop site. A custom width/height is a plain resize. Needs BROWSER_WORKER_URL + BROWSER_WORKER_KEY.',
     parameters: { type: Type.OBJECT, properties: {
       preset: S('Viewport preset: "mobile" (360px wide) or "desktop" (1366px wide).'),
       width: I('Custom width in px (200–2000) — overrides preset when given.'),
@@ -4710,9 +4710,9 @@ async function execBrowserTranslate(args: ToolArgs, execCtx?: LiveExecCtx): Prom
 }
 
 /** Switch the live tab's viewport: preset mobile (360x800) /
- * desktop (1366x768), or a custom width/height. Honest limit in
- * the message: layout width only — still desktop Chromium, no
- * touch / mobile user agent. */
+ * desktop (1366x768) device mode (viewport + UA + touch), or a
+ * custom width/height resize. Honest limit in the message:
+ * uaApplied says whether the worker really switched the UA. */
 async function execBrowserViewport(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   const { tab, error } = resolveLiveTab(execCtx, args.tab);
   if (!tab) return { error };
@@ -4744,9 +4744,17 @@ async function execBrowserViewport(args: ToolArgs, execCtx?: LiveExecCtx): Promi
     return { error: `browser_viewport preset must be "mobile" or "desktop", got "${preset}".` };
   }
   try {
-    const applied = await liveSetViewport(id, width, height);
     const n = liveTabNumber(execCtx, tab);
-    return { success: true, message: `Live browser tab ${String(n)} is now ${String(applied.width)}x${String(applied.height)} (layout width only — the worker is still a desktop Chromium, no touch / mobile user agent).`, liveSessionId: id };
+    if (hasCustomWidth && hasCustomHeight) {
+      const applied = await liveSetViewport(id, width, height);
+      return { success: true, message: `Live browser tab ${String(n)} is now ${String(applied.width)}x${String(applied.height)} (custom size — user agent unchanged).`, liveSessionId: id };
+    }
+    const mode = preset === 'mobile' ? 'mobile' : 'desktop';
+    const applied = await liveSetDeviceMode(id, mode);
+    const uaNote = applied.uaApplied
+      ? `${mode} user agent applied`
+      : 'layout width only — the worker did not apply the user agent yet';
+    return { success: true, message: `Live browser tab ${String(n)} is now in ${mode} mode, ${String(applied.width)}x${String(applied.height)} (${uaNote}).`, liveSessionId: id };
   } catch (err: unknown) {
     return { error: livePausedError(err) ?? errMsg(err) };
   }

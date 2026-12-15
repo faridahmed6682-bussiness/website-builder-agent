@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Globe, Hand, Bot, X, RefreshCw, AlertTriangle, MousePointerClick, Keyboard, Maximize2, Minimize2, ChevronDown, ChevronRight, Plus, CornerDownLeft, Send, StretchHorizontal, ArrowRight, ArrowLeft, RotateCw, Search, ChevronUp, Copy, Check, Upload, Download, ExternalLink, MapPin, Camera, Mic, Bell, BookOpen, Languages, Printer, FileDown, Shield, Smartphone, Monitor, History } from 'lucide-react';
+import { Globe, Hand, Bot, X, RefreshCw, AlertTriangle, MousePointerClick, Keyboard, Maximize2, Minimize2, ChevronDown, ChevronRight, Plus, CornerDownLeft, Send, StretchHorizontal, ArrowRight, ArrowLeft, RotateCw, Search, ChevronUp, Copy, Check, Upload, Download, ExternalLink, MapPin, Camera, Mic, Bell, BookOpen, Languages, Printer, FileDown, Shield, Smartphone, Monitor, History, Cookie } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { GoogleCookieImport, SiteCookieImport } from './GoogleCookieImport';
 import { BrowserProfilePanel } from './BrowserProfilePanel';
@@ -218,6 +218,23 @@ interface LivePopupItem {
   url: string;
   title: string;
   openerSessionId: string;
+  /** OAuth / sign-in window (server-flagged, or matched locally for
+   * WS notices) — banner says "Login window" so it is not dismissed
+   * as an ad popup mid-sign-in. */
+  isLogin?: boolean;
+}
+
+/** Local mirror of the server's login-popup heuristic, for WS popup
+ * notices that arrive before the next popups poll. */
+function looksLikeLoginPopup(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const labels = parsed.hostname.toLowerCase().split('.');
+    if (labels.some((l) => l === 'accounts' || l === 'login' || l === 'auth' || l === 'oauth' || l === 'sso' || l === 'signin')) return true;
+    return /(^|\/|[-_])(oauth2?|login|signin|sign-in|auth)(\/|[-_]|$)/i.test(parsed.pathname);
+  } catch {
+    return false;
+  }
 }
 
 /** One permission request waiting on a tab (Phase 5): the page asked
@@ -382,6 +399,9 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   const [translateBusy, setTranslateBusy] = useState(false);
   const [pdfBusy, setPdfBusy] = useState(false);
   const [adblockById, setAdblockById] = useState<Record<string, boolean>>({});
+  // Third-party cookies: per tab, default OFF (safe) — only turned
+  // on when a sign-in / embedded flow needs them.
+  const [thirdPartyCookiesById, setThirdPartyCookiesById] = useState<Record<string, boolean>>({});
   const [viewportMobileById, setViewportMobileById] = useState<Record<string, boolean>>({});
   const [historyOpen, setHistoryOpen] = useState(false);
   // R2-P2-S25-L17: query strings (signed/tokenised URLs) never persist.
@@ -741,6 +761,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           sessionId: typeof p.sessionId === 'string' ? p.sessionId : '',
           url: typeof p.url === 'string' ? p.url : '',
           title: typeof p.title === 'string' ? p.title : '',
+          isLogin: p.isLogin === true,
         }))
         .filter((p) => p.sessionId !== '');
       // Prune dismissed entries whose opener tab is gone.
@@ -1199,11 +1220,15 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             const popupId = msg.sessionId;
             const popupUrl = msg.url || '';
             const popupTitle = msg.title || '';
+            // Popup origin fence (client mirror of the server's):
+            // a WS notice bypasses the popups poll, so never offer
+            // a non-http(s) popup (file:/javascript:/data:) here.
+            if (popupUrl && popupUrl !== 'about:blank' && !/^https?:\/\//i.test(popupUrl)) return;
             setPendingPopups((prev) => {
               if (prev.some((p) => p.sessionId === popupId)) return prev;
               if (tabsRef.current.some((t) => t.id === popupId)) return prev;
               if (dismissedPopupsRef.current[popupId]) return prev;
-              return [...prev, { sessionId: popupId, url: popupUrl, title: popupTitle, openerSessionId: opener }];
+              return [...prev, { sessionId: popupId, url: popupUrl, title: popupTitle, openerSessionId: opener, isLogin: looksLikeLoginPopup(popupUrl) }];
             });
             return;
           }
@@ -1965,9 +1990,30 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     }
   }, [activeTab, adblockById, showNotice]);
 
-  // Phase 6 — one-tap viewport switch (per tab): desktop 1366px ↔
-  // mobile 360px. Layout width only — the worker stays a desktop
-  // Chromium (no touch / mobile user agent). Pause-gated, like the
+  // Third-party cookies toggle (per tab, default off). Enabling
+  // lets other sites set/read cookies inside this tab (needed by
+  // some sign-in flows; also allows cross-site tracking here).
+  const handleThirdPartyCookiesToggle = useCallback(async (): Promise<void> => {
+    if (!activeTab) return;
+    const next = !(thirdPartyCookiesById[activeTab.id] ?? false);
+    try {
+      const json = await postLive('third-party-cookies', { sessionId: activeTab.id, enabled: next });
+      const applied = typeof json.enabled === 'boolean' ? json.enabled : next;
+      setThirdPartyCookiesById((prev) => ({ ...prev, [activeTab.id]: applied }));
+      showNotice(applied
+        ? 'Third-party cookies on for this tab — sign-in windows can work; other sites can track this tab.'
+        : 'Third-party cookies off for this tab.');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not toggle third-party cookies.';
+      if (/session is gone/i.test(msg)) setSessionGone(true);
+      else showNotice(isPausedError(err) ? 'Paused while you drive' : msg);
+    }
+  }, [activeTab, thirdPartyCookiesById, showNotice]);
+
+  // Desktop/mobile mode switch (per tab): desktop 1366px + desktop
+  // user agent ↔ mobile 360px + mobile user agent + touch. The
+  // route reports uaApplied honestly — an older worker applies the
+  // width only, and the notice says so. Pause-gated, like the
   // other action verbs.
   const handleViewportToggle = useCallback(async (): Promise<void> => {
     if (!activeTab) return;
@@ -1977,7 +2023,10 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       const width = typeof json.width === 'number' ? json.width : 0;
       const isMobile = width > 0 ? width < 1000 : nextMobile;
       setViewportMobileById((prev) => ({ ...prev, [activeTab.id]: isMobile }));
-      showNotice(isMobile ? 'Mobile width (360px) — layout check only.' : 'Desktop width (1366px).');
+      const uaApplied = json.uaApplied === true;
+      showNotice(isMobile
+        ? (uaApplied ? 'Mobile mode (360px + mobile user agent).' : 'Mobile width (360px) — worker has no user-agent switch yet.')
+        : (uaApplied ? 'Desktop mode (1366px + desktop user agent).' : 'Desktop width (1366px) — worker has no user-agent switch yet.'));
       await fetchHistory(activeTab.id);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Could not change the viewport.';
@@ -2003,7 +2052,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       {activePopups.map((popup) => (
         <div key={popup.sessionId} className="flex items-center gap-3 px-3 py-1.5 bg-amber-950/60 border-b border-amber-900/60">
           <ExternalLink className="w-3.5 h-3.5 text-amber-300 flex-shrink-0" />
-          <span className="flex-1 min-w-0 truncate text-[11px] text-amber-200">Popup: {bannerHost(popup.url) || popup.title || 'new window'}</span>
+          <span className="flex-1 min-w-0 truncate text-[11px] text-amber-200">{popup.isLogin ? 'Login window' : 'Popup'}: {bannerHost(popup.url) || popup.title || 'new window'}{popup.isLogin ? ' — open it to finish signing in' : ''}</span>
           <button
             onClick={() => void handleOpenPopup(popup)}
             disabled={popupBusy}
@@ -2610,10 +2659,21 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             onClick={() => void handleViewportToggle()}
             disabled={userInputLocked}
             className={cn("p-1.5 rounded-lg transition-colors cursor-pointer flex-shrink-0 disabled:opacity-40", viewportMobileById[activeTab.id] ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white")}
-            title={viewportMobileById[activeTab.id] ? 'Mobile width (360px) — tap for desktop width' : 'Desktop width (1366px) — tap for mobile width (360px)'}
-            aria-label={viewportMobileById[activeTab.id] ? 'Mobile width (360px) — tap for desktop width' : 'Desktop width (1366px) — tap for mobile width (360px)'}
+            title={viewportMobileById[activeTab.id] ? 'Mobile mode (360px) — tap for desktop mode' : 'Desktop mode (1366px) — tap for mobile mode (360px)'}
+            aria-label={viewportMobileById[activeTab.id] ? 'Mobile mode (360px) — tap for desktop mode' : 'Desktop mode (1366px) — tap for mobile mode (360px)'}
           >
             {viewportMobileById[activeTab.id] ? <Smartphone className="w-4 h-4" /> : <Monitor className="w-4 h-4" />}
+          </button>
+        )}
+        {activeTab && (
+          <button
+            onClick={() => void handleThirdPartyCookiesToggle()}
+            disabled={userInputLocked}
+            className={cn("p-1.5 rounded-lg transition-colors cursor-pointer flex-shrink-0 disabled:opacity-40", thirdPartyCookiesById[activeTab.id] ? "bg-amber-600 text-white" : "text-slate-400 hover:text-white")}
+            title={thirdPartyCookiesById[activeTab.id] ? 'Third-party cookies ON for this tab — tap to turn off' : 'Third-party cookies off (safe) — tap to allow for sign-in windows'}
+            aria-label={thirdPartyCookiesById[activeTab.id] ? 'Third-party cookies on for this tab — tap to turn off' : 'Allow third-party cookies for this tab'}
+          >
+            <Cookie className="w-4 h-4" />
           </button>
         )}
         {/* Hidden picker for the upload button above — reset on change

@@ -68,7 +68,7 @@ function assertAbsent(haystack: string, needle: string, where: string): void {
 check('S05 M-A: browser toolbar buttons carry aria-labels', () => {
   assertPresent(PANEL, "aria-label={tabs.length >= MAX_LIVE_TABS ? POOL_FULL_MSG : 'Open a new live tab'}", 'new-tab button');
   assertPresent(PANEL, "aria-label={adblockById[activeTab.id] ? 'Ads blocked — tap to allow ads again' : 'Block ads and trackers'}", 'ad-block button');
-  assertPresent(PANEL, "aria-label={viewportMobileById[activeTab.id] ? 'Mobile width (360px) — tap for desktop width' : 'Desktop width (1366px) — tap for mobile width (360px)'}", 'viewport button');
+  assertPresent(PANEL, "aria-label={viewportMobileById[activeTab.id] ? 'Mobile mode (360px) — tap for desktop mode' : 'Desktop mode (1366px) — tap for mobile mode (360px)'}", 'viewport button');
   assertPresent(PANEL, "aria-label={activeTab ? 'Go' : 'Start browsing'}", 'Go button');
   assertPresent(PANEL, "aria-label={fitWidth ? 'Fit screen — show the whole page' : 'Fit width — fill the screen width'}", 'fit-width buttons');
   assertPresent(PANEL, "aria-label={isFullscreen ? 'Exit fullscreen (Esc)' : 'Fullscreen — fill the whole screen (Esc to exit)'}", 'fullscreen button');

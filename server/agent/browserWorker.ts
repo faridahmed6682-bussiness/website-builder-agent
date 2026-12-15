@@ -8,7 +8,7 @@ import fs from 'fs';
 import path from 'path';
 import { getServerAuthToken, SERVER_AUTH_COOKIE, PAIRING_COOKIE } from "../auth.ts";
 import { isOwnerPairing } from './pairingRegistry.ts';
-import { fetchUrlRefusal } from './ssrfFetch.ts';
+import { fetchUrlRefusal, isPrivateOrReservedIp } from './ssrfFetch.ts';
 import { isOwnerKey, ownerMatches, LEGACY_OWNER } from './sessionOwnership.ts';
 import { CoalescingMirrorSaver, type CloudMirror, type MirrorFlushStatus } from './cloudMirror.ts';
 import { atomicWriteFileSync, readFileSyncCapped } from './atomicFile.ts';
@@ -2424,8 +2424,9 @@ export const LIVE_ACTION_ALLOWLIST: Record<string, string[] | undefined> = {
   // bypassed the large-transfer semaphore. Internal callers use
   // liveAction directly (find/reader evaluate, livePagePdf pdf) and
   // the panel prints through the wrapped GET /pdf route.
-  viewport: ['width', 'height'],
+  viewport: ['width', 'height', 'mode'],
   adblock: ['enabled'],
+  'third-party-cookies': ['enabled'],
 };
 
 export function validateLiveAction(
@@ -2486,9 +2487,16 @@ export function validateLiveAction(
         || (body.height as number) < MIN_LIVE_VIEWPORT || (body.height as number) > MAX_LIVE_VIEWPORT) {
         return { error: `Viewport must be ${String(MIN_LIVE_VIEWPORT)}–${String(MAX_LIVE_VIEWPORT)} px on each side.` };
       }
+      // Desktop/mobile mode is an enum only — the user-agent string
+      // itself is chosen server-side (liveAction enriches it), so a
+      // caller can never inject an arbitrary UA through this route.
+      if (body.mode !== undefined && body.mode !== 'desktop' && body.mode !== 'mobile') {
+        return { error: 'viewport mode must be "desktop" or "mobile"' };
+      }
       break;
     case 'adblock':
-      if (typeof body.enabled !== 'boolean') return { error: 'adblock requires enabled (boolean)' };
+    case 'third-party-cookies':
+      if (typeof body.enabled !== 'boolean') return { error: `${action} requires enabled (boolean)` };
       break;
     default:
       break;
@@ -2520,10 +2528,26 @@ export async function liveAction(
     }
     await assertBrowserNavigationUrl(payload.url, { allowAboutBlank: true });
   }
+  // Desktop/mobile mode: enrich a viewport+mode payload with the
+  // server-chosen UA/touch fields (overriding anything a caller put
+  // there — the route allowlist already strips them). An older
+  // worker ignores the extra fields and applies the size only;
+  // liveSetDeviceMode reports that honestly via uaApplied.
+  let effectivePayload = payload;
+  if (action === 'viewport' && payload && (payload.mode === 'desktop' || payload.mode === 'mobile')) {
+    const preset = deviceModePreset(payload.mode);
+    effectivePayload = {
+      ...payload,
+      userAgent: preset.userAgent,
+      isMobile: preset.isMobile,
+      hasTouch: preset.hasTouch,
+      deviceScaleFactor: preset.deviceScaleFactor,
+    };
+  }
   return liveSessionJsonFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/action`, {
     method: 'POST',
     ...(opts.signal ? { signal: opts.signal } : {}),
-    body: JSON.stringify({ action, ...(payload || {}) }),
+    body: JSON.stringify({ action, ...(effectivePayload || {}) }),
     // R2-P2-S08-M4: only the PDF action may return a huge body.
     ...(action === 'pdf' ? { maxBodyChars: MAX_WORKER_PDF_JSON_BODY_CHARS } : {}),
   }, 30000);
@@ -3332,6 +3356,52 @@ export interface LivePopup {
   sessionId: string;
   url: string;
   title: string;
+  /** True when the popup looks like an OAuth / sign-in window
+   * (accounts./login./auth. host or an oauth/login path) — the
+   * panel labels it a login window so the user knows to open it
+   * and finish signing in there. */
+  isLogin?: boolean;
+}
+
+/** Popup origin fence: a popup URL comes from the page/worker, so
+ * it is untrusted. Only http(s) (or about:blank / not-yet-navigated)
+ * popups on public hosts with standard ports are ever offered for
+ * adoption — file:/javascript:/data:, credential-bearing URLs
+ * (secret leak into banners/logs), localhost and private/reserved
+ * IP literals (SSRF into the worker's network) are refused. DNS
+ * rebinding to a private answer remains the worker-side
+ * interception half, same residual as assertBrowserNavigationUrl. */
+export function popupUrlAllowed(rawUrl: string): boolean {
+  if (rawUrl === '' || rawUrl === 'about:blank') return true;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) return false;
+  if (parsed.username || parsed.password) return false;
+  if (parsed.port && parsed.port !== '80' && parsed.port !== '443') return false;
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (host === 'localhost' || host.endsWith('.localhost')) return false;
+  // isPrivateOrReservedIp fails closed on non-IPs, so only judge
+  // IP literals here; hostnames are the worker-side DNS half.
+  const isIpLiteral = host.includes(':') || /^[0-9.]+$/.test(host);
+  if (isIpLiteral && isPrivateOrReservedIp(host)) return false;
+  return true;
+}
+
+/** Heuristic: does this popup look like an OAuth / sign-in window? */
+export function isLoginPopupUrl(rawUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  const labels = parsed.hostname.toLowerCase().split('.');
+  if (labels.some((l) => l === 'accounts' || l === 'login' || l === 'auth' || l === 'oauth' || l === 'sso' || l === 'signin')) return true;
+  return /(^|\/|[-_])(oauth2?|login|signin|sign-in|auth)(\/|[-_]|$)/i.test(parsed.pathname);
 }
 
 export interface LivePermissionRequest {
@@ -3368,7 +3438,11 @@ export async function listLivePopups(sessionId: string): Promise<LivePopup[]> {
       url: (strField(p, 'url') || '').slice(0, 2048),
       title: (strField(p, 'title') || '').slice(0, 300),
     }))
-    .filter((p) => p.sessionId !== '');
+    .filter((p) => p.sessionId !== '')
+    // Popup origin fence: never offer a popup the fence refuses
+    // (see popupUrlAllowed) — it stays unadoptable.
+    .filter((p) => popupUrlAllowed(p.url))
+    .map((p) => ({ ...p, ...(isLoginPopupUrl(p.url) ? { isLogin: true } : {}) }));
 }
 
 /** GET /api/live/:id/permissions — permission requests still waiting
@@ -4836,6 +4910,52 @@ export async function clearSiteCookies(): Promise<{ cleared: boolean; secondaryM
 export const DESKTOP_VIEWPORT = { width: 1366, height: 768 };
 export const MOBILE_VIEWPORT = { width: 360, height: 800 };
 
+/** Desktop/mobile mode presets: viewport + user agent + touch.
+ * The UA strings are chosen here, server-side — never accepted
+ * from a caller (see validateLiveAction). */
+export type LiveDeviceMode = 'desktop' | 'mobile';
+export const DESKTOP_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+export const MOBILE_USER_AGENT = 'Mozilla/5.0 (Linux; Android 14; SM-A075F) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
+
+export interface LiveDeviceModePreset {
+  mode: LiveDeviceMode;
+  width: number;
+  height: number;
+  userAgent: string;
+  isMobile: boolean;
+  hasTouch: boolean;
+  deviceScaleFactor: number;
+}
+
+export function deviceModePreset(mode: LiveDeviceMode): LiveDeviceModePreset {
+  return mode === 'mobile'
+    ? { mode, ...MOBILE_VIEWPORT, userAgent: MOBILE_USER_AGENT, isMobile: true, hasTouch: true, deviceScaleFactor: 2 }
+    : { mode, ...DESKTOP_VIEWPORT, userAgent: DESKTOP_USER_AGENT, isMobile: false, hasTouch: false, deviceScaleFactor: 1 };
+}
+
+/** Switch a live session between desktop mode and mobile mode:
+ * viewport + user agent + touch in one 'viewport' action (extra
+ * fields an older worker simply ignores). The worker that applies
+ * the UA echoes deviceMode/userAgentApplied and reloads the page;
+ * uaApplied is false when the worker applied the size only, so
+ * the panel/agent never claim a UA switch that did not happen. */
+export async function liveSetDeviceMode(
+  sessionId: string,
+  mode: LiveDeviceMode,
+): Promise<{ mode: LiveDeviceMode; width: number; height: number; uaApplied: boolean }> {
+  const cfg = getWorkerConfig();
+  if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
+  if (!sessionId) throw new Error('liveSetDeviceMode needs a session id.');
+  if (mode !== 'desktop' && mode !== 'mobile') throw new Error('Device mode must be "desktop" or "mobile".');
+  const preset = deviceModePreset(mode);
+  const result = await liveAction(sessionId, 'viewport', { width: preset.width, height: preset.height, mode });
+  if (!isRecord(result) || typeof result.width !== 'number' || typeof result.height !== 'number') {
+    throw new Error('Browser worker did not return the applied viewport size.');
+  }
+  const uaApplied = result.userAgentApplied === true || result.deviceMode === mode;
+  return { mode, width: result.width, height: result.height, uaApplied };
+}
+
 /** Viewport bounds the worker accepts (ints, 200–2000 each side). */
 export const MIN_LIVE_VIEWPORT = 200;
 export const MAX_LIVE_VIEWPORT = 2000;
@@ -5035,4 +5155,23 @@ export async function liveSetAdBlock(sessionId: string, enabled: boolean): Promi
     throw new Error('Browser worker did not return the applied ad-block state.');
   }
   return { enabled: result.adblockEnabled };
+}
+
+/** Third-party cookie toggle for one live session (worker
+ * 'third-party-cookies' action). Default OFF/safe: nothing changes
+ * until the user turns it on for that tab (some sign-in / embedded
+ * flows need third-party cookies; the cost is cross-site tracking
+ * inside that tab). Per session only — never a global switch, and
+ * the worker must echo the applied state: an older worker without
+ * the verb errors, and the toggle honestly stays off. */
+export async function liveSetThirdPartyCookies(sessionId: string, enabled: boolean): Promise<{ enabled: boolean }> {
+  const cfg = getWorkerConfig();
+  if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
+  if (!sessionId) throw new Error('liveSetThirdPartyCookies needs a session id.');
+  if (typeof enabled !== 'boolean') throw new Error('liveSetThirdPartyCookies requires enabled (boolean).');
+  const result = await liveAction(sessionId, 'third-party-cookies', { enabled });
+  if (!isRecord(result) || typeof result.thirdPartyCookiesEnabled !== 'boolean') {
+    throw new Error('Browser worker did not return the applied third-party cookie state.');
+  }
+  return { enabled: result.thirdPartyCookiesEnabled };
 }

@@ -387,7 +387,7 @@ await check('server.ts: four Phase 5 routes exist, each owner-checked (S18-H8, s
 });
 
 await check('panel: popup + permission banners, WS popup notice, poll + answer handlers', () => {
-  assert.ok(panelSrc.includes("Popup: {bannerHost(popup.url)"), 'the panel must show a popup banner with the popup host');
+  assert.ok(panelSrc.includes("{popup.isLogin ? 'Login window' : 'Popup'}: {bannerHost(popup.url)"), 'the panel must show a popup/login banner with the popup host');
   assert.ok(panelSrc.includes('wants your {permissionLabel(req.type).toLowerCase()}?'), 'the panel must show a permission banner naming what the page wants');
   assert.ok(panelSrc.includes("msg.type === 'popup'"), 'the panel must handle the WS popup notice');
   assert.ok(panelSrc.includes('fetchPopups'), 'the panel must poll popups with the history refresh');

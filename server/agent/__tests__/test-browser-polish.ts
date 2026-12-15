@@ -533,7 +533,7 @@ await check('LiveBrowserPanel: reader, translate, PDF/print, ad-block, viewport,
     'Save this page as PDF',
     'Print this page',
     'Block ads and trackers',
-    'Mobile width (360px)',
+    'Mobile mode (360px)',
   ]) {
     assert.ok(src.includes(marker), `LiveBrowserPanel.tsx must contain ${marker}`);
   }
@@ -560,10 +560,10 @@ await check('LiveBrowserPanel: Phase 6 toolbar fits 360px (code + test proof)', 
   }
   // The viewport button's title is dynamic — anchor on the title
   // expression itself (the same words also appear in its notice).
-  const viewportAt = src.indexOf("title={viewportMobileById[activeTab.id] ? 'Mobile width (360px)");
-  assert.ok(viewportAt >= 0, 'missing toolbar button: Mobile width (360px)');
+  const viewportAt = src.indexOf("title={viewportMobileById[activeTab.id] ? 'Mobile mode (360px)");
+  assert.ok(viewportAt >= 0, 'missing toolbar button: Mobile mode (360px)');
   const viewportButton = src.slice(Math.max(0, viewportAt - 600), viewportAt);
-  assert.ok(viewportButton.includes('flex-shrink-0'), 'the Mobile width (360px) button must be flex-shrink-0');
+  assert.ok(viewportButton.includes('flex-shrink-0'), 'the Mobile mode (360px) button must be flex-shrink-0');
 });
 
 await check('matrix: names the three polish tools and says 102 core tools', () => {

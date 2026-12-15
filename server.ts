@@ -151,7 +151,7 @@ import {
   flushTurnCheckpointWrites,
   deleteTurnCheckpoint,
 } from './server/agent/turnState.ts';
-import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveSnapshot, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, getLiveSessionCreatedAtMs, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, restoreCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, ensureCookieStoreClaimsReady, flushCookieStoreClaimsToCloud, ensureLiveSessionOwnersReady, readoptLiveSessions, validateLiveSessionCookies, waitForWorkerReady, pingWorker, isWorkerConfigured, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES, validateLiveAction, validateLiveInput, base64DecodedByteLength, isValidBase64, contentDispositionAttachment, safeDownloadMimeType, clientSafeErrorMessage, isLargeLiveTransferBusyError, listCookieStoreClaimOwners, listLiveSessionOwnerKeys, flushLiveSessionOwnersToCloud } from './server/agent/browserWorker.ts';
+import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveSnapshot, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, getLiveSessionCreatedAtMs, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, restoreCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, ensureCookieStoreClaimsReady, flushCookieStoreClaimsToCloud, ensureLiveSessionOwnersReady, readoptLiveSessions, validateLiveSessionCookies, waitForWorkerReady, pingWorker, isWorkerConfigured, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, liveSetDeviceMode, livePagePdf, liveSetAdBlock, liveSetThirdPartyCookies, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES, validateLiveAction, validateLiveInput, base64DecodedByteLength, isValidBase64, contentDispositionAttachment, safeDownloadMimeType, clientSafeErrorMessage, isLargeLiveTransferBusyError, listCookieStoreClaimOwners, listLiveSessionOwnerKeys, flushLiveSessionOwnersToCloud } from './server/agent/browserWorker.ts';
 import { initDurableRegistries } from './server/agent/durableRegistries.ts';
 import { browserProfileScopeId, getBrowserProfileStatus, importBrowserCookieText, importBrowserCookies, captureBrowserCookies, deleteBrowserProfile, getCookiesForRestore, mergeBrowserProfiles, BrowserProfileError } from './server/agent/browserProfileStore.ts';
 import { flushFileStoreMirrors, initFileStoreMirrors } from './server/agent/fileStoreMirror.ts';
@@ -4754,6 +4754,7 @@ export async function startServer() {
       }
       let w = DESKTOP_VIEWPORT.width;
       let h = DESKTOP_VIEWPORT.height;
+      let deviceMode: 'desktop' | 'mobile' | null = null;
       // S03-L5 (R1): a half-specified size (width without height or vice
       // versa) used to fail silently back to desktop — it is a client
       // error now, not a silent fallback.
@@ -4766,13 +4767,20 @@ export async function startServer() {
       } else if (preset === 'mobile') {
         w = MOBILE_VIEWPORT.width;
         h = MOBILE_VIEWPORT.height;
+        deviceMode = 'mobile';
       } else if (preset === 'desktop' || preset === '') {
         w = DESKTOP_VIEWPORT.width;
         h = DESKTOP_VIEWPORT.height;
+        deviceMode = 'desktop';
       } else {
         return res.status(400).json({ success: false, error: 'preset must be "mobile" or "desktop" (or pass width + height).' });
       }
-      const applied = await liveSetViewport(sessionId, w, h);
+      // A preset is a device-mode switch (viewport + user agent +
+      // touch; uaApplied says honestly whether the worker applied
+      // the UA). A custom size stays a plain resize.
+      const applied = deviceMode
+        ? await liveSetDeviceMode(sessionId, deviceMode)
+        : await liveSetViewport(sessionId, w, h);
       res.json({ success: true, ...applied });
     } catch (err: unknown) {
       if (isWorkerSessionGoneError(err)) {
@@ -4811,6 +4819,31 @@ export async function startServer() {
       }
       if (pausedResponse(res, err)) return;
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to toggle live browser ad-blocking') });
+    }
+  }));
+
+  // Third-party cookies toggle (per tab, default off/safe): some
+  // sign-in / embedded flows need them; enabling allows cross-site
+  // tracking inside that tab only. Owner-checked like adblock.
+  app.post('/api/browser/live/third-party-cookies', toAsyncHandler(async (req, res) => {
+    try {
+      const body = bodyRecord(req);
+      const sessionId = strVal(body.sessionId);
+      const enabled = body.enabled;
+      if (!sessionId) return res.status(400).json({ success: false, error: 'sessionId is required' });
+      if (typeof enabled !== 'boolean') return res.status(400).json({ success: false, error: 'enabled (boolean) is required' });
+      if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
+      }
+      const result = await liveSetThirdPartyCookies(sessionId, enabled);
+      res.json({ success: true, sessionId, ...result });
+    } catch (err: unknown) {
+      if (isWorkerSessionGoneError(err)) {
+        res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
+        return;
+      }
+      if (pausedResponse(res, err)) return;
+      res.status(502).json({ success: false, error: errMsg(err, 'Failed to toggle live browser third-party cookies') });
     }
   }));
 
