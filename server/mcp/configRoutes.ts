@@ -714,25 +714,49 @@ async function serverStatus(
 // Routes
 // ---------------------------------------------------------------------------
 
-interface ActingIdentity {
+export interface ActingIdentity {
   uid: string;
   email: string;
   isOwner: boolean;
 }
 
-/** The verified identity for this request's pairing slot, or null when
- * signed out. A caller with NO pairing cookie is signed out — unlike
- * the older googleSubForRequest path, the legacy (null-pairing) slot
- * is never inherited here, so a cookie-less visitor cannot ride the
- * last signed-in identity. */
-async function actingIdentity(req: Request): Promise<ActingIdentity | null> {
+/** Detailed acting-identity result (S3 bridge + F3 M1).
+ * `pairingBoundToUid` is true ONLY when the pairing slot's stored
+ * identity uid equals the acting uid — an empty slot with a Bearer
+ * identity, a slot-read failure, and a Bearer with no pairing are
+ * all UNBOUND: the slot's owner pairing / admin identity / GitHub
+ * connection belong to the slot, not to the acting uid, and must
+ * never be lent to it. `bearerRejected` distinguishes a presented
+ * Bearer that failed verification (or verified as a different uid
+ * than the slot) from plain signed-out, so bridge routes can 401
+ * the former while answering signed-out list calls with []. */
+export interface ActingIdentityResult {
+  identity: ActingIdentity | null;
+  pairingId: string | null;
+  pairingBoundToUid: boolean;
+  bearerRejected: boolean;
+}
+
+/** The verified identity for this request, in detail. The pairing
+ * slot identity and a presented Bearer are reconciled here, once:
+ * mismatch or an unverifiable Bearer rejects the request identity
+ * outright (never silently act as the slot); a Bearer over an
+ * empty/unreadable/absent slot acts as the Bearer uid, unbound.
+ * A caller with NO pairing cookie never inherits the legacy
+ * (null-pairing) slot — a cookie-less visitor cannot ride the last
+ * signed-in identity; only its own verified Bearer counts. */
+export async function actingIdentityDetailed(req: Request): Promise<ActingIdentityResult> {
   const pairingId = resolvePairingId(req);
-  if (!pairingId) return null;
-  let identity;
-  try {
-    identity = await getGoogleIdentity(pairingId);
-  } catch {
-    return null;
+  let identity = null;
+  if (pairingId) {
+    try {
+      identity = await getGoogleIdentity(pairingId);
+    } catch {
+      // Slot unreadable: identity stays null, but a presented Bearer
+      // is STILL verified below (L1) — an invalid Bearer must 401,
+      // not degrade to signed-out, just because the slot read threw.
+      identity = null;
+    }
   }
   // Pass3 C01-L8: a presented Bearer is the caller's claimed
   // identity — if it does not verify, or verifies as a DIFFERENT
@@ -741,22 +765,39 @@ async function actingIdentity(req: Request): Promise<ActingIdentity | null> {
   if (typeof authHeader === 'string' && /^Bearer\s+/i.test(authHeader)) {
     try {
       const profile = await verifyFirebaseIdToken(authHeader.replace(/^Bearer\s+/i, '').trim());
-      if (identity && identity.uid !== profile.uid) return null;
-      if (!identity) {
-        return {
+      if (identity && identity.uid !== profile.uid) {
+        return { identity: null, pairingId, pairingBoundToUid: false, bearerRejected: true };
+      }
+      return {
+        identity: {
           uid: profile.uid,
           email: profile.email,
-          isOwner: roleForEmail(profile.email, profile.email_verified) === 'admin',
-        };
-      }
+          // Bound slot admin counts too (pre-refactor semantics:
+          // a matching Bearer fell through to the slot identity).
+          isOwner: roleForEmail(profile.email, profile.email_verified) === 'admin'
+            || (identity !== null && identity.uid === profile.uid && identity.role === 'admin'),
+        },
+        pairingId,
+        // Bound only when the slot itself holds this same uid; an
+        // empty slot (or no pairing / unreadable slot) is unbound.
+        pairingBoundToUid: identity !== null && identity.uid === profile.uid,
+        bearerRejected: false,
+      };
     } catch {
-      return null;
+      return { identity: null, pairingId, pairingBoundToUid: false, bearerRejected: true };
     }
   }
-  if (!identity) return null;
+  if (!identity) {
+    return { identity: null, pairingId, pairingBoundToUid: false, bearerRejected: false };
+  }
   // R2-P2-S06-H1: owner = the verified-derived role, never the
   // email address alone (an unverified admin email is not owner).
-  return { uid: identity.uid, email: identity.email, isOwner: identity.role === 'admin' };
+  return {
+    identity: { uid: identity.uid, email: identity.email, isOwner: identity.role === 'admin' },
+    pairingId,
+    pairingBoundToUid: true,
+    bearerRejected: false,
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -769,7 +810,8 @@ export function registerMcpConfigRoutes(app: Express): void {
   app.get('/api/mcp/config', (req: Request, res: Response) => {
     void (async () => {
       try {
-        const identity = await actingIdentity(req);
+        const detailed = await actingIdentityDetailed(req);
+        const identity = detailed.identity;
         if (!identity) {
           return res.status(401).json({ error: 'Sign in with Google first — MCP settings need a signed-in account.' });
         }
@@ -780,9 +822,12 @@ export function registerMcpConfigRoutes(app: Express): void {
           ? MCP_SERVERS
           : MCP_SERVERS.filter((s) => !s.ownerOnly);
         let githubConnected = false;
-        if (identity.isOwner) {
+        // F3 M1: the slot's GitHub connection is only the acting
+        // user's when the pairing is bound to their uid — an owner
+        // Bearer over an empty/foreign slot must not claim it.
+        if (identity.isOwner && detailed.pairingBoundToUid) {
           try {
-            githubConnected = (await getGitHubConnection(resolvePairingId(req))).connected;
+            githubConnected = (await getGitHubConnection(detailed.pairingId)).connected;
           } catch {
             githubConnected = false;
           }
@@ -801,7 +846,8 @@ export function registerMcpConfigRoutes(app: Express): void {
   app.post('/api/mcp/config', (req: Request, res: Response) => {
     void (async () => {
       try {
-        const identity = await actingIdentity(req);
+        const detailed = await actingIdentityDetailed(req);
+        const identity = detailed.identity;
         if (!identity) {
           return res.status(401).json({ error: 'Sign in with Google first — MCP settings need a signed-in account.' });
         }
@@ -1084,9 +1130,10 @@ export function registerMcpConfigRoutes(app: Express): void {
           }
         }
         let githubConnected = false;
-        if (serverId === 'github') {
+        // F3 M1: bound-only, same as the GET route above.
+        if (serverId === 'github' && detailed.pairingBoundToUid) {
           try {
-            githubConnected = (await getGitHubConnection(resolvePairingId(req))).connected;
+            githubConnected = (await getGitHubConnection(detailed.pairingId)).connected;
           } catch {
             githubConnected = false;
           }

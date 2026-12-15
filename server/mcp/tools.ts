@@ -87,6 +87,25 @@ export interface McpTurnContext {
   pairingId?: string | null;
   userMessage?: string | null;
   sessionId?: string | null;
+  /** F3 M1: VERIFIED owner flag for the acting uid, set only by a
+   * caller that verified the identity itself (the S3 bridge, from
+   * actingIdentityDetailed). Honoured as owner even when the
+   * pairing slot is empty/unbound — an owner Bearer over a
+   * non-owner pairing still sees every server. Never set this from
+   * client-supplied data. */
+  isOwner?: boolean;
+  /** F3 M1: whether the pairing slot's stored identity uid equals
+   * googleSub. Explicit false = unbound (empty slot + Bearer, or a
+   * foreign slot): the slot's owner pairing / admin identity must
+   * NOT grant owner powers to the acting uid. Undefined = legacy
+   * turn ctx whose googleSub came from the slot itself (bound by
+   * construction). */
+  pairingBoundToUid?: boolean;
+  /** F3 M1: pairing whose stored GitHub credential may resolve for
+   * this turn. Undefined = pairingId (legacy). Explicit null =
+   * unbound turn: the slot's GitHub credential must not resolve
+   * for a different acting uid, so github spawns credential-less. */
+  credentialPairingId?: string | null;
 }
 
 /** Test seams. Production call sites pass no deps (defaults below). */
@@ -360,13 +379,19 @@ function turnPairingId(ctx: McpTurnContext): string | null {
   return normalizePairingId(ctx?.pairingId ?? null);
 }
 
-/** Owner/admin test for this turn: an owner pairing, or a verified
- * admin identity. Fail-closed: any lookup failure => not owner. A
- * null pairing is NEVER the owner — the legacy slot is never
- * consulted (C1). */
+/** Owner/admin test for this turn (F3 M1): owner = the verified
+ * ctx.isOwner, OR (pairing bound to the acting uid AND (slot admin
+ * identity OR owner pairing)). An unbound turn (pairingBoundToUid
+ * === false) gets NOTHING from the slot — a non-owner Bearer over
+ * an empty owner pairing is not the owner, and an owner Bearer
+ * over an empty non-owner pairing is owner via ctx.isOwner alone.
+ * Fail-closed: any lookup failure => not owner. A null pairing is
+ * NEVER the owner — the legacy slot is never consulted (C1). */
 export async function isMcpOwnerTurn(ctx: McpTurnContext, deps?: McpToolsDeps): Promise<boolean> {
   const pairingId = turnPairingId(ctx);
   if (!pairingId) return false;
+  if (ctx?.isOwner === true) return true;
+  if (ctx?.pairingBoundToUid === false) return false;
   try {
     const ownerPairing = deps?.isOwnerPairingFn
       ? deps.isOwnerPairingFn(pairingId)
@@ -376,7 +401,24 @@ export async function isMcpOwnerTurn(ctx: McpTurnContext, deps?: McpToolsDeps): 
     // Fall through to the identity check.
   }
   const identity = await resolveTurnIdentity(ctx, deps);
-  return identity?.role === 'admin';
+  if (identity?.role !== 'admin') return false;
+  // F3 M1 defence in depth: a slot admin identity for a DIFFERENT
+  // uid than the acting googleSub never grants owner, even if a
+  // caller forgot pairingBoundToUid.
+  const actingUid = (ctx?.googleSub || '').trim();
+  return !actingUid || identity.uid === actingUid;
+}
+
+/** F3 M1: the pairing whose stored credential may resolve for one
+ * server this turn. Only github's credential is pairing-bound;
+ * every other server resolves per-uid config/env. Unbound turns
+ * pass credentialPairingId: null so the slot's GitHub credential
+ * cannot resolve for a different acting uid. */
+function credentialPairingFor(ctx: McpTurnContext, serverId: string, pairingId: string): string | null {
+  if (serverId === 'github' && ctx?.credentialPairingId !== undefined) {
+    return normalizePairingId(ctx.credentialPairingId);
+  }
+  return pairingId;
 }
 
 /** One listed MCP tool -> Gemini FunctionDeclaration. inputSchema
@@ -456,10 +498,14 @@ export async function getMcpTools(
         // secret are set, local fallback on RPC failure. All gates
         // above (signed-out / pairing / owner / enabled) already
         // passed before any RPC. An injected test manager means
-        // explicitly local — never RPC in tests.
-        tools = deps?.manager
-          ? await manager.listTools(def, uid, pairingId)
-          : await listMcpToolsWithWorkerFallback(def, uid, pairingId, manager);
+        // explicitly local — never RPC in tests. F3 M1: github on
+        // an unbound turn lists with credentialPairingId null,
+        // locally — the worker path resolves the slot credential
+        // API-side, so it must never see the slot pairing there.
+        const credPairingId = credentialPairingFor(ctx, def.id, pairingId);
+        tools = deps?.manager || credPairingId === null
+          ? await manager.listTools(def, uid, credPairingId)
+          : await listMcpToolsWithWorkerFallback(def, uid, credPairingId, manager);
       } catch {
         return [];
       }
@@ -667,11 +713,14 @@ export async function executeMcpTool(
   // collide, so the live list is the authority).
   let realToolName = parsed.toolName;
   const remembered = namespacedTools.get(name);
+  // F3 M1: github on an unbound turn resolves/calls with
+  // credentialPairingId null, locally (see getMcpTools).
+  const credPairingId = credentialPairingFor(ctx, parsed.serverId, pairingId);
   if (!remembered) {
     try {
-      const listed = deps?.manager
-        ? await manager.listTools(def, uid, pairingId)
-        : await listMcpToolsWithWorkerFallback(def, uid, pairingId, manager);
+      const listed = deps?.manager || credPairingId === null
+        ? await manager.listTools(def, uid, credPairingId)
+        : await listMcpToolsWithWorkerFallback(def, uid, credPairingId, manager);
       const match = listed.find((t) => sanitizeMcpNamePart(t.name) === parsed.toolName);
       if (!match) {
         logMcpCall(pairingId, parsed.serverId, parsed.toolName, false, 'refused=unknown-tool');
@@ -866,10 +915,11 @@ export async function executeMcpTool(
   // locally (double-execute risk) — remoteTransport decides.
   // A06-M2: railway deploy's path was validated on THIS filesystem;
   // executing it on the worker would tar the wrong tree. Local-only.
-  const forceLocal = parsed.serverId === 'railway' && realToolName === 'deploy';
+  const forceLocal = (parsed.serverId === 'railway' && realToolName === 'deploy')
+    || credPairingId === null;
   const result = deps?.manager || forceLocal
-    ? await manager.callTool(def, realToolName, toolArgs, uid, pairingId)
-    : await callMcpToolWithWorkerFallback(def, realToolName, toolArgs, uid, pairingId, manager, undefined, {
+    ? await manager.callTool(def, realToolName, toolArgs, uid, credPairingId)
+    : await callMcpToolWithWorkerFallback(def, realToolName, toolArgs, uid, credPairingId, manager, undefined, {
         writesAllowed: true,
         // C06-L6: per-class gate verdicts the worker re-checks.
         gateProof: parsed.serverId === 'github' && isGitHubWriteTool(realToolName)

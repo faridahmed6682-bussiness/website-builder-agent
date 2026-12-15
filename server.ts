@@ -86,6 +86,7 @@ import { registerMemoryRoutes } from './server/agent/memoryRoutes.ts';
 import { registerPerChatMemoryRoutes } from './server/agent/perChatMemoryRoutes.ts';
 import { registerHandoffRoutes } from './server/agent/handoffRoutes.ts';
 import { registerMcpConfigRoutes } from './server/mcp/configRoutes.ts';
+import { registerMcpBridgeRoutes } from './server/mcp/bridgeRoutes.ts';
 import { getMcpManager, getMcpStatusMode, getMcpStatusSnapshot } from './server/mcp/index.ts';
 import { createVersion, listVersions, restoreVersion } from './server/agent/versions.ts';
 import { readLessons, flushLessonsWrites } from './server/agent/lessons.ts';
@@ -8859,6 +8860,7 @@ service cloud.firestore {
   registerPerChatMemoryRoutes(app);
   registerHandoffRoutes(app);
   registerMcpConfigRoutes(app);
+  registerMcpBridgeRoutes(app);
 
   app.get('/api/chats', toAsyncHandler(async (req, res) => { res.json({ chats: await listChats(ownerKeyForPairing(resolvePairingId(req))) }); }));
   app.get('/api/chats/:id', toAsyncHandler(async (req, res) => {
