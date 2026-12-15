@@ -2216,7 +2216,7 @@ export function isEnvSeededKeyId(id: string | null | undefined): boolean {
 // env-freellmapi pseudo-key (embedded router, or the operator's
 // external FREE_LLM_API_URL/KEY pair); a persisted/posted copy of
 // that id is dropped by the env-seeded rules above, never trusted.
-export function isLegacyUserFreeLlmApiKey(k: Pick<KeyConfig, 'id' | 'provider'>): boolean {
+function isLegacyUserFreeLlmApiKey(k: Pick<KeyConfig, 'id' | 'provider'>): boolean {
   return k.provider === 'freellmapi' && k.id !== 'env-freellmapi';
 }
 

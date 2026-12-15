@@ -141,7 +141,7 @@ export const PROVIDER_CATALOG: ProviderPresetInfo[] = [
  * FreeLLMAPI localhost preset is dead on the deployed site (no
  * second service on Render). Server plumbing (ApiProviderId,
  * embedded router) is unchanged. */
-export const LEGACY_PROVIDER_PRESETS: ProviderPresetInfo[] = [
+const LEGACY_PROVIDER_PRESETS: ProviderPresetInfo[] = [
   {
     id: 'freellmapi',
     label: 'FreeLLMAPI Router (legacy — আর যোগ করা যায় না)',

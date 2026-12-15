@@ -88,7 +88,7 @@ const DIAGNOSE_STATUSES = ['ok', 'fail', 'parked', 'not-configured', 'skipped'] 
 
 /** Narrow an unknown diagnose payload; null when it carries no
  * lane list. Unknown fields are dropped, strings capped. */
-export function parseFreeLanesDiagnose(payload: unknown): FreeLanesDiagnoseReport | null {
+function parseFreeLanesDiagnose(payload: unknown): FreeLanesDiagnoseReport | null {
   if (!isRecord(payload) || !Array.isArray(payload.lanes)) return null;
   const lanes: FreeLaneDiagnoseResult[] = payload.lanes
     .filter((l): l is Record<string, unknown> => isRecord(l)

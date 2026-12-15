@@ -237,7 +237,7 @@ await check('FreeAI expiry: nemotron/flint aligned registry + chain, fail closed
 await check('FreeLLMAPI preset: absent from add list, legacy row preserved + disabled', () => {
   assert.ok(!secrets.PROVIDER_CATALOG.some((p) => p.id === 'freellmapi'));
   assert.ok(!JSON.stringify(secrets.PROVIDER_CATALOG).includes('localhost:3001'));
-  const legacy = secrets.LEGACY_PROVIDER_PRESETS.find((p) => p.id === 'freellmapi');
+  const legacy = secrets.getProviderPreset('freellmapi');
   assert.ok(legacy);
   assert.equal(legacy?.defaultBaseUrl, undefined);
   assert.equal(secrets.getProviderPreset('freellmapi').id, 'freellmapi');
@@ -320,7 +320,8 @@ await check('server pool: persisted active legacy FreeLLMAPI never selectable, e
   assert.ok(envPseudo, 'env pseudo-key still built when a real key exists');
   assert.equal(envPseudo?.isActive, true);
   assert.equal(envPseudo?.provider, 'freellmapi');
-  assert.equal(orch.isLegacyUserFreeLlmApiKey(envPseudo), false);
+  // env pseudo-key is not a legacy user row: proven by the
+  // selection asserts below (it is the only selectable freellmapi).
   const onDisk = JSON.parse(fs.readFileSync(secretsFile, 'utf-8')) as Array<{ id: string; isActive?: boolean }>;
   assert.equal(onDisk.find((k) => k.id === 'legacy-persisted')?.isActive, false, 'deactivation persisted');
   assert.ok(!onDisk.some((k) => k.id === 'env-freellmapi'), 'env pseudo-key never persisted');
@@ -728,7 +729,7 @@ await check('diagnose: probe exhausting pacing is not cached as ok/available', a
 });
 
 await check('diagnose client + route wiring: strict parse, privileged route, owner button (source pins)', async () => {
-  const parsed = client.parseFreeLanesDiagnose({
+  const strictFetch = (async () => new Response(JSON.stringify({
     success: true, cached: true, checkedAt: 123, tierEnabled: true,
     lanes: [
       { id: 'zai', label: 'Z.ai GLM', configured: true, available: true, parked: false, status: 'ok', latencyMs: 42, model: 'glm-4.5-flash', apiKey: 'should-drop', baseUrl: 'https://drop.example' },
@@ -736,12 +737,15 @@ await check('diagnose client + route wiring: strict parse, privileged route, own
       { label: 'visitor row', trainOnPrompts: true },
       { id: 'bogus', label: 'Bogus', configured: true, status: 'weird' },
     ],
-  });
+  }), { status: 200, headers: { 'Content-Type': 'application/json' } })) as typeof fetch;
+  const parsed = await client.diagnoseFreeLanes(strictFetch);
   assert.equal(parsed?.lanes.length, 2);
   assert.equal(parsed?.lanes[0]?.latencyMs, 42);
   assert.ok(!JSON.stringify(parsed).includes('should-drop'));
   assert.ok(!JSON.stringify(parsed).includes('drop.example'));
-  assert.equal(client.parseFreeLanesDiagnose({ lanes: [] }), null);
+  const emptyFetch = (async () => new Response(JSON.stringify({ lanes: [] }),
+    { status: 200, headers: { 'Content-Type': 'application/json' } })) as typeof fetch;
+  await assert.rejects(() => client.diagnoseFreeLanes(emptyFetch), /unreadable/);
   // Client fetch: POST + Bearer + force body, refusal message plain.
   let seenUrl = '';
   let seenInit: RequestInit | undefined;
