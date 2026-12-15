@@ -303,18 +303,25 @@ async function driveOaLoop(sessionId: string, script: string[]): Promise<{ text:
   try {
     const checkpoint = newTurnCheckpoint();
     checkpoint.roundsCompleted = 15; // maxRounds = 1: round 0 IS the final round
+    // The build prompt below declares write_to_file (audit-pass3
+    // declared-tool enforcement refuses it on a 'hello' turn), and a
+    // turn already 15 rounds in has run its plan step + mandatory
+    // frontend-design read — preset both, or PLAN-FIRST refuses the
+    // scripted write before the repair scenario can happen.
+    checkpoint.planCompleted = true;
+    checkpoint.skillsRead = ['frontend-design'];
     const text = await streamOpenAICompatible(
       'https://fake-endpoint-r2.test/v1/chat/completions',
       'fake-key',
       'probe-model-r2',
       {},
-      [{ role: 'user', content: 'hello' }],
+      [{ role: 'user', content: 'build a website' }],
       'general',
       sendEvent,
       { sessionId },
       {},
-      'hello',
-      'hello',
+      'build a website',
+      'build a website',
       undefined,
       true,
       undefined,
@@ -523,9 +530,14 @@ async function driveOaLoop(sessionId: string, script: string[]): Promise<{ text:
   try {
     const checkpoint = newTurnCheckpoint();
     checkpoint.roundsCompleted = 15; // maxRounds = 1: round 0 IS the final round
+    // Build prompt + plan preset, as in driveOaLoop: declared-tool
+    // enforcement and PLAN-FIRST both refuse the scripted write
+    // otherwise; 15 rounds in, the plan step has already run.
+    checkpoint.planCompleted = true;
+    checkpoint.skillsRead = ['frontend-design'];
     const text = await runGeminiAgentLoop(
       fakeClient, 'fake-model-r2', 'general',
-      { sessionId }, [], 'hello', 'hello', sendEvent,
+      { sessionId }, [], 'build a website', 'build a website', sendEvent,
       { sessionId }, undefined, true, newTurnUsage(sessionId), checkpoint,
     );
     await check('F-02 (Gemini): last-round breakage is repaired, not delivered broken', () => {
@@ -608,9 +620,14 @@ async function driveOaLoop(sessionId: string, script: string[]): Promise<{ text:
   try {
     events.length = 0;
     const checkpoint = newTurnCheckpoint();
+    // Build prompt + plan preset (see driveOaLoop): without them
+    // declared-tool enforcement / PLAN-FIRST refuse the write and
+    // mutatedFiles stays empty for the wrong reason.
+    checkpoint.planCompleted = true;
+    checkpoint.skillsRead = ['frontend-design'];
     const text = await runGeminiAgentLoop(
       fakeClient, 'fake-model-r2', 'general',
-      { sessionId }, [], 'hello', 'hello', sendEvent,
+      { sessionId }, [], 'build a website', 'build a website', sendEvent,
       { sessionId }, undefined, true, newTurnUsage(sessionId), checkpoint,
     );
     await check('F-04: read-only calls do not pollute mutatedFiles', () => {

@@ -988,6 +988,16 @@ export class VoiceLiveSession {
   private queuedVoiceTurns = 0;
   private runningVoiceTurn = false;
   private requestedConversationId: string | undefined;
+  /** True once a client-named conversation actually bound (URL id in
+   * the constructor, identity re-bind in start(), or a config frame).
+   * The config gate locks on this + ready, NOT on ready alone: the
+   * server starts connecting to Live during the upgrade, before the
+   * client even sees `open` and sends its config frame, so a fast
+   * setupComplete used to mark the session ready first and the
+   * config frame — the ONLY conversation carrier (Pass3 C08-L3) —
+   * was refused as a mid-call switch, silently re-homing the call
+   * to voice-<pairing> instead of the open chat. */
+  private conversationBound = false;
   private lastConfigStatusAtMs = 0;
   private inboundFrameWindow: number[] = [];
   private reconnectAudioBuffer: string[] = [];
@@ -1026,7 +1036,9 @@ export class VoiceLiveSession {
     // S18-M3: a foreign conversationId never lands here — an unusable
     // id falls back to the caller's own default conversation.
     this.requestedConversationId = conversationId;
-    this.conversationId = bindVoiceConversationId(conversationId, this.ownerKey)
+    const constructorBound = bindVoiceConversationId(conversationId, this.ownerKey);
+    this.conversationBound = Boolean(conversationId?.trim()) && constructorBound !== null;
+    this.conversationId = constructorBound
       ?? voiceDefaultConversationId(this.ownerKey);
   }
 
@@ -1078,7 +1090,10 @@ export class VoiceLiveSession {
         uid: this.resolvedGoogleSub,
         isAdmin,
       }).catch(() => null);
-      if (bound) this.conversationId = bound;
+      if (bound) {
+        this.conversationId = bound;
+        this.conversationBound = true;
+      }
     }
     if (!this.hasInjectedKeyStore && this.resolvedGoogleSub) {
       this.deps.keyStore = createScopedLiveKeyStore(this.resolvedGoogleSub);
@@ -2159,9 +2174,16 @@ export class VoiceLiveSession {
     if (!isRecord(msg)) return;
     switch (msg.type) {
       case 'config': {
-        // Pass1 A08-08: config is pre-ready only — a mid-call switch
-        // re-homed the transcript after turns were spoken.
-        if (this.ready || this.turnSeq > 0 || this.pendingUser || this.pendingAssistant) {
+        // Pass1 A08-08: no mid-call switch — re-homing after turns
+        // were spoken splits the transcript. But `ready` alone must
+        // not refuse the FIRST config: the Live connect starts
+        // during the upgrade, before the client sees `open` and
+        // sends this frame, so setupComplete can win the race and
+        // the call silently re-homed to voice-<pairing> (flaky
+        // test-voice-e2e). Lock only once a conversation actually
+        // bound, or a turn is pending/spoken.
+        if ((this.ready && this.conversationBound)
+          || this.turnSeq > 0 || this.pendingUser || this.pendingAssistant) {
           // Pass3 C08-L7: status reply rate-limited (reflection).
           const nowMs = Date.now();
           if (nowMs - this.lastConfigStatusAtMs >= 10_000) {
@@ -2175,14 +2197,15 @@ export class VoiceLiveSession {
           // Pass3 C08-L3 made this config frame the ONLY carrier of
           // the conversation id, so the bind must not lose a race
           // with `ready`: a same-pairing chat binds synchronously
-          // here; the async uid-recovery path below may still apply
-          // after ready, as long as no turn has been spoken yet
-          // (receipt above was already gated pre-ready/pre-turn, so
-          // A08-08's mid-call switch refusal is unchanged).
+          // here (even when setupComplete already landed, as long
+          // as nothing bound yet and no turn was spoken); the async
+          // uid-recovery path below may still apply after ready on
+          // the same terms.
           const syncBound = bindVoiceConversationId(requestedId, this.ownerKey);
           if (syncBound !== null) {
             this.conversationId = syncBound;
             this.requestedConversationId = requestedId;
+            this.conversationBound = true;
             break;
           }
           void bindVoiceConversationIdAsync(requestedId, this.ownerKey, {
@@ -2190,11 +2213,16 @@ export class VoiceLiveSession {
             isAdmin: false,
           }).then((bound) => {
             if (this.isClosed() || this.turnSeq > 0 || this.pendingUser || this.pendingAssistant) return;
+            // A later config (or the start() re-bind) already bound
+            // a different conversation while this proof ran — the
+            // stale async result must not overwrite it.
+            if (this.conversationBound && this.requestedConversationId !== requestedId) return;
             if (bound === null) {
               this.sendToBrowser({ type: 'status', message: 'That voice conversation belongs to another browser — this call stays in its own conversation.' });
             } else {
               this.conversationId = bound;
               this.requestedConversationId = requestedId;
+              this.conversationBound = true;
             }
           }).catch(() => undefined);
         }
