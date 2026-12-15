@@ -443,6 +443,210 @@ await check('diagnose: parked lane reported without probe, force probes it', asy
   fp.resetFreeProvidersForTests();
 });
 
+await check('diagnose: concurrent force dedupes to one probe set, then force cooldown serves cache', async () => {
+  fp.resetFreeProvidersForTests();
+  const env = { ...KILL_KEYLESS, ZAI_API_KEY: 'test-key-zai' };
+  let posts = 0;
+  const fetchFn = (async (_url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') {
+      posts += 1;
+      await new Promise((r) => { setTimeout(r, 30); });
+    }
+    return new Response(JSON.stringify({ model: 'glm-4.5-flash', choices: [{ message: { content: 'pong' } }] }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+  // Force bypasses cache/parked, never the dedupe: two force
+  // calls plus a plain call in flight share ONE probe.
+  const [a, b, c] = await Promise.all([
+    fp.diagnoseFreeLanes({ env, fetchFn, force: true }),
+    fp.diagnoseFreeLanes({ env, fetchFn, force: true }),
+    fp.diagnoseFreeLanes({ env, fetchFn }),
+  ]);
+  assert.equal(posts, 1, 'concurrent force/plain join one in-flight run');
+  assert.equal(a.checkedAt, b.checkedAt);
+  assert.equal(a.checkedAt, c.checkedAt);
+  assert.equal(a.lanes.find((l) => l.id === 'zai')?.status, 'ok');
+  // Immediate sequential force hits the cooldown, not the lane.
+  const cooled = await fp.diagnoseFreeLanes({ env, fetchFn, force: true });
+  assert.equal(cooled.cached, true, 'force cooldown serves the complete force report');
+  assert.equal(cooled.checkedAt, a.checkedAt);
+  assert.equal(posts, 1, 'force cooldown burns no quota');
+  fp.resetFreeProvidersForTests();
+});
+
+await check('diagnose: force during a plain run serializes and still probes parked lanes', async () => {
+  fp.resetFreeProvidersForTests();
+  const env = { ...KILL_KEYLESS, ZAI_API_KEY: 'test-key-zai', NOVITA_API_KEY: 'test-key-novita' };
+  fp.noteFreeProviderFailure('zai', { status: 429, retryAfterSeconds: 600 }, env);
+  const probed: string[] = [];
+  const fetchFn = (async (url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') {
+      probed.push(String(url));
+      await new Promise((r) => { setTimeout(r, 30); });
+    }
+    return new Response(JSON.stringify({ model: 'm', choices: [{ message: { content: 'pong' } }] }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+  const plainPromise = fp.diagnoseFreeLanes({ env, fetchFn });
+  const forcePromise = fp.diagnoseFreeLanes({ env, fetchFn, force: true });
+  const [plain, forced] = await Promise.all([plainPromise, forcePromise]);
+  assert.equal(plain.lanes.find((l) => l.id === 'zai')?.status, 'parked',
+    'plain run leaves the parked lane unprobed');
+  assert.equal(forced.lanes.find((l) => l.id === 'zai')?.status, 'ok',
+    'queued force run probes the parked lane after serializing');
+  assert.equal(probed.filter((u) => u.includes('z.ai')).length, 1, 'zai probed once, by force');
+  assert.equal(probed.filter((u) => u.includes('novita')).length, 2,
+    'novita probed by plain, then again by the serialized force');
+  fp.resetFreeProvidersForTests();
+});
+
+await check('diagnose: partial force (busy lane) never overwrites the good cache', async () => {
+  fp.resetFreeProvidersForTests();
+  const env = { ...KILL_KEYLESS, ZAI_API_KEY: 'test-key-zai' };
+  let posts = 0;
+  const fetchFn = (async (_url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') posts += 1;
+    return new Response(JSON.stringify({ model: 'glm-4.5-flash', choices: [{ message: { content: 'pong' } }] }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+  const good = await fp.diagnoseFreeLanes({ env, fetchFn });
+  assert.equal(good.lanes.find((l) => l.id === 'zai')?.status, 'ok');
+  assert.equal(posts, 1);
+  // Fill the lane's concurrency cap so the force probe skips it.
+  assert.equal(fp.acquireFreeLaneSlot('env-free-zai-1'), 'zai');
+  assert.equal(fp.acquireFreeLaneSlot('env-free-zai-1'), 'zai');
+  const partial = await fp.diagnoseFreeLanes({ env, fetchFn, force: true });
+  fp.releaseFreeLaneSlot('zai');
+  fp.releaseFreeLaneSlot('zai');
+  assert.equal(partial.lanes.find((l) => l.id === 'zai')?.status, 'skipped');
+  assert.equal(partial.lanes.find((l) => l.id === 'zai')?.reason, 'busy');
+  assert.equal(posts, 1, 'busy lane not probed');
+  const after = await fp.diagnoseFreeLanes({ env, fetchFn });
+  assert.equal(after.cached, true, 'good cache survived the partial force');
+  assert.equal(after.checkedAt, good.checkedAt);
+  assert.equal(after.lanes.find((l) => l.id === 'zai')?.status, 'ok');
+  assert.equal(posts, 1);
+  fp.resetFreeProvidersForTests();
+});
+
+await check('diagnose cache fingerprint: tier toggle and new park both miss the cache', async () => {
+  fp.resetFreeProvidersForTests();
+  const env = { ...KILL_KEYLESS, ZAI_API_KEY: 'test-key-zai' };
+  let posts = 0;
+  const fetchFn = (async (_url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') posts += 1;
+    return new Response(JSON.stringify({ model: 'glm-4.5-flash', choices: [{ message: { content: 'pong' } }] }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+  const on = await fp.diagnoseFreeLanes({ env, fetchFn });
+  assert.equal(on.tierEnabled, true);
+  assert.equal(posts, 1);
+  const off = await fp.diagnoseFreeLanes({ env: { ...env, FREE_TIER_ENABLED: 'false' }, fetchFn });
+  assert.equal(off.cached, false, 'FREE_TIER_ENABLED is part of the cache fingerprint');
+  assert.equal(off.tierEnabled, false);
+  assert.equal(posts, 2, 'tier toggle re-probes instead of serving the stale stamp');
+  const offCached = await fp.diagnoseFreeLanes({ env: { ...env, FREE_TIER_ENABLED: 'false' }, fetchFn });
+  assert.equal(offCached.cached, true);
+  assert.equal(posts, 2);
+  // A park noted after the cached run (live traffic) also misses.
+  fp.noteFreeProviderFailure('zai', { status: 429, retryAfterSeconds: 600 }, env);
+  const parked = await fp.diagnoseFreeLanes({ env: { ...env, FREE_TIER_ENABLED: 'false' }, fetchFn });
+  assert.equal(parked.cached, false, 'parked-state change is part of the cache fingerprint');
+  assert.equal(parked.lanes.find((l) => l.id === 'zai')?.status, 'parked');
+  assert.equal(parked.lanes.find((l) => l.id === 'zai')?.reason, 'cooldown');
+  assert.equal(posts, 2, 'newly parked lane reported without a probe');
+  fp.resetFreeProvidersForTests();
+});
+
+await check('diagnose: force success on auth-rejected lane clears the disable, status agrees', async () => {
+  fp.resetFreeProvidersForTests();
+  const env = { ...KILL_KEYLESS, ZAI_API_KEY: 'test-key-zai' };
+  fp.noteFreeProviderFailure('zai', { status: 401 }, env);
+  const before = fp.freeProviderLaneStatus(env).find((l) => l.id === 'zai');
+  assert.equal(before?.parked, true, 'auth-rejected lane parked before diagnose');
+  assert.equal(before?.available, false);
+  let posts = 0;
+  const okFetch = (async (_url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') posts += 1;
+    return new Response(JSON.stringify({ model: 'glm-4.5-flash', choices: [{ message: { content: 'pong' } }] }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+  const plain = await fp.diagnoseFreeLanes({ env, fetchFn: okFetch });
+  assert.equal(plain.lanes.find((l) => l.id === 'zai')?.status, 'parked');
+  assert.equal(plain.lanes.find((l) => l.id === 'zai')?.reason, 'auth-rejected');
+  assert.equal(posts, 0, 'plain diagnose never probes an auth-rejected lane');
+  const forced = await fp.diagnoseFreeLanes({ env, fetchFn: okFetch, force: true });
+  const zai = forced.lanes.find((l) => l.id === 'zai');
+  assert.equal(zai?.status, 'ok', 'same key now answering reads ok');
+  assert.equal(zai?.parked, false);
+  assert.equal(zai?.available, true);
+  assert.equal(posts, 1);
+  const after = fp.freeProviderLaneStatus(env).find((l) => l.id === 'zai');
+  assert.equal(after?.parked, false, 'auth-disable cleared by the successful force probe');
+  assert.equal(after?.available, true, 'lane status agrees with the ok verdict');
+  // A force probe that fails auth again keeps the park, reported parked.
+  fp.resetFreeProvidersForTests();
+  fp.noteFreeProviderFailure('zai', { status: 401 }, env);
+  const deniedFetch = (async () => new Response('{"error":"bad key"}', { status: 401 })) as typeof fetch;
+  const denied = await fp.diagnoseFreeLanes({ env, fetchFn: deniedFetch, force: true });
+  const deniedZai = denied.lanes.find((l) => l.id === 'zai');
+  assert.equal(deniedZai?.status, 'fail');
+  assert.equal(deniedZai?.reason, 'auth');
+  assert.equal(deniedZai?.parked, true, 'failed auth probe reports the lane still parked');
+  assert.equal(deniedZai?.available, false);
+  assert.equal(fp.freeProviderLaneStatus(env).find((l) => l.id === 'zai')?.parked, true);
+  fp.resetFreeProvidersForTests();
+});
+
+await check('diagnose: no-models fail notes the breaker so status agrees', async () => {
+  fp.resetFreeProvidersForTests();
+  const env = { ...KILL_KEYLESS, REQUESTY_API_KEY: 'test-key-requesty' };
+  let posts = 0;
+  const fetchFn = (async (_url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') posts += 1;
+    return new Response(JSON.stringify({ data: [] }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+  const report = await fp.diagnoseFreeLanes({ env, fetchFn });
+  const lane = report.lanes.find((l) => l.id === 'requesty');
+  assert.equal(lane?.status, 'fail');
+  assert.equal(lane?.reason, 'no-models');
+  assert.equal(lane?.available, false);
+  assert.equal(lane?.parked, true, 'no-models parks the lane briefly');
+  assert.equal(posts, 0, 'no chat probe without a model');
+  const status = fp.freeProviderLaneStatus(env).find((l) => l.id === 'requesty');
+  assert.equal(status?.parked, true, 'lane status agrees with the no-models verdict');
+  assert.equal(status?.available, false);
+  fp.resetFreeProvidersForTests();
+});
+
+await check('diagnose: park noted by traffic during a run is not frozen into the cache', async () => {
+  fp.resetFreeProvidersForTests();
+  const env = { ...KILL_KEYLESS, ZAI_API_KEY: 'test-key-zai', NOVITA_API_KEY: 'test-key-novita' };
+  let posts = 0;
+  const fetchFn = (async (url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') {
+      posts += 1;
+      // Zai answers at once; novita holds the run open while
+      // live traffic parks zai behind the diagnose's back.
+      if (String(url).includes('novita')) {
+        await new Promise((r) => { setTimeout(r, 30); });
+        fp.noteFreeProviderFailure('zai', { status: 429, retryAfterSeconds: 600 }, env);
+      }
+    }
+    return new Response(JSON.stringify({ model: 'm', choices: [{ message: { content: 'pong' } }] }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+  const first = await fp.diagnoseFreeLanes({ env, fetchFn });
+  assert.equal(first.lanes.find((l) => l.id === 'zai')?.status, 'ok');
+  const second = await fp.diagnoseFreeLanes({ env, fetchFn });
+  assert.equal(second.cached, false, 'stale ok verdict must not serve from cache');
+  assert.equal(second.lanes.find((l) => l.id === 'zai')?.status, 'parked');
+  assert.equal(second.lanes.find((l) => l.id === 'zai')?.reason, 'cooldown');
+  assert.equal(posts, 3, 'second run re-probes only the unparked lane');
+  fp.resetFreeProvidersForTests();
+});
+
 await check('diagnose client + route wiring: strict parse, privileged route, owner button (source pins)', async () => {
   const parsed = client.parseFreeLanesDiagnose({
     success: true, cached: true, checkedAt: 123, tierEnabled: true,

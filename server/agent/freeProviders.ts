@@ -1887,6 +1887,13 @@ export async function freeProviderChatOnce(opts: {
 // model), bounded concurrency, per-lane + total time caps, a
 // 5-minute result cache, and parked lanes are reported without a
 // probe unless force is set (pacing parks are never forced).
+// ALL runs serialize through one in-flight slot: a request joins
+// the running probe set when that set satisfies it (force joins
+// force, plain joins either — same state fingerprint only), and
+// otherwise queues behind it instead of probing in parallel.
+// Force bypasses the cache and breaker parks, never the dedupe;
+// a completed force run also cools down briefly (below) so a
+// double-tap cannot re-burn every lane's quota.
 
 type FreeLaneDiagnoseStatus = 'ok' | 'fail' | 'parked' | 'not-configured' | 'skipped';
 
@@ -1919,30 +1926,137 @@ export interface FreeLanesDiagnoseReport {
 }
 
 const DIAGNOSE_CACHE_TTL_MS = 5 * 60_000;
+/** After a complete force run, an identical force request inside
+ * this window serves that run's report (cached: true) instead of
+ * re-probing every lane. Any env/tier/parked-state change moves
+ * the fingerprint and bypasses the cooldown immediately. */
+const DIAGNOSE_FORCE_COOLDOWN_MS = 30_000;
 const DIAGNOSE_CONCURRENCY = 3;
 const DIAGNOSE_LANE_TIMEOUT_MS = 10_000;
 const DIAGNOSE_TOTAL_TIMEOUT_MS = 60_000;
-let diagnoseCache: { atMs: number; fingerprint: string; report: FreeLanesDiagnoseReport } | null = null;
-let diagnoseInFlight: Promise<FreeLanesDiagnoseReport> | null = null;
+let diagnoseCache: {
+  atMs: number; fingerprint: string; report: FreeLanesDiagnoseReport; fromForce: boolean;
+} | null = null;
+let diagnoseInFlight: {
+  force: boolean; fingerprint: string; promise: Promise<FreeLanesDiagnoseReport>;
+} | null = null;
 
-/** Cache identity over every lane's configured state + key/base
- * fingerprint, so an env rotation never serves the old verdict.
- * Hashes only — values never stored or returned. */
-function diagnoseEnvFingerprint(env: EnvLike): string {
+/** Effective breaker park for one lane (pacing excluded): an
+ * auth-disable counts only while the current env value is still
+ * the rejected one (or absent) — a rotated value reads open,
+ * matching isFreeProviderCircuitOpen without its side effect. */
+function diagnoseBreakerParked(
+  p: FreeProvider, env: EnvLike, nowMs: number,
+): { parked: boolean; reason?: string; retryAfterSeconds?: number } {
+  const breaker = laneBreakers.get(p.id);
+  if (!breaker) return { parked: false };
+  if (breaker.disabledFingerprint) {
+    const current = p.envKeyName ? envValue(env, p.envKeyName) : '';
+    if (!current || fingerprint(current) === breaker.disabledFingerprint) {
+      return { parked: true, reason: 'auth-rejected' };
+    }
+    return { parked: false };
+  }
+  if (breaker.untilMs > nowMs) {
+    return {
+      parked: true, reason: 'cooldown',
+      retryAfterSeconds: Math.ceil((breaker.untilMs - nowMs) / 1000),
+    };
+  }
+  return { parked: false };
+}
+
+/** Cache/join identity: FREE_TIER_ENABLED, every lane's
+ * configured state + key/base fingerprint, AND the parked state
+ * (pacing, auth-disable, cooldown deadline, parked models), so
+ * an env rotation, a tier toggle or a park opening/closing
+ * never serves the old verdict. Hashes only — values never
+ * stored or returned. The cache stores the POST-run fingerprint
+ * (probes themselves note breaker state), so an unchanged
+ * follow-up call still hits while any later state change
+ * misses and re-checks. */
+function diagnoseStateFingerprint(env: EnvLike, tierEnabled: boolean, nowMs: number): string {
   const parts = FREE_PROVIDERS.map((p) => {
     const key = p.envKeyName ? envValue(env, p.envKeyName) : '';
     const extras = (p.extraEnvNames ?? []).map((n) => envValue(env, n)).join('|');
-    return `${p.id}:${isFreeProviderLaneConfigured(p, env) ? '1' : '0'}:${fingerprint(`${key}|${extras}|${freeProviderBaseUrl(p, env)}`)}`;
+    const breaker = laneBreakers.get(p.id);
+    const parkedParts: string[] = [];
+    if (isFreeLanePacingExhausted(p, nowMs)) parkedParts.push('pacing');
+    if (diagnoseBreakerParked(p, env, nowMs).parked) {
+      parkedParts.push(breaker?.disabledFingerprint
+        ? `auth:${breaker.disabledFingerprint}`
+        : `cool:${String(breaker?.untilMs ?? 0)}`);
+    }
+    const parked = parkedParts.length ? parkedParts.join('+') : 'open';
+    const parkedModels = [...modelBreakers.entries()]
+      .filter(([k, b]) => k.startsWith(`${p.id}:`) && b.untilMs > nowMs)
+      .map(([k, b]) => `${k}@${String(b.untilMs)}`)
+      .sort()
+      .join(',');
+    return `${p.id}:${isFreeProviderLaneConfigured(p, env) ? '1' : '0'}:${fingerprint(`${key}|${extras}|${freeProviderBaseUrl(p, env)}`)}:${parked}:${fingerprint(parkedModels)}`;
   });
-  return fingerprint(parts.join(';'));
+  return fingerprint(`tier:${tierEnabled ? '1' : '0'};${parts.join(';')}`);
 }
 
-function diagnoseParkedReason(p: FreeProvider, nowMs: number): { reason: string; retryAfterSeconds?: number } {
+/** A report is complete when every configured lane got a verdict;
+ * busy / timeout-budget skips are missing verdicts (partial),
+ * while the specialist skip is by design. A partial report must
+ * never overwrite a complete cached report for the same state. */
+function diagnoseReportComplete(report: FreeLanesDiagnoseReport): boolean {
+  return report.lanes.every((l) => !l.configured
+    || l.status !== 'skipped' || l.reason === 'specialist');
+}
+
+/** A report may only be cached under the post-run fingerprint
+ * when its verdicts still agree with the parked state at the
+ * end of the run. State that moved DURING the run for reasons
+ * the probes did not cause (a park expiring, concurrent traffic
+ * parking a lane that probed ok) would otherwise be frozen
+ * into the cache keyed to the new state. Skipped lanes carry
+ * no verdict and are judged by the partial rule instead. */
+function diagnoseReportCacheable(
+  report: FreeLanesDiagnoseReport, env: EnvLike, nowMs: number,
+): boolean {
+  return report.lanes.every((l) => {
+    if (!l.configured || l.status === 'skipped' || l.status === 'not-configured') return true;
+    const p = freeProviderById(l.id);
+    if (!p) return false;
+    if (l.status === 'parked' && l.reason === 'pacing') {
+      return isFreeLanePacingExhausted(p, nowMs);
+    }
+    const parked = diagnoseBreakerParked(p, env, nowMs);
+    if (l.status === 'parked') return parked.parked && parked.reason === l.reason;
+    return parked.parked === l.parked;
+  });
+}
+
+/** Serve a cached report with retry countdowns refreshed from
+ * the live breaker deadlines (the fingerprint already proved
+ * the parked state itself is unchanged). */
+function diagnoseCachedReport(nowMs: number): FreeLanesDiagnoseReport {
+  const cache = diagnoseCache as NonNullable<typeof diagnoseCache>;
+  return {
+    ...cache.report,
+    cached: true,
+    lanes: cache.report.lanes.map((l) => {
+      if (l.retryAfterSeconds === undefined) return l;
+      const breaker = laneBreakers.get(l.id);
+      if (!breaker || breaker.untilMs <= nowMs) return l;
+      return { ...l, retryAfterSeconds: Math.ceil((breaker.untilMs - nowMs) / 1000) };
+    }),
+  };
+}
+
+function diagnoseParkedReason(
+  p: FreeProvider, env: EnvLike, nowMs: number,
+): { reason: string; retryAfterSeconds?: number } {
   if (isFreeLanePacingExhausted(p, nowMs)) return { reason: 'pacing' };
-  const breaker = laneBreakers.get(p.id);
-  if (breaker?.disabledFingerprint) return { reason: 'auth-rejected' };
-  if (breaker && breaker.untilMs > nowMs) {
-    return { reason: 'cooldown', retryAfterSeconds: Math.ceil((breaker.untilMs - nowMs) / 1000) };
+  const parked = diagnoseBreakerParked(p, env, nowMs);
+  if (parked.parked && parked.reason) {
+    return {
+      reason: parked.reason,
+      ...(parked.retryAfterSeconds ? { retryAfterSeconds: parked.retryAfterSeconds } : {}),
+    };
   }
   return { reason: 'cooldown' };
 }
@@ -1968,6 +2082,18 @@ async function diagnoseOneLane(
   const done = (patch: Partial<FreeLaneDiagnoseResult>): FreeLaneDiagnoseResult => ({
     ...base, latencyMs: Math.max(0, Date.now() - startedAt), ...patch,
   });
+  // Fail verdicts report the POST-note breaker state, so parked/
+  // available here always agree with freeProviderLaneStatus: a
+  // 401/429 probe that parks the lane reads parked, a model-shaped
+  // 400 that parks only the model does not.
+  const fail = (patch: Partial<FreeLaneDiagnoseResult>): FreeLaneDiagnoseResult => {
+    const parked = diagnoseBreakerParked(p, env, Date.now());
+    const retryAfterSeconds = Math.max(patch.retryAfterSeconds ?? 0, parked.retryAfterSeconds ?? 0);
+    return done({
+      available: false, parked: parked.parked, ...patch,
+      ...(retryAfterSeconds > 0 ? { retryAfterSeconds } : {}),
+    });
+  };
   if (Date.now() >= deadlineMs) {
     return { ...base, status: 'skipped', reason: 'timeout-budget', errorCode: 'timeout-budget' };
   }
@@ -1987,12 +2113,18 @@ async function diagnoseOneLane(
       });
     const model = models[0];
     if (!model) {
-      return done({ status: 'fail', reason: 'no-models', errorCode: 'no-models', available: false });
+      // No usable model (discovery empty/failed, every model
+      // expired or model-parked) is a lane failure: note it so
+      // the brief breaker park makes lane status agree with
+      // this fail verdict instead of still advertising the
+      // lane available.
+      noteFreeProviderFailure(p.id, { status: 502 }, env);
+      return fail({ status: 'fail', reason: 'no-models', errorCode: 'no-models' });
     }
     const modelId = scrubbedModelId(model.id, p, env).slice(0, 200);
     const remainingMs = laneDeadline - Date.now();
     if (remainingMs <= 0) {
-      return done({ status: 'fail', reason: 'timeout', errorCode: 'timeout', model: modelId, available: false });
+      return fail({ status: 'fail', reason: 'timeout', errorCode: 'timeout', model: modelId });
     }
     const floor = model.maxTokensFloor ?? 0;
     const maxCap = model.maxTokensCap ?? Number.MAX_SAFE_INTEGER;
@@ -2018,16 +2150,16 @@ async function diagnoseOneLane(
       const timedOut = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
       noteFreeProviderFailure(p.id, { model: model.id }, env);
       const reason = timedOut ? 'timeout' : 'network';
-      return done({ status: 'fail', reason, errorCode: reason, model: modelId, available: false });
+      return fail({ status: 'fail', reason, errorCode: reason, model: modelId });
     }
     if (!res.ok) {
       const retryAfterSeconds = parseRetryAfterSeconds(res.headers.get('retry-after'));
       await cancelResponseBody(res); // cancel, never drain/read
       noteFreeProviderFailure(p.id, { status: res.status, retryAfterSeconds, model: model.id }, env);
       const reason = diagnoseErrorCategory(res.status);
-      return done({
+      return fail({
         status: 'fail', reason, errorCode: reason, httpStatus: res.status,
-        model: modelId, available: false,
+        model: modelId,
         ...(retryAfterSeconds ? { retryAfterSeconds } : {}),
       });
     }
@@ -2037,13 +2169,40 @@ async function diagnoseOneLane(
     if (!text.trim()) {
       noteFreeProviderFailure(p.id, { status: 502, model: model.id }, env);
       const reason = data === null ? 'invalid-response' : 'empty-response';
-      return done({ status: 'fail', reason, errorCode: reason, httpStatus: res.status, model: modelId, available: false });
+      return fail({ status: 'fail', reason, errorCode: reason, httpStatus: res.status, model: modelId });
+    }
+    // Auth-disable clearing, diagnose-only: noteFreeProviderSuccess
+    // never clears an auth-disable (traffic success cannot prove
+    // the rejected key works — the lane is parked, so traffic
+    // never tries it). A force probe is the one path that does
+    // try it, so when the probe returns real content with the
+    // EXACT env value that was rejected (same fingerprint) and
+    // the disable predates this attempt, the disable is stale
+    // (provider-side fix / transient 401) and is cleared here.
+    // Any other case — value rotated mid-probe, or a newer
+    // auth-disable noted by concurrent traffic during the probe
+    // — keeps the park and is reported parked below, never ok.
+    const breaker = laneBreakers.get(p.id);
+    if (breaker?.disabledFingerprint && (breaker.updatedAtMs ?? 0) <= attemptStartedAtMs) {
+      const current = p.envKeyName ? envValue(env, p.envKeyName) : '';
+      if (current && fingerprint(current) === breaker.disabledFingerprint) {
+        laneBreakers.delete(p.id);
+      }
     }
     noteFreeProviderSuccess(p.id, attemptStartedAtMs, model.id);
     const servedRaw = (data as { model?: unknown } | null)?.model;
     const served = typeof servedRaw === 'string' && servedRaw.trim()
       ? scrubbedModelId(servedRaw.trim(), p, env).slice(0, 200)
       : modelId;
+    const stillParked = diagnoseBreakerParked(p, env, Date.now());
+    if (stillParked.parked) {
+      return done({
+        status: 'parked', reason: stillParked.reason, errorCode: stillParked.reason,
+        httpStatus: res.status, model: served, available: false, parked: true,
+        ...(stillParked.retryAfterSeconds
+          ? { retryAfterSeconds: stillParked.retryAfterSeconds } : {}),
+      });
+    }
     return done({ status: 'ok', httpStatus: res.status, model: served, available: true, parked: false });
   } finally {
     laneInFlight.set(p.id, Math.max(0, (laneInFlight.get(p.id) ?? 1) - 1));
@@ -2053,27 +2212,51 @@ async function diagnoseOneLane(
 export async function diagnoseFreeLanes(opts: {
   env?: EnvLike;
   fetchFn?: FetchFn;
-  /** Probe parked lanes too and bypass the 5-minute cache. */
+  /** Probe parked lanes too and bypass the 5-minute cache
+   * (never the in-flight dedupe or the force cooldown). */
   force?: boolean;
   nowMs?: number;
 } = {}): Promise<FreeLanesDiagnoseReport> {
   const env = opts.env ?? process.env;
   const fetchFn = opts.fetchFn ?? fetch;
   const nowMs = opts.nowMs ?? Date.now();
+  const force = opts.force === true;
   const tierEnabled = !flagOff(env.FREE_TIER_ENABLED);
   // Diagnose answers "does this env key work", so lane configured
   // state is read ignoring the global tier kill switch (per-lane
-  // switches still count); tierEnabled is reported alongside.
+  // switches still count); tierEnabled is reported alongside and
+  // folded into the state fingerprint, so toggling the tier
+  // never serves a cached report stamped with the old value.
   const statusEnv: EnvLike = { ...env };
   delete statusEnv.FREE_TIER_ENABLED;
-  const fingerprintNow = diagnoseEnvFingerprint(statusEnv);
-  if (!opts.force && diagnoseCache
-    && diagnoseCache.fingerprint === fingerprintNow
-    && nowMs - diagnoseCache.atMs < DIAGNOSE_CACHE_TTL_MS) {
-    return { ...diagnoseCache.report, cached: true };
+  const fingerprintNow = diagnoseStateFingerprint(statusEnv, tierEnabled, nowMs);
+  if (diagnoseCache && diagnoseCache.fingerprint === fingerprintNow) {
+    const ageMs = nowMs - diagnoseCache.atMs;
+    if (!force && ageMs < DIAGNOSE_CACHE_TTL_MS) return diagnoseCachedReport(nowMs);
+    // Force cooldown: a complete force report for this exact
+    // state is served instead of re-burning every lane. Partial
+    // force reports never cool down — retrying the busy lane is
+    // the point of pressing force again.
+    if (force && diagnoseCache.fromForce && ageMs < DIAGNOSE_FORCE_COOLDOWN_MS
+      && diagnoseReportComplete(diagnoseCache.report)) {
+      return diagnoseCachedReport(nowMs);
+    }
   }
-  if (!opts.force && diagnoseInFlight) return diagnoseInFlight;
-  const run = (async (): Promise<FreeLanesDiagnoseReport> => {
+  if (diagnoseInFlight) {
+    // Join only a run that satisfies this request: same state
+    // fingerprint, and a plain request may join a force run
+    // (superset) while a force request must never settle for a
+    // plain run that left parked lanes unprobed. Anything else
+    // serializes behind the running set, then re-checks cache,
+    // cooldown and join from the top.
+    if (diagnoseInFlight.fingerprint === fingerprintNow
+      && (diagnoseInFlight.force || !force)) {
+      return diagnoseInFlight.promise;
+    }
+    await diagnoseInFlight.promise.catch(() => undefined);
+    return diagnoseFreeLanes(opts);
+  }
+  const execute = async (): Promise<FreeLanesDiagnoseReport> => {
     const statuses = freeProviderLaneStatus(statusEnv, nowMs);
     const results: FreeLaneDiagnoseResult[] = statuses.map((s) => ({
       id: s.id, label: s.label, configured: s.configured,
@@ -2097,10 +2280,10 @@ export async function diagnoseFreeLanes(opts: {
         return;
       }
       if (s.parked) {
-        const parked = diagnoseParkedReason(p, nowMs);
+        const parked = diagnoseParkedReason(p, statusEnv, nowMs);
         // Pacing parks are a quota guard and are never forced;
         // breaker parks probe only on an explicit force.
-        if (!opts.force || parked.reason === 'pacing') {
+        if (!force || parked.reason === 'pacing') {
           base.status = 'parked';
           base.reason = parked.reason;
           base.errorCode = parked.reason;
@@ -2125,17 +2308,44 @@ export async function diagnoseFreeLanes(opts: {
     const report: FreeLanesDiagnoseReport = {
       lanes: results, checkedAt: Date.now(), cached: false, tierEnabled,
     };
-    diagnoseCache = { atMs: report.checkedAt, fingerprint: fingerprintNow, report };
-    return report;
-  })();
-  if (!opts.force) {
-    diagnoseInFlight = run;
-    try {
-      return await run;
-    } finally {
-      if (diagnoseInFlight === run) diagnoseInFlight = null;
+    // Cache under the POST-run state fingerprint: probes note
+    // breaker/pacing state, so the pre-run fingerprint would
+    // miss on the very next unchanged call. A partial report
+    // (busy / timeout-budget skips) never overwrites a complete
+    // cached report for the same state — the caller still gets
+    // the partial verdicts, later plain calls keep the good set.
+    const fingerprintAfter = diagnoseStateFingerprint(statusEnv, tierEnabled, report.checkedAt);
+    const keepGoodCache = !diagnoseReportComplete(report)
+      && diagnoseCache !== null
+      && diagnoseCache.fingerprint === fingerprintAfter
+      && diagnoseReportComplete(diagnoseCache.report);
+    if (!keepGoodCache && diagnoseReportCacheable(report, statusEnv, report.checkedAt)) {
+      diagnoseCache = {
+        atMs: report.checkedAt, fingerprint: fingerprintAfter, report, fromForce: force,
+      };
     }
-  }
+    return report;
+  };
+  // Claim the single in-flight slot BEFORE any probe runs, so a
+  // concurrent (or re-entrant) call always sees it and joins or
+  // queues — force included.
+  let settle!: {
+    resolve: (report: FreeLanesDiagnoseReport) => void;
+    reject: (err: unknown) => void;
+  };
+  const run = new Promise<FreeLanesDiagnoseReport>((resolve, reject) => {
+    settle = { resolve, reject };
+  });
+  diagnoseInFlight = { force, fingerprint: fingerprintNow, promise: run };
+  void (async (): Promise<void> => {
+    try {
+      settle.resolve(await execute());
+    } catch (err) {
+      settle.reject(err);
+    } finally {
+      if (diagnoseInFlight?.promise === run) diagnoseInFlight = null;
+    }
+  })();
   return run;
 }
 
