@@ -64,7 +64,7 @@ export const GEMINI_DOCS_MCP_TOOLS: readonly string[] = Object.freeze([
 ]);
 
 /** Prefix the MCP client registers Gemini Docs tools under. */
-export const GEMINI_DOCS_MCP_TOOL_PREFIX = 'mcp_gemini_docs_';
+const GEMINI_DOCS_MCP_TOOL_PREFIX = 'mcp_gemini_docs_';
 
 /** True when a client-facing tool name belongs to this server. */
 export function isGeminiDocsMcpTool(name: string): boolean {

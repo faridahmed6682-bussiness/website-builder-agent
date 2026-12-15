@@ -66,7 +66,7 @@ export function isCrossSiteMutation(
   return origin !== `https://${host}` && origin !== `http://${host}`;
 }
 
-export const MAX_GENERATED_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_GENERATED_IMAGE_BYTES = 10 * 1024 * 1024;
 
 /** A22-M2: sniff real image magic bytes; provider Content-Type and
  * file extension are not trusted. Returns the extension to store

@@ -496,7 +496,7 @@ export async function storeFirebaseConfig(config: FirebaseWebConfig): Promise<{ 
  * so a decrypt failure reported as plain "not connected". Callers
  * use THIS read's `error`; the module variable survives solely as
  * the backwards-compatible getFirebaseConfigReadError() getter. */
-export async function readFirebaseConfigWithError(): Promise<{ config: FirebaseWebConfig | null; error: string | null }> {
+async function readFirebaseConfigWithError(): Promise<{ config: FirebaseWebConfig | null; error: string | null }> {
   let raw: string;
   try {
     raw = await fs.readFile(CONFIG_FILE, 'utf-8');

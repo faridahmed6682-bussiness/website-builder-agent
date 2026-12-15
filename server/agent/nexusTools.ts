@@ -628,7 +628,7 @@ function rankRag(query: string, passages: Passage[], topK = 5): Array<{ passage:
 // ---------------------------------------------------------------------------
 const VECTOR_DIMS = 128;
 
-export function hashEmbed(text: string, dims = VECTOR_DIMS): number[] {
+function hashEmbed(text: string, dims = VECTOR_DIMS): number[] {
   const vec = new Array<number>(dims).fill(0);
   const lower = text.toLowerCase();
   const addGram = (gram: string, weight: number) => {
@@ -2282,7 +2282,7 @@ const IMPORT_MAX_TOTAL_BYTES = 10 * 1024 * 1024;
  * are ANCHORED (`returned error: 40[13]`, `HTTP 40[13]`) so a repo or
  * owner name containing `401`/`403` in an otherwise non-auth error is
  * not misclassified as an auth failure. */
-export function isRateLimitCloneFailure(msg: string): boolean {
+function isRateLimitCloneFailure(msg: string): boolean {
   return /rate limit|secondary rate|abuse detection|too many requests|returned error: 429|HTTP 429/i.test(msg);
 }
 
@@ -3078,8 +3078,8 @@ export function findUnsafeZipEntry(entryNames: string[]): string | undefined {
  * followed by entries under that link extracts THROUGH it; AdmZip
  * does not sanitise). Returns a refusal reason or undefined.
  * Exported for the R2 tests. */
-export const ZIP_IMPORT_MAX_ENTRIES = 2000;
-export const ZIP_IMPORT_MAX_TOTAL_BYTES = 32 * 1024 * 1024;
+const ZIP_IMPORT_MAX_ENTRIES = 2000;
+const ZIP_IMPORT_MAX_TOTAL_BYTES = 32 * 1024 * 1024;
 export function validateZipImport(
   entries: Array<{ entryName: string; attr?: number; size?: number }>,
 ): string | undefined {
@@ -4125,19 +4125,19 @@ async function execBrowserGoto(args: ToolArgs, execCtx?: LiveExecCtx): Promise<T
  * history read failed, `textRead` false when the page-text read
  * failed — when neither read worked the outcome is inconclusive and
  * the click is reported unverified, never failed. */
-export interface ClickPageState {
+interface ClickPageState {
   url: string;
   text: string;
   urlKnown: boolean;
   textRead: boolean;
 }
 
-export interface ClickExpectation {
+interface ClickExpectation {
   expectUrl?: string;
   expectText?: string;
 }
 
-export interface ClickOutcome {
+interface ClickOutcome {
   urlChanged: boolean;
   textChanged: boolean;
   changed: boolean;
@@ -4922,7 +4922,7 @@ function extractPrice(text: string): number | null {
  * names it instead of reaching for `any`. */
 interface WatchEntryWithHit extends WatchEntry { lastHit?: string }
 
-export async function checkWatchNow(watchId: string): Promise<string> {
+async function checkWatchNow(watchId: string): Promise<string> {
   const store = await loadStore();
   const w = store.watches.find((x) => x.id === watchId);
   if (!w) return `No watch ${watchId}.`;

@@ -51,13 +51,13 @@ import {
 import { cancelResponseBody, readCappedJson } from './cappedBody.ts';
 import { scrubDeep } from './keyScrub.ts';
 
-export type FreeToolCalling = 'native' | 'emulated' | 'none';
-export type FreeServeVisitors = 'allowed' | 'caution' | 'blocked' | 'unknown';
-export type FreeKind = 'keyless' | 'recurring' | 'beta-recurring' | 'starter' | 'promo-model';
-export type FreeTask = 'coding' | 'planning' | 'chat' | 'cheap';
-export type FreeAuth = 'bearer' | 'none' | 'any-string';
+type FreeToolCalling = 'native' | 'emulated' | 'none';
+type FreeServeVisitors = 'allowed' | 'caution' | 'blocked' | 'unknown';
+type FreeKind = 'keyless' | 'recurring' | 'beta-recurring' | 'starter' | 'promo-model';
+type FreeTask = 'coding' | 'planning' | 'chat' | 'cheap';
+type FreeAuth = 'bearer' | 'none' | 'any-string';
 
-export interface FreeModel {
+interface FreeModel {
   id: string;
   task: FreeTask;
   toolCalling: FreeToolCalling;
@@ -784,7 +784,7 @@ function envValue(env: EnvLike, name: string): string {
 
 /** Expiry instant: a date-only expiresAt means end of that UTC day
  * everywhere (B11-L3), matching freeAiChain. */
-export function freeExpiryEndMs(expiresAt: string): number {
+function freeExpiryEndMs(expiresAt: string): number {
   return /^\d{4}-\d{2}-\d{2}$/.test(expiresAt)
     ? Date.parse(`${expiresAt}T23:59:59.999Z`) : Date.parse(expiresAt);
 }
@@ -808,7 +808,7 @@ function flagOn(raw: string | undefined): boolean {
 
 /** Per-lane kill switch: FREE_PROVIDER_<ID>_ENABLED=false parks
  * one lane without touching the rest. Absent = registry default. */
-export function isFreeProviderLaneEnabled(p: FreeProvider, env: EnvLike = process.env): boolean {
+function isFreeProviderLaneEnabled(p: FreeProvider, env: EnvLike = process.env): boolean {
   const raw = env[p.enabledEnvName ?? `FREE_PROVIDER_${p.id.toUpperCase()}_ENABLED`];
   if (flagOff(raw)) return false;
   if (flagOn(raw)) return true;
@@ -823,7 +823,7 @@ const registryDisabledLanes = new Set<string>();
  * name or value. Splits the old blanket 'not-configured' so the
  * owner can tell a missing key (LongCat) from a kill switch, an
  * expired promo or a malformed extra env value. */
-export type FreeLaneConfiguredReason =
+type FreeLaneConfiguredReason =
   | 'configured' | 'missing-key' | 'missing-extra-env'
   | 'invalid-extra-env' | 'lane-disabled' | 'tier-disabled'
   | 'expired' | 'terms-blocked' | 'registry-disabled';
@@ -937,7 +937,7 @@ export function releaseFreeLaneSlot(providerId: string | null): void {
 // B11-M7: per-model breaker for model-shaped faults.
 const modelBreakers = new Map<string, { failures: number; untilMs: number; lastFailureMs?: number }>();
 const laneReprobeCounts = new Map<string, number>();
-export function isFreeModelParked(providerId: string, modelId: string, nowMs: number = Date.now()): boolean {
+function isFreeModelParked(providerId: string, modelId: string, nowMs: number = Date.now()): boolean {
   const b = modelBreakers.get(`${providerId}:${modelId}`);
   return !!b && b.untilMs > nowMs;
 }
@@ -948,7 +948,7 @@ export function noteFreeProviderAttempt(providerId: string, nowMs: number = Date
   laneAttemptTimes.set(providerId, arr.slice(-1000));
 }
 
-export function isFreeLanePacingExhausted(p: FreeProvider, nowMs: number = Date.now()): boolean {
+function isFreeLanePacingExhausted(p: FreeProvider, nowMs: number = Date.now()): boolean {
   const arr = laneAttemptTimes.get(p.id) ?? [];
   // C11-L8: hourly cap (Kilo 200/hr/IP) enforced locally too.
   if (p.limits.requestsPerHour && arr.filter((t) => nowMs - t < 3_600_000).length >= p.limits.requestsPerHour) return true;
@@ -1226,7 +1226,7 @@ function orderFreeLanesPreferred(
 // URL / auth resolution
 // ---------------------------------------------------------------------------
 
-export function freeProviderBaseUrl(p: FreeProvider, env: EnvLike = process.env): string {
+function freeProviderBaseUrl(p: FreeProvider, env: EnvLike = process.env): string {
   if (p.id === 'freeai') return freeAiBaseUrl(env);
   let base = p.baseUrl;
   for (const extra of p.extraEnvNames ?? []) {
@@ -1703,7 +1703,7 @@ export async function discoverFreeProviderModels(
 
 /** Static + discovered models for a lane (discovery only when the
  * lane declares it; static entries keep their order first). */
-export async function resolveFreeProviderModels(
+async function resolveFreeProviderModels(
   p: FreeProvider,
   opts: { env?: EnvLike; fetchFn?: FetchFn; nowMs?: number; deadlineMs?: number; signal?: AbortSignal } = {},
 ): Promise<FreeModel[]> {
@@ -1772,7 +1772,7 @@ export interface FreeProviderKeyConfig {
   maxTokensFloor?: number;
 }
 
-export const FREE_PROVIDER_KEY_ID_PREFIX = 'env-free-';
+const FREE_PROVIDER_KEY_ID_PREFIX = 'env-free-';
 
 export function freeProviderKeyId(providerId: string, modelIndex: number, modelId?: string): string {
   if (providerId === 'freeai') return `env-freeai-${String(modelIndex + 1)}`;

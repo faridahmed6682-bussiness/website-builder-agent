@@ -57,7 +57,7 @@ import { isPrivateOrReservedIp } from './ssrfFetch.ts';
 import net from 'node:net';
 
 export type TaskKind = 'coding' | 'planning' | 'chat';
-export type ModelTier = 1 | 2 | 3;
+type ModelTier = 1 | 2 | 3;
 
 export interface ChainEntry {
   model: string;
@@ -66,7 +66,7 @@ export interface ChainEntry {
   score: number;
 }
 
-export interface DiscoveredModel {
+interface DiscoveredModel {
   id: string;
   providers: string[];
   contextLength?: number;
@@ -540,7 +540,7 @@ const catalog = new Map<string, DiscoveredModel>();
  * only NEW admissions are refused past the cap. */
 export const CATALOG_MAX_ENTRIES = 2000;
 export const CATALOG_MAX_ID_LENGTH = 200;
-export const CATALOG_MAX_PROVIDERS = 8;
+const CATALOG_MAX_PROVIDERS = 8;
 export const CATALOG_FETCH_MAX_BYTES = 4 * 1024 * 1024;
 
 function catalogAdmissionRefused(id: string): boolean {
@@ -562,7 +562,7 @@ let catalogSources: string[] = [];
 const usage = new Map<string, ModelUsage>();
 /** B03-H1: quota/cooldown health is namespaced by serving identity;
  * only model-dead (404/model-fault) is global. */
-export function modelHealthNamespace(explicit?: string): string {
+function modelHealthNamespace(explicit?: string): string {
   if (explicit) return explicit;
   const idn = currentTurnIdentity();
   if (idn?.googleSub) return `g:${idn.googleSub}`;
@@ -626,7 +626,7 @@ function uncataloguedSetFor(ns: string): Set<string> {
  * the two maps can never disagree about which ids are visible. */
 export const MODEL_USAGE_MAX_ENTRIES = 500;
 export const MODEL_USAGE_MAX_UNCATALOGUED = 100;
-export const MODEL_USAGE_UNKNOWN_BUCKET = 'unknown';
+const MODEL_USAGE_UNKNOWN_BUCKET = 'unknown';
 
 /** Map an arbitrary model id to the usage-map key it is tracked under:
  * catalog ids and `auto:*` pseudo-models keep their own key; an
@@ -2133,7 +2133,7 @@ export function getChainForTask(task: TaskKind, providerFilter?: string, limit =
   return chain;
 }
 
-export function tierOfModel(model: string, task: TaskKind): ModelTier {
+function tierOfModel(model: string, task: TaskKind): ModelTier {
   return tierFor(scoreModel(model, task));
 }
 

@@ -338,7 +338,7 @@ export async function checkRenderService(
  * of it; some SDKs surface the service object directly — both shapes
  * are accepted). Only the fields the caller needs are kept.
  */
-export interface RenderListedService {
+interface RenderListedService {
   id: string;
   name?: string;
   type?: string;

@@ -45,7 +45,7 @@ import { verifyFirebaseIdToken } from './googleSignIn.ts';
 // Service account (env only)
 // ---------------------------------------------------------------------------
 
-export interface FcmServiceAccount {
+interface FcmServiceAccount {
   projectId: string;
   clientEmail: string;
   privateKey: string;
@@ -220,7 +220,7 @@ async function authedFetch(
   });
 }
 
-export interface DeviceMeta {
+interface DeviceMeta {
   platform?: string;
   deviceModel?: string;
   androidSdk?: number;
@@ -268,7 +268,7 @@ export async function registerDeviceToken(
 }
 
 /** Remove one device doc (sign-out / token rotation). Idempotent. */
-export async function unregisterDeviceToken(
+async function unregisterDeviceToken(
   uid: string,
   token: string,
   deps: FcmDeps = {},
@@ -319,7 +319,7 @@ async function listDevices(
 // Send — FCM HTTP v1, DATA payload only (app contract, BG-14)
 // ---------------------------------------------------------------------------
 
-export interface PushPayloadInput {
+interface PushPayloadInput {
   title?: string;
   body?: string;
   type?: string;
@@ -347,7 +347,7 @@ export function buildPushData(input: PushPayloadInput): Record<string, string> {
   return data;
 }
 
-export interface PushSendResult {
+interface PushSendResult {
   sent: number;
   failed: number;
   pruned: number;

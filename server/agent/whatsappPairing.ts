@@ -25,7 +25,7 @@
 // store), it implements WhatsAppTransport and is installed via
 // setWhatsAppTransport — no route or app change needed.
 
-export type WhatsAppPairingStateName =
+type WhatsAppPairingStateName =
   | 'not_connected'
   | 'awaiting_code'
   | 'connected';
@@ -44,7 +44,7 @@ export interface WhatsAppPairingStatus {
 }
 
 /** What a real linked-device transport must provide. */
-export interface WhatsAppTransport {
+interface WhatsAppTransport {
   /** Begin pairing for `phone`; resolves with the code WhatsApp
    * issued for that number (never a locally invented one). */
   startPairing(uid: string, phone: string): Promise<{ pairingCode: string }>;

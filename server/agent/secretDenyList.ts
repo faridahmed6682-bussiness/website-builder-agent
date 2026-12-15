@@ -28,7 +28,7 @@
 // isArchiveExcludedBasename() for zip/snapshot/clone exclusion.
 
 /** Exact secret basenames (no key material by these names, anywhere). */
-export const SECRET_BASENAMES: ReadonlySet<string> = new Set([
+const SECRET_BASENAMES: ReadonlySet<string> = new Set([
   '.secrets.json',
   '.env',
   '.nexus_sticky_key.json',
@@ -220,7 +220,7 @@ export function isSecretBasename(name: string): boolean {
  * alone never catch these — the files inside have innocent names
  * (`config`, `config.json`). Walkers/writers must refuse the whole
  * directory. */
-export const SECRET_DIR_NAMES: ReadonlySet<string> = new Set([
+const SECRET_DIR_NAMES: ReadonlySet<string> = new Set([
   '.ssh', '.aws', '.gnupg', '.docker', '.kube', '.azure',
 ]);
 
@@ -252,7 +252,7 @@ export function isSecretPath(relPath: string): boolean {
  * ADDITION to the secret list: files that embed a plaintext Firebase
  * apiKey (H40). `firebase.ts` is the Vite path (src/lib/firebase.ts);
  * matching by basename keeps both spellings out. */
-export const ARCHIVE_EXCLUDED_BASENAMES: ReadonlySet<string> = new Set([
+const ARCHIVE_EXCLUDED_BASENAMES: ReadonlySet<string> = new Set([
   'firebase.js',
   'firebase.ts',
 ]);

@@ -376,7 +376,7 @@ export function isFreeTierCapError(err: unknown): err is Error & { freeTierCode:
 // tool fencing applies whenever a free lane serves the turn.
 // ---------------------------------------------------------------------------
 
-export function freeLanesToggleKey(uid: string): string {
+function freeLanesToggleKey(uid: string): string {
   return `nexus_use_free_lanes:${uid}`;
 }
 
