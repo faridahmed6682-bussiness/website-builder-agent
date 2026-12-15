@@ -42,8 +42,27 @@ export function isFreeTierCode(value: unknown): value is FreeTierCode {
   return typeof value === 'string' && (FREE_TIER_CODES as readonly string[]).includes(value);
 }
 
+/** One free lane, owner/admin status only (server sends the full
+ * list solely to a privileged caller; visitors never see ids). */
+export interface FreeLaneStatus {
+  id: string;
+  label: string;
+  configured: boolean;
+  available: boolean;
+  trainOnPrompts: boolean;
+  caution: boolean;
+  freeKind: string;
+  chatOnly: boolean;
+  specialist: boolean;
+  parked: boolean;
+  modelCount: number;
+  note?: string;
+}
+
 export interface FreeTierStatus {
   available: boolean;
+  /** Full 24-lane list — present only for owner/admin callers. */
+  lanes?: FreeLaneStatus[];
   /** Slot busy right now (available stays true; retry shortly). */
   busy?: boolean;
   /** Labels of live lanes that may train on prompts (server-sent). */
@@ -84,10 +103,32 @@ export function parseFreeTierStatus(payload: unknown): FreeTierStatus | null {
   const trainingLanes = lanesRaw
     .filter((l): l is Record<string, unknown> => isRecord(l) && l.trainOnPrompts === true && typeof l.label === 'string')
     .map((l) => l.label as string);
+  // Privileged full lane list: only rows carrying an id + the
+  // configured flag count (visitor rows are label-only and never
+  // become lanes here).
+  const lanes: FreeLaneStatus[] = lanesRaw
+    .filter((l): l is Record<string, unknown> => isRecord(l)
+      && typeof l.id === 'string' && /^[a-z][a-z0-9]*$/.test(l.id)
+      && typeof l.label === 'string' && typeof l.configured === 'boolean')
+    .map((l) => ({
+      id: l.id as string,
+      label: l.label as string,
+      configured: l.configured as boolean,
+      available: l.available === true,
+      trainOnPrompts: l.trainOnPrompts === true,
+      caution: l.caution === true,
+      freeKind: typeof l.freeKind === 'string' ? l.freeKind : 'recurring',
+      chatOnly: l.chatOnly === true,
+      specialist: l.specialist === true,
+      parked: l.parked === true,
+      modelCount: asNonNegativeInt(l.modelCount) ?? 0,
+      ...(typeof l.note === 'string' && l.note ? { note: l.note.slice(0, 300) } : {}),
+    }));
   const busy = typeof src.freeTierBusy === 'boolean' ? src.freeTierBusy
     : typeof src.busy === 'boolean' ? src.busy : undefined;
   return {
     available,
+    ...(lanes.length ? { lanes } : {}),
     ...(busy !== undefined ? { busy } : {}),
     ...(trainingLanes.length ? { trainingLanes } : {}),
     ...(dailyLimit !== undefined ? { dailyLimit } : {}),
@@ -102,9 +143,16 @@ export function parseFreeTierStatus(payload: unknown): FreeTierStatus | null {
     pairing cookie the browser already holds. */
 export async function fetchFreeTierStatus(
   fetchImpl: typeof fetch = fetch,
+  idToken?: string,
 ): Promise<FreeTierStatus | null> {
   try {
-    const res = await fetchImpl('/api/free-tier/status', { credentials: 'include', signal: AbortSignal.timeout(10_000) });
+    const res = await fetchImpl('/api/free-tier/status', {
+      credentials: 'include',
+      signal: AbortSignal.timeout(10_000),
+      // Bearer lets a signed-in admin (non-owner pairing) receive
+      // the privileged lane list; absent = visitor shape.
+      ...(idToken ? { headers: { Authorization: `Bearer ${idToken}` } } : {}),
+    });
     if (!res.ok) return null;
     const data: unknown = await res.json().catch(() => null);
     return parseFreeTierStatus(data);
@@ -226,7 +274,8 @@ export function isFreeTierCapError(err: unknown): err is Error & { freeTierCode:
 // holder may choose free lanes instead of own keys. Default OFF
 // (existing behaviour unchanged), stored per user+browser
 // (localStorage key scoped by Firebase uid). The server re-validates
-// every turn: owner/admin never enter the free tier, and free-turn
+// every turn: owner/admin enter only with an explicit lane pin,
+// and free-turn
 // tool fencing applies whenever a free lane serves the turn.
 // ---------------------------------------------------------------------------
 
@@ -258,4 +307,59 @@ export function setUseFreeLanes(
   } catch {
     return false;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Preferred free lane (Dashboard lane click): persisted per
+// user+browser like the toggle. Clicking a lane is explicit
+// consent — for the owner/admin it is what lets a free turn run
+// at all, and a pinned train/caution lane serves first with the
+// disclosure label (server re-validates every turn; Auto keeps
+// the clean-first fencing). Null = Auto.
+// ---------------------------------------------------------------------------
+
+function preferredFreeLaneKey(uid: string): string {
+  return `nexus_preferred_free_lane:${uid}`;
+}
+
+export function getPreferredFreeLane(
+  uid: string | null | undefined,
+  storage: Pick<Storage, 'getItem'> | undefined =
+    typeof localStorage !== 'undefined' ? localStorage : undefined,
+): string | null {
+  if (!uid || !storage) return null;
+  try {
+    const v = storage.getItem(preferredFreeLaneKey(uid));
+    return v && /^[a-z][a-z0-9]*$/.test(v) && v !== 'morph' ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setPreferredFreeLane(
+  uid: string | null | undefined,
+  laneId: string | null,
+): boolean {
+  if (!uid) return false;
+  try {
+    if (laneId === null) localStorage.removeItem(preferredFreeLaneKey(uid));
+    else localStorage.setItem(preferredFreeLaneKey(uid), laneId);
+    return getPreferredFreeLane(uid) === laneId;
+  } catch {
+    return false;
+  }
+}
+
+/** Dashboard grouping: coding lanes first, chat-only after;
+ * registry order preserved inside each group. */
+export function groupFreeLanes(lanes: FreeLaneStatus[]): {
+  coding: FreeLaneStatus[];
+  chatOnly: FreeLaneStatus[];
+  configuredCount: number;
+} {
+  return {
+    coding: lanes.filter((l) => !l.chatOnly),
+    chatOnly: lanes.filter((l) => l.chatOnly),
+    configuredCount: lanes.filter((l) => l.configured).length,
+  };
 }

@@ -190,11 +190,16 @@ export function shouldApplyFreeTierCaps(input: {
    * lanes exactly like keyless visitors (owner order 2026-12-14). */
   hasOwnKeys: boolean;
   /** Key holder explicitly opted into free lanes (UI toggle,
-   * default off). Owner/admin still never enter the free tier. */
+   * default off). Owner/admin enter ONLY with an explicit
+   * preferred-lane pin as well (consent, freeAi.ts parity). */
   useFreeLanesOptIn?: boolean;
+  explicitFreeLanePin?: boolean;
 }): boolean {
-  return input.enabled && !input.isOwner && !input.isAdmin
-    && (input.useFreeLanesOptIn === true || !input.hasOwnKeys);
+  if (!input.enabled) return false;
+  if (input.isOwner || input.isAdmin) {
+    return input.useFreeLanesOptIn === true && input.explicitFreeLanePin === true;
+  }
+  return input.useFreeLanesOptIn === true || !input.hasOwnKeys;
 }
 
 // ---------------------------------------------------------------------------

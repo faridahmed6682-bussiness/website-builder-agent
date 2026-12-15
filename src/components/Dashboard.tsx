@@ -12,7 +12,7 @@ import { parseJsonSafe } from './SecretsModal';
 import { GoogleSignInButton } from './GoogleSignInButton';
 import type { GoogleAuthState } from '../lib/useGoogleAuth';
 import { getFreshGoogleIdToken } from '../lib/useGoogleAuth';
-import { freeTierBannerCopy, getUseFreeLanes, setUseFreeLanes, type FreeTierStatus } from '../lib/freeTier';
+import { fetchFreeTierStatus, freeTierBannerCopy, getPreferredFreeLane, getUseFreeLanes, groupFreeLanes, setPreferredFreeLane, setUseFreeLanes, type FreeLaneStatus, type FreeTierStatus } from '../lib/freeTier';
 import { applyBulkChunkResults, type BulkKeyResultRow } from '../lib/bulkKeyResults';
 
 type Tab = 'keys' | 'usage' | 'chain' | 'projects' | 'jobs';
@@ -449,6 +449,40 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
   useEffect(() => {
     setUseFreeLanesState(getUseFreeLanes(googleAuth?.user?.uid));
   }, [googleAuth?.user?.uid]);
+  // Owner/admin free-lane list: the prop status may be the visitor
+  // shape (App polls without a token), so on open re-fetch with the
+  // signed-in token — the server sends all 24 lanes only to a
+  // privileged caller. Signed-out/visitor: lanes stay absent and
+  // only the existing banner shows.
+  const [laneStatus, setLaneStatus] = useState<FreeTierStatus | null>(null);
+  const [preferredLane, setPreferredLaneState] = useState<string | null>(null);
+  useEffect(() => {
+    setPreferredLaneState(getPreferredFreeLane(googleAuth?.user?.uid));
+    if (!open || !googleAuth?.user) { setLaneStatus(null); return; }
+    setLaneStatus(null);
+    let live = true;
+    void (async () => {
+      const token = await getFreshGoogleIdToken().catch(() => undefined);
+      const status = await fetchFreeTierStatus(fetch, token);
+      if (live && status) setLaneStatus(status);
+    })();
+    return () => { live = false; };
+  }, [open, googleAuth?.user?.uid]);
+  const freeLanes: FreeLaneStatus[] = laneStatus?.lanes ?? freeTierStatus?.lanes ?? [];
+  const pickFreeLane = (lane: FreeLaneStatus): void => {
+    const uid = googleAuth?.user?.uid;
+    const next = preferredLane === lane.id ? null : lane.id;
+    if (!setPreferredFreeLane(uid, next)) {
+      setError('সেটিংটা সেভ করা যায়নি (ব্রাউজার স্টোরেজ বন্ধ?) — আবার চেষ্টা করুন।');
+      return;
+    }
+    setPreferredLaneState(next);
+    // Pinning a lane is the explicit consent to run free: turn the
+    // free-lane toggle on with it (Auto click leaves it as-is).
+    if (next && !useFreeLanes && setUseFreeLanes(uid, true)) {
+      setUseFreeLanesState(true);
+    }
+  };
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -1162,8 +1196,8 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                   (default OFF) unless the server explicitly says
                   the free tier is closed. */}
               {googleAuth?.user
-                && keysLoaded && ownPoolKeys(keys).length > 0
-                && (freeTierStatus?.available !== false || useFreeLanes) && (
+                && keysLoaded && (ownPoolKeys(keys).length > 0 || freeLanes.length > 0)
+                && (freeTierStatus?.available !== false || useFreeLanes || freeLanes.length > 0) && (
                 <div className="flex items-start justify-between gap-3 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 mb-3">
                   <p className="text-[11px] text-emerald-100/90 leading-relaxed">
                     <span className="font-bold">ফ্রি লেন ব্যবহার করুন</span> — চালু করলে চ্যাট ও ওয়েবসাইট
@@ -1192,6 +1226,59 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                   </button>
                 </div>
               )}
+              {googleAuth?.user && freeLanes.length > 0 && (() => {
+                const grouped = groupFreeLanes(freeLanes);
+                const laneRow = (lane: FreeLaneStatus) => {
+                  const pinned = preferredLane === lane.id;
+                  const selectable = lane.configured && !lane.specialist;
+                  return (
+                    <button
+                      key={lane.id}
+                      type="button"
+                      disabled={!selectable}
+                      aria-pressed={pinned}
+                      onClick={() => { pickFreeLane(lane); }}
+                      title={lane.specialist
+                        ? 'Specialist lane — general chat/coding-এ চলে না'
+                        : selectable
+                          ? (pinned ? 'Auto-তে ফিরতে আবার ক্লিক করুন' : 'এই লেন আগে চালাতে ক্লিক করুন')
+                          : 'এই লেন এখন configured নয়'}
+                      className={`w-full text-left rounded-lg border px-3 py-2 transition-colors ${pinned ? 'border-emerald-400 bg-emerald-500/15' : 'border-slate-700 bg-slate-800/60'} ${selectable ? 'hover:border-emerald-500/60 cursor-pointer' : 'opacity-60 cursor-not-allowed'}`}
+                    >
+                      <span className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-xs font-semibold text-white">{lane.label}</span>
+                        {pinned && <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-emerald-500/20 text-emerald-200 border border-emerald-400/40">★ পছন্দের লেন</span>}
+                        <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold border ${lane.available ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' : lane.configured ? 'bg-amber-500/15 text-amber-300 border-amber-500/30' : 'bg-slate-700/50 text-slate-400 border-slate-600/50'}`}>
+                          {lane.available ? 'চালু (available)' : lane.parked ? 'সাময়িক বন্ধ (parked)' : lane.configured ? 'configured' : 'configured নয়'}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded text-[9px] bg-slate-700/50 text-slate-300 border border-slate-600/50">{lane.freeKind}</span>
+                        {lane.modelCount > 0 && <span className="text-[10px] text-slate-400">{lane.modelCount} models</span>}
+                        {lane.trainOnPrompts && <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-rose-500/15 text-rose-300 border border-rose-500/30">প্রম্পট শিখতে পারে</span>}
+                        {lane.caution && <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30">সতর্ক লেন (caution)</span>}
+                        {lane.chatOnly && <span className="px-1.5 py-0.5 rounded text-[9px] bg-sky-500/15 text-sky-300 border border-sky-500/30">chat-only</span>}
+                        {lane.specialist && <span className="px-1.5 py-0.5 rounded text-[9px] bg-violet-500/15 text-violet-300 border border-violet-500/30">specialist</span>}
+                      </span>
+                      {lane.note && <span className="block text-[10px] text-slate-400 mt-1 leading-relaxed">{lane.note}</span>}
+                    </button>
+                  );
+                };
+                return (
+                  <div className="rounded-lg border border-slate-700 bg-slate-900/60 px-3 py-3 mb-3">
+                    <p className="text-xs font-bold text-white">
+                      ফ্রি লেনসমূহ (Free lanes) — {grouped.configuredCount}/{freeLanes.length} configured
+                    </p>
+                    <p className="text-[11px] text-slate-400 leading-relaxed mt-1 mb-2">
+                      {preferredLane
+                        ? 'পছন্দের লেন আগে চলবে, ব্যর্থ হলে বাকি লেনগুলো। পছন্দের লেনে আবার ক্লিক করলে Auto।'
+                        : 'Auto: পরিষ্কার লেন আগে, প্রম্পট-শেখা/সতর্ক লেন সবার শেষে। কোনো configured লেনে ক্লিক করলে সেটাই আগে চলবে (সতর্ক লেন হলেও — আপনার স্পষ্ট পছন্দ, উত্তরে লেবেল থাকবে)। Chat-only লেন শুধু সাধারণ চ্যাটে আগে চলবে, coding-এ নয়।'}
+                    </p>
+                    <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">Coding lanes</p>
+                    <div className="space-y-1.5 mb-3">{grouped.coding.map(laneRow)}</div>
+                    <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">Chat-only lanes</p>
+                    <div className="space-y-1.5">{grouped.chatOnly.map(laneRow)}</div>
+                  </div>
+                );
+              })()}
               <p className="text-xs text-slate-400 mb-3 leading-relaxed">
                 {googleAuth?.user
                   ? `আপনার Google অ্যাকাউন্টে (${googleAuth.user.email || googleAuth.user.name || 'signed-in account'}) সেভ করা API key-গুলো এখানে থাকে। Key-এর মান কখনো দেখানো হয় না। প্রতিটি key-এর নিজের ফ্রি সীমা (RPM/RPD) থাকে।`

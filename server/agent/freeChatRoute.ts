@@ -17,10 +17,10 @@
 //   ownKeyGateVerdict in server.ts.
 // No credential / bad credential => 401 OpenAI-shaped error.
 //
-// Admission: owner/admin bypass free-tier caps AND walk clean
-// lanes only (train/caution lanes excluded, preferred or not;
-// owner priority is still noted so free builds are not admitted
-// beside them). A served train lane is disclosed with
+// Admission: owner/admin bypass free-tier caps; Auto walks clean
+// lanes only, an explicit free:<lane> pin is consent for that
+// lane and it leads (owner priority is still noted so free builds
+// are not admitted beside them). A served train lane is disclosed with
 // X-Free-Train-On-Prompts: true (caution: X-Free-Caution-Lane);
 // a preferred train/caution lane is never steered ahead of clean
 // lanes without consent (freeProviders lane order).

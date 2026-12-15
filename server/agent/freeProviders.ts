@@ -1092,10 +1092,27 @@ export interface FreeProviderLaneStatus {
   configured: boolean;
   available: boolean;
   trainOnPrompts: boolean;
+  /** Redistribution/data-sharing caution lane (labelled, fenced
+   * behind clean lanes unless explicitly pinned by the owner). */
+  caution: boolean;
   freeKind: FreeKind;
+  /** Chat/fallback only — never in the coding tool loop. */
+  chatOnly: boolean;
+  /** Specialist lane with no general chat (Morph). */
+  specialist: boolean;
+  /** Circuit breaker / pacing park is open right now. */
+  parked: boolean;
+  /** Live model count: unexpired static rows + fresh discovery
+   * cache when present (never triggers a discovery fetch). */
+  modelCount: number;
+  /** Short operator note for special lanes (Morph billing lock,
+   * starter-credit parking). Secret-free, no env names. */
+  note?: string;
 }
 
-/** Secret-free lane status for logs / the public status route. */
+/** Secret-free lane status. The full list is owner/admin-only at
+ * the route (server.ts); visitors get train labels only. No env
+ * names, keys or upstream model ids ever appear here. */
 export function freeProviderLaneStatus(
   env: EnvLike = process.env,
   nowMs: number = Date.now(),
@@ -1103,15 +1120,68 @@ export function freeProviderLaneStatus(
   const tierOff = flagOff(env.FREE_TIER_ENABLED);
   return FREE_PROVIDERS.map((p) => {
     const configured = !tierOff && isFreeProviderLaneConfigured(p, env, nowMs);
+    const parked = configured && isFreeProviderCircuitOpen(p, env, nowMs);
+    const ids = new Set<string>();
+    for (const m of p.models) {
+      if (!isFreeModelExpired(m, nowMs) && !isExpiredPromoModel(m.id, nowMs)) ids.add(m.id);
+    }
+    const cached = discoveryCache.get(discoveryCacheKey(p, env));
+    if (cached && nowMs - cached.atMs < (cached.failed ? DISCOVERY_FAILURE_TTL_MS : DISCOVERY_TTL_MS)) {
+      for (const m of cached.models) {
+        if (!isFreeModelExpired(m, nowMs) && !isExpiredPromoModel(m.id, nowMs)) ids.add(m.id);
+      }
+    }
     return {
       id: p.id,
       label: p.label,
       configured,
-      available: configured && p.id !== 'morph' && !isFreeProviderCircuitOpen(p, env, nowMs),
+      available: configured && p.id !== 'morph' && !parked,
       trainOnPrompts: p.terms.trainOnPrompts === true,
+      caution: p.cautionLabel === true,
       freeKind: p.freeKind,
+      chatOnly: FREE_FALLBACK_PROVIDER_IDS.has(p.id),
+      specialist: p.id === 'morph',
+      parked,
+      modelCount: ids.size,
+      ...(p.id === 'morph'
+        ? { note: 'Specialist only (Fast Apply/WarpGrep/Compact) — no general chat; billing may be locked, failures park gracefully.' }
+        : p.freeKind === 'starter'
+          ? { note: 'Starter credit — lane parks when the credit ends.' }
+          : {}),
     };
   });
+}
+
+/** Validate a client-sent preferred free lane id. Only a
+ * registered, general-chat lane counts; Morph (specialist) and
+ * anything unknown read as no preference. */
+export function normalizePreferredFreeLaneId(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const id = value.trim();
+  if (!id || id === 'morph') return null;
+  return freeProviderById(id) ? id : null;
+}
+
+/** Train/caution fencing for a preferred lane. Clean preference
+ * (or an explicit owner pin — consent) goes first; a visitor
+ * train/caution preference only leads the train/caution tail
+ * behind every clean lane. Auto order is untouched. */
+function orderFreeLanesPreferred(
+  lanes: FreeProvider[],
+  preferredLaneId: string | null | undefined,
+  opts: { explicitConsent?: boolean } = {},
+): FreeProvider[] {
+  const preferred = normalizePreferredFreeLaneId(preferredLaneId);
+  if (!preferred) return lanes;
+  const head = lanes.filter((p) => p.id === preferred);
+  if (head.length === 0) return lanes;
+  const rest = lanes.filter((p) => p.id !== preferred);
+  if (opts.explicitConsent || !isFreeTrainOrCautionLane(head[0] as FreeProvider)) {
+    return [...head, ...rest];
+  }
+  const clean = rest.filter((p) => !isFreeTrainOrCautionLane(p));
+  const tail = rest.filter((p) => isFreeTrainOrCautionLane(p));
+  return [...clean, ...head, ...tail];
 }
 
 // ---------------------------------------------------------------------------
@@ -1555,13 +1625,23 @@ const CODING_ENTRY_CAP = 64; // M1 audit: 8 made last-resort lanes unreachable w
  * rotation is lane failover first. Breaker-open and unconfigured
  * lanes are excluded; fallback lanes can never appear here. */
 export async function buildFreeProviderKeyConfigs(
-  opts: { env?: EnvLike; fetchFn?: FetchFn; nowMs?: number } = {},
+  opts: {
+    env?: EnvLike; fetchFn?: FetchFn; nowMs?: number;
+    /** Preferred lane first (fallback = rest in priority order).
+     * explicitConsent = owner pin: a train/caution lane may lead. */
+    preferredLaneId?: string | null;
+    explicitConsent?: boolean;
+  } = {},
 ): Promise<FreeProviderKeyConfig[]> {
   const env = opts.env ?? process.env;
   const nowMs = opts.nowMs ?? Date.now();
-  const lanes = configuredFreeProviders(env, nowMs)
-    .filter((p) => !FREE_FALLBACK_PROVIDER_IDS.has(p.id))
-    .filter((p) => !isFreeProviderCircuitOpen(p, env, nowMs));
+  const lanes = orderFreeLanesPreferred(
+    configuredFreeProviders(env, nowMs)
+      .filter((p) => !FREE_FALLBACK_PROVIDER_IDS.has(p.id))
+      .filter((p) => !isFreeProviderCircuitOpen(p, env, nowMs)),
+    opts.preferredLaneId,
+    { explicitConsent: opts.explicitConsent },
+  );
   const discoveryDeadline = Date.now() + 12_000;
   const perLaneAll = await Promise.all(lanes.map(async (p) => {
     const models = (await resolveFreeProviderModels(p, { env, fetchFn: opts.fetchFn, nowMs, deadlineMs: discoveryDeadline }))
@@ -1634,12 +1714,21 @@ function contentToText(content: unknown): string {
   return '';
 }
 
-function chatLaneOrder(env: EnvLike, nowMs: number): FreeProvider[] {
-  return configuredFreeProviders(env, nowMs)
-    .filter((p) => p.id !== 'morph' && !isFreeProviderCircuitOpen(p, env, nowMs))
-    // B11-H2: chatPriority alone decides — clean keyed lanes first,
-    // keyless fallback next, train/caution lanes last as labelled.
-    .sort((a, b) => (a.chatPriority ?? a.priority) - (b.chatPriority ?? b.priority));
+function chatLaneOrder(
+  env: EnvLike,
+  nowMs: number,
+  preferredLaneId?: string | null,
+  explicitConsent?: boolean,
+): FreeProvider[] {
+  return orderFreeLanesPreferred(
+    configuredFreeProviders(env, nowMs)
+      .filter((p) => p.id !== 'morph' && !isFreeProviderCircuitOpen(p, env, nowMs))
+      // B11-H2: chatPriority alone decides — clean keyed lanes first,
+      // keyless fallback next, train/caution lanes last as labelled.
+      .sort((a, b) => (a.chatPriority ?? a.priority) - (b.chatPriority ?? b.priority)),
+    preferredLaneId,
+    { explicitConsent },
+  );
 }
 export function parseRetryAfterSeconds(header: string | null, nowMs: number = Date.now()): number | undefined {
   if (!header) return undefined;
@@ -1671,6 +1760,8 @@ export async function freeProviderChatOnce(opts: {
   fetchFn?: FetchFn;
   nowMs?: number;
   signal?: AbortSignal;
+  preferredLaneId?: string | null;
+  explicitConsent?: boolean;
 }): Promise<FreeProviderChatResult> {
   const env = opts.env ?? process.env;
   const fetchFn = opts.fetchFn ?? fetch;
@@ -1682,7 +1773,7 @@ export async function freeProviderChatOnce(opts: {
   ];
   let lastStatus: number | null = null;
   let attempts = 0;
-  for (const p of chatLaneOrder(env, opts.nowMs ?? Date.now())) {
+  for (const p of chatLaneOrder(env, opts.nowMs ?? Date.now(), opts.preferredLaneId, opts.explicitConsent)) {
     const laneConcurrency = p.limits.concurrency ?? 2;
     if ((laneInFlight.get(p.id) ?? 0) >= laneConcurrency) continue;
     if (Date.now() >= deadlineMs || attempts >= 48) break;
@@ -1818,8 +1909,8 @@ export interface FreeChatCompletionInput {
   topP?: number;
   reasoningEffort?: string;
   streamOptions?: { include_usage?: boolean };
-  /** Owner/admin caller: clean lanes only — train/caution lanes
-   * are excluded from the walk entirely, preferred or not. */
+  /** Owner/admin caller: Auto walks clean lanes only; an explicit
+   * free:<lane> pin is consent for that lane and it leads. */
   privileged?: boolean;
 }
 
@@ -1881,8 +1972,8 @@ function freeChatPreferredLaneId(requestedModel: string | undefined): string | n
 
 /** Train-on-prompts or redistribution/data-sharing caution lane
  * (kilo/tokenharbor/xkiro/agnes/nara today): labelled, fenced
- * behind clean lanes, and never served to privileged callers. */
-function isFreeTrainOrCautionLane(p: FreeProvider): boolean {
+ * behind clean lanes; privileged callers only via explicit pin. */
+export function isFreeTrainOrCautionLane(p: FreeProvider): boolean {
   return p.terms.trainOnPrompts === true || p.cautionLabel === true;
 }
 
@@ -1893,7 +1984,8 @@ function isFreeTrainOrCautionLane(p: FreeProvider): boolean {
  * first; a preferred train/caution lane is not steered first
  * without consent — every clean lane walks before it and it only
  * leads the train/caution tail. Privileged (owner/admin) callers
- * get clean lanes only. Morph is fenced out. Breaker/pacing
+ * get clean lanes on Auto (explicit pin = consent for that lane).
+ * Morph is fenced out. Breaker/pacing
  * state is checked per attempt in the walker. */
 export function freeChatCompletionLaneOrder(
   requestedModel: string | undefined,
@@ -1905,22 +1997,18 @@ export function freeChatCompletionLaneOrder(
   const rank = (p: FreeProvider): number => (opts.withTools
     ? p.priority
     : (p.chatPriority ?? p.priority));
+  // Privileged Auto stays clean-only. An explicit privileged
+  // free:<lane> pin is consent for THAT lane only: it leads the
+  // walk (disclosed by the route headers), clean lanes fall back,
+  // other train/caution lanes stay excluded.
   const lanes = configuredFreeProviders(env, nowMs)
     .filter((p) => p.id !== 'morph')
-    .filter((p) => !opts.privileged || !isFreeTrainOrCautionLane(p))
+    .filter((p) => !opts.privileged || !isFreeTrainOrCautionLane(p) || p.id === preferred)
     .sort((a, b) => rank(a) - rank(b) || a.priority - b.priority
       || a.id.localeCompare(b.id));
-  if (!preferred) return lanes;
-  const head = lanes.filter((p) => p.id === preferred);
-  if (head.length === 0) return lanes; // preferred lane unconfigured/excluded
-  if (!isFreeTrainOrCautionLane(head[0] as FreeProvider)) {
-    return [...head, ...lanes.filter((p) => p.id !== preferred)];
-  }
-  const clean = lanes.filter((p) => !isFreeTrainOrCautionLane(p));
-  const tail = lanes.filter(
-    (p) => isFreeTrainOrCautionLane(p) && p.id !== preferred,
-  );
-  return [...clean, ...head, ...tail];
+  return orderFreeLanesPreferred(lanes, preferred, {
+    explicitConsent: opts.privileged === true && preferred !== null,
+  });
 }
 
 export interface FreeChatModelEntry {

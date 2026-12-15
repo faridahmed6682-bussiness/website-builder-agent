@@ -5,6 +5,7 @@ import { DEFAULT_SSE_INACTIVITY_TIMEOUT_MS } from './streamReattach';
 import { parseActionSteps } from './db';
 import {
   freeTierCapMessage,
+  getPreferredFreeLane,
   getUseFreeLanes,
   isFreeTierCode,
   parseFreeTierErrorFields,
@@ -1142,6 +1143,9 @@ export async function chatWithAI(
       // A27-H1: only read the toggle when a token will actually be
       // sent — a signed-out-intent browser must not act as that uid.
       useFreeLanes: attemptIdToken ? getUseFreeLanes(attemptToken?.uid) : false,
+      // Preferred free lane pin (Dashboard click = explicit
+      // consent); server validates + steers the free walk.
+      preferredFreeLane: attemptIdToken ? getPreferredFreeLane(attemptToken?.uid) : null,
       stickyKeyId,
       selectedModel: options?.selectedModel,
       developerPersona: options?.developerPersona,

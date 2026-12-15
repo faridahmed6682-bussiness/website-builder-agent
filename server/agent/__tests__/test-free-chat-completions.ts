@@ -159,8 +159,9 @@ await check('lane order: chat vs coding priority, clean preference first, train 
     ['uncloseai', 'pollinations', 'aihorde', 'kilo'],
     'preferred kilo leads only the train/caution tail',
   );
-  // Privileged (owner/admin): clean lanes only, all five
-  // train/caution lanes excluded even when preferred.
+  // Privileged (owner/admin): Auto is clean-only (all five
+  // train/caution lanes excluded); an explicit free:<lane> pin is
+  // consent for that lane only and it leads.
   const allEnv = {
     ...env,
     TOKENHARBOR_API_KEY: 'th-test-key',
@@ -168,12 +169,17 @@ await check('lane order: chat vs coding priority, clean preference first, train 
     NARA_API_KEY: 'nara-test-key',
     FREE_PROVIDER_KILO_ENABLED: 'true',
   };
+  const privilegedAuto = fp.freeChatCompletionLaneOrder(
+    'free:auto', allEnv, Date.now(), { privileged: true },
+  ).map((p) => p.id);
+  assert.deepEqual(privilegedAuto, ['zai', 'freeai', 'sambanova']);
   const privilegedOrder = fp.freeChatCompletionLaneOrder(
     'free:agnes', allEnv, Date.now(), { privileged: true },
   ).map((p) => p.id);
-  assert.deepEqual(privilegedOrder, ['zai', 'freeai', 'sambanova']);
-  for (const banned of ['kilo', 'tokenharbor', 'xkiro', 'agnes', 'nara']) {
-    assert.ok(!privilegedOrder.includes(banned), `${banned} excluded for privileged`);
+  assert.deepEqual(privilegedOrder, ['agnes', 'zai', 'freeai', 'sambanova']);
+  for (const banned of ['kilo', 'tokenharbor', 'xkiro', 'nara']) {
+    assert.ok(!privilegedOrder.includes(banned), `${banned} excluded for privileged pin`);
+    assert.ok(!privilegedAuto.includes(banned), `${banned} excluded for privileged auto`);
   }
   for (const model of ['gpt-4o', 'free:unknownlane', 'free:', 'zai']) {
     assert.throws(
@@ -629,7 +635,7 @@ await check('route: validation 400, busy admission 429, core error mapping, stre
 
 
 // --- core: train preference fencing + privileged clean-only ---------------------
-await check('core train fence: preferred agnes not first; train-only serves flagged; privileged never', async () => {
+await check('core train fence: visitor pin fenced; privileged auto never, explicit pin first flagged', async () => {
   fp.resetFreeProvidersForTests();
   const hosts: string[] = [];
   const env = {
@@ -666,17 +672,19 @@ await check('core train fence: preferred agnes not first; train-only serves flag
   }) as typeof fetch;
   await assert.rejects(
     fp.freeProviderChatCompletion(
-      { requestedModel: 'free:agnes', messages: MESSAGES, privileged: true },
+      { requestedModel: 'free:auto', messages: MESSAGES, privileged: true },
       { env: { ...KILL_KEYLESS, AGNES_API_KEY: 'agnes-test-key' }, fetchFn: countingFetch },
     ),
     (err: unknown) => err instanceof fp.FreeChatCompletionError && err.status === 503,
   );
-  assert.equal(privilegedCalls, 0, 'privileged caller never reaches a train/caution lane');
-  const privilegedClean = await fp.freeProviderChatCompletion(
+  assert.equal(privilegedCalls, 0, 'privileged Auto never reaches a train/caution lane');
+  const privilegedPin = await fp.freeProviderChatCompletion(
     { requestedModel: 'free:agnes', messages: MESSAGES, privileged: true },
     { env, fetchFn },
   );
-  assert.equal(privilegedClean.providerId, 'zai');
+  assert.equal(privilegedPin.providerId, 'agnes', 'explicit owner pin serves first');
+  assert.equal(privilegedPin.trainOnPrompts, true, 'pinned train lane disclosed');
+  assert.equal(privilegedPin.cautionLane, true);
   fp.resetFreeProvidersForTests();
 });
 

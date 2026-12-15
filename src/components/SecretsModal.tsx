@@ -1496,6 +1496,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                 const presetModels = liveModelsByProvider[k.provider] || getProviderPreset(k.provider).models;
                 const hasModelInPreset = presetModels.some(m => m.id === k.model);
                 const runtime = poolRuntimeMap[k.id];
+                const isLegacyFreeLlm = k.provider === 'freellmapi';
                 const isPinned = k.id === stickyKeyId || Boolean(runtime?.isPinned);
                 const rpmUsed = runtime?.requestsThisMinute ?? 0;
                 const rpmCap = runtime?.rpmLimit ?? k.rpmLimit;
@@ -1514,7 +1515,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                             icon) + aria-label matching the title. */}
                         <button
                           onClick={() => { void handleToggleKey(k.id); }}
-                          disabled={poolBusy}
+                          disabled={poolBusy || isLegacyFreeLlm}
                           className="p-1.5 text-slate-400 hover:text-white cursor-pointer"
                           title={k.isActive ? 'Deactivate' : 'Activate'}
                           aria-label={k.isActive ? 'Deactivate' : 'Activate'}
@@ -1565,7 +1566,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                       <div className="flex items-center gap-2">
                         <button
                           onClick={() => void handleTestKey(k)}
-                          disabled={testingIds.has(k.id)}
+                          disabled={testingIds.has(k.id) || isLegacyFreeLlm}
                           // R4 N3: py-1.5 (27px) — py-1 + text-[10px]
                           // (15px line-height) was 23px, 1px under the floor.
                           className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-[10px] font-semibold cursor-pointer"
@@ -1587,11 +1588,16 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                       </div>
                     </div>
 
+                    {isLegacyFreeLlm && (
+                      <p className="text-[10px] text-amber-300/90 bg-amber-500/10 border border-amber-500/30 rounded-lg px-2.5 py-1.5 leading-relaxed">
+                        Legacy FreeLLMAPI row — localhost router deployed site-এ চলে না, তাই এই key আর ব্যবহার হবে না। নিরাপদে Delete করা যাবে; নতুন করে যোগ করা যায় না।
+                      </p>
+                    )}
                     {/* Inline Model Switcher for each saved key */}
                     <div className="flex flex-wrap items-center gap-2 pl-7">
                       <span className="text-[10px] text-slate-400">Model:</span>
                       <select
-                        disabled={poolBusy}
+                        disabled={poolBusy || isLegacyFreeLlm}
                         value={hasModelInPreset ? k.model : '__custom__'}
                         onChange={(e) => {
                           if (e.target.value !== '__custom__') {

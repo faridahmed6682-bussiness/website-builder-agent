@@ -175,6 +175,7 @@ export interface PersistedTurnRecord {
    * with the process; resume re-admits). */
   freeTier?: boolean;
   useFreeLanes?: boolean;
+  preferredFreeLane?: string | null;
   /** C04-M3: this record was written at detached-enqueue time
    * (before execution) so a queued/refused turn is durable. */
   queuedCheckpoint?: boolean;
@@ -597,7 +598,7 @@ const RECORD_KEYS: ReadonlySet<string> = new Set([
   'turnId', 'sessionId', 'ownerKey', 'googleSub', 'jobId', 'mode', 'prompt',
   'selectedModel', 'preferredProvider', 'developerPersona',
   'customSystemInstruction', 'outputFormat', 'multiAgent', 'coderEngine',
-  'origin', 'preferOnlyCustomKeys', 'stickyKeyId', 'freeTier', 'useFreeLanes',
+  'origin', 'preferOnlyCustomKeys', 'stickyKeyId', 'freeTier', 'useFreeLanes', 'preferredFreeLane',
   'queuedCheckpoint', 'status', 'startedAt',
   'updatedAt', 'finishedAt', 'actionSteps', 'activityLogs', 'actionLog',
   'modifiedFiles', 'committedText', 'latestImageUrl', 'imageUrls', 'previewUrl',
@@ -896,6 +897,7 @@ export function normalizePersistedTurnRecord(value: unknown): PersistedTurnRecor
     preferOnlyCustomKeys: typeof value.preferOnlyCustomKeys === 'boolean' ? value.preferOnlyCustomKeys : undefined,
     freeTier: typeof value.freeTier === 'boolean' ? value.freeTier : undefined,
     useFreeLanes: typeof value.useFreeLanes === 'boolean' ? value.useFreeLanes : undefined,
+    preferredFreeLane: typeof value.preferredFreeLane === 'string' ? value.preferredFreeLane.slice(0, 32) : undefined,
     queuedCheckpoint: typeof value.queuedCheckpoint === 'boolean' ? value.queuedCheckpoint : undefined,
     stickyKeyId:
       typeof value.stickyKeyId === 'string'
@@ -968,6 +970,7 @@ function sanitizeRecordForDisk(record: PersistedTurnRecord): PersistedTurnRecord
       typeof record.preferOnlyCustomKeys === 'boolean' ? record.preferOnlyCustomKeys : undefined,
     freeTier: typeof record.freeTier === 'boolean' ? record.freeTier : undefined,
     useFreeLanes: typeof record.useFreeLanes === 'boolean' ? record.useFreeLanes : undefined,
+    preferredFreeLane: capPlainOptional(record.preferredFreeLane ?? undefined, 32),
     queuedCheckpoint: typeof record.queuedCheckpoint === 'boolean' ? record.queuedCheckpoint : undefined,
     stickyKeyId:
       typeof record.stickyKeyId === 'string'
@@ -1668,6 +1671,7 @@ export function createActiveTurn(params: {
   stickyKeyId?: string | null;
   freeTier?: boolean;
   useFreeLanes?: boolean;
+  preferredFreeLane?: string | null;
   turnId?: string;
   initialFailedApis?: FailedApiAttempt[];
   initialModifiedFiles?: string[];
@@ -1718,6 +1722,7 @@ export function createActiveTurn(params: {
     stickyKeyId: typeof params.stickyKeyId === 'string' ? params.stickyKeyId.slice(0, 200) : params.stickyKeyId,
     freeTier: params.freeTier,
     useFreeLanes: params.useFreeLanes,
+    preferredFreeLane: params.preferredFreeLane ?? undefined,
     status: 'running',
     startedAt: now,
     updatedAt: now,

@@ -123,20 +123,6 @@ export const PROVIDER_CATALOG: ProviderPresetInfo[] = [
     ],
   },
   {
-    id: 'freellmapi',
-    label: 'FreeLLMAPI Router (Free · 87 Providers)',
-    freeTierNote: 'One unified freellmapi-… key routes across free Gemini/Groq/OpenRouter models — add provider keys on the FreeLLMAPI dashboard (Keys page), then paste the unified key here',
-    keyPlaceholder: 'freellmapi-...',
-    defaultBaseUrl: 'http://localhost:3001/v1',
-    models: [
-      { id: 'auto:balanced', label: 'Auto · Balanced (default)', badge: 'Free · Auto' },
-      { id: 'auto:fast', label: 'Auto · Fast', badge: 'Free · Fast' },
-      { id: 'auto:smart', label: 'Auto · Smart', badge: 'Free · Smart' },
-      { id: 'auto:reliable', label: 'Auto · Reliable', badge: 'Free · Reliable' },
-      { id: 'auto:cheap', label: 'Auto · Cheap', badge: 'Free · Cheap' },
-    ],
-  },
-  {
     id: 'custom',
     label: 'Custom Free OpenAI-Compatible API',
     freeTierNote: 'GitHub Models, NVIDIA NIM, Together, Ollama, or any /v1/chat/completions endpoint',
@@ -148,6 +134,32 @@ export const PROVIDER_CATALOG: ProviderPresetInfo[] = [
       { id: 'qwen2.5-coder-32b-instruct', label: 'qwen2.5-coder-32b-instruct', badge: 'Custom' },
     ],
   },
+];
+
+/** Legacy presets kept ONLY so existing saved rows render and can
+ * be deleted safely. Never offered in the add-key list: the
+ * FreeLLMAPI localhost preset is dead on the deployed site (no
+ * second service on Render). Server plumbing (ApiProviderId,
+ * embedded router) is unchanged. */
+export const LEGACY_PROVIDER_PRESETS: ProviderPresetInfo[] = [
+  {
+    id: 'freellmapi',
+    label: 'FreeLLMAPI Router (legacy — আর যোগ করা যায় না)',
+    freeTierNote: 'Legacy preset: the localhost FreeLLMAPI router does not run on the deployed site, so new keys cannot be added. Existing rows stay visible and can be deleted safely.',
+    keyPlaceholder: 'freellmapi-...',
+    models: [
+      { id: 'auto:balanced', label: 'Auto · Balanced (default)', badge: 'Free · Auto' },
+      { id: 'auto:fast', label: 'Auto · Fast', badge: 'Free · Fast' },
+      { id: 'auto:smart', label: 'Auto · Smart', badge: 'Free · Smart' },
+      { id: 'auto:reliable', label: 'Auto · Reliable', badge: 'Free · Reliable' },
+      { id: 'auto:cheap', label: 'Auto · Cheap', badge: 'Free · Cheap' },
+    ],
+  },
+];
+
+const ALL_PROVIDER_PRESETS: ProviderPresetInfo[] = [
+  ...PROVIDER_CATALOG,
+  ...LEGACY_PROVIDER_PRESETS,
 ];
 
 // R2P1 L1: time-limited free promos — same deadline as
@@ -165,7 +177,7 @@ export function isExpiredFreeModelId(id: string, nowMs: number = Date.now()): bo
 }
 
 export function getProviderPreset(provider: ApiProviderId): ProviderPresetInfo {
-  const preset = PROVIDER_CATALOG.find(p => p.id === provider) || PROVIDER_CATALOG[0];
+  const preset = ALL_PROVIDER_PRESETS.find(p => p.id === provider) || PROVIDER_CATALOG[0];
   // R2P1 L1: expired time-limited free ids leave the picker — every
   // model-list read in the Keys UI goes through here.
   const models = preset.models.filter((m) => !isExpiredFreeModelId(m.id));
@@ -287,7 +299,7 @@ function readKeyList(storageKey: string): KeyConfig[] {
     // undefined provider/model/name into the chat POST and Keys UI).
     // Provider must be a known catalog id; isActive/rpmLimit default
     // instead of flowing through as undefined.
-    const providers = new Set(PROVIDER_CATALOG.map((preset) => preset.id));
+    const providers = new Set(ALL_PROVIDER_PRESETS.map((preset) => preset.id));
     const out: KeyConfig[] = [];
     for (const row of parsed) {
       if (typeof row !== 'object' || row === null) continue;
@@ -308,7 +320,11 @@ function readKeyList(storageKey: string): KeyConfig[] {
         provider: k.provider,
         name: k.name,
         model: k.model,
-        isActive: typeof k.isActive === 'boolean' ? k.isActive : true,
+        // Legacy FreeLLMAPI rows stay visible/deletable but never
+        // ride a turn (localhost router is dead on the site).
+        isActive: k.provider === 'freellmapi'
+          ? false
+          : typeof k.isActive === 'boolean' ? k.isActive : true,
         rpmLimit: typeof k.rpmLimit === 'number' && Number.isFinite(k.rpmLimit) && k.rpmLimit > 0
           ? k.rpmLimit
           : 15,

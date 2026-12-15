@@ -345,7 +345,7 @@ function main(): void {
     assert.ok(admitAt > 0 && detachedAt > admitAt, 'admission must run before startDetachedChatTurn');
     assert.ok(serverTs.includes('registerPairing(pairingId, { claimOwnerIfNone: false })'));
     assert.ok(serverTs.includes("app.post('/api/auth/visitor-session'"));
-    assert.ok(serverTs.includes('shouldApplyFreeTierCaps({ enabled: true, isOwner, isAdmin, hasOwnKeys, useFreeLanesOptIn })'));
+    assert.ok(serverTs.includes('shouldApplyFreeTierCaps({ enabled: true, isOwner, isAdmin, hasOwnKeys, useFreeLanesOptIn, explicitFreeLanePin })'));
     assert.ok(serverTs.includes('hasAnyRouterKey('), 'usable-keys probe (signed-in no usable keys => free)');
     assert.ok(serverTs.includes('freeTier: true, freeTierSlotId: freeSlotId'));
     // Owner claim path untouched: admin-gated claim still present.

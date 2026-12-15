@@ -36,6 +36,7 @@ import {
   noteFreeProviderSuccess, buildFreeProviderKeyConfigs, noteFreeProviderAttempt, freeProviderById,
   freeProviderChatOnce, FREE_TIER_UNAVAILABLE_CODE, freeChatDisclosureLanes,
   freeLaneSlotAvailable, acquireFreeLaneSlot, releaseFreeLaneSlot, isFreeLaneSlotBusyError,
+  normalizePreferredFreeLaneId, isFreeTrainOrCautionLane, isFreeProviderLaneConfigured,
 } from "./freeProviders.ts";
 import {
   admitFreeTurn, recordFreeTurnUsage, freeTierEnabled,
@@ -1234,6 +1235,7 @@ export function startDetachedChatTurn(req: OrchestratedChatRequest, hooks?: { on
             stickyKeyId: req.stickyKeyId ?? base?.stickyKeyId,
             freeTier: req.freeTier === true || Boolean(req.freeTierSlotId) || base?.freeTier,
             useFreeLanes: req.useFreeLanes ?? base?.useFreeLanes,
+            preferredFreeLane: req.preferredFreeLane ?? base?.preferredFreeLane,
             queuedCheckpoint: true,
             status,
             startedAt,
@@ -1692,7 +1694,7 @@ export function getOpenAICompatibleEndpoint(provider: string, baseUrl?: string):
     // FreeLLMAPI router: OpenAI-compatible /v1/chat/completions with full
     // function calling (tools) support, incl. streaming tool_calls deltas.
     // Base URL comes from the key's baseUrl, else FREE_LLM_API_URL env,
-    // else the local default http://localhost:3001/v1 (Termux or local dev).
+    // else the embedded router on this same service (getFreeLLMAPIUrl).
     const clean = (baseUrl || getFreeLLMAPIUrl()).trim().replace(/\/+$/, '');
     if (clean.endsWith('/chat/completions')) return clean;
     if (clean.endsWith('/v1')) return `${clean}/chat/completions`;
@@ -2895,7 +2897,9 @@ export function selectBestKey(
   keys: KeyConfig[],
   preferredProvider: string = 'all',
   excludeKeyIds: Set<string> = new Set(),
-  clientStickyKeyId?: string | null
+  clientStickyKeyId?: string | null,
+  preferredFreeLaneId?: string | null,
+  explicitFreeLaneConsent?: boolean,
 ): { key: KeyConfig | null; reason?: string } {
   const now = Date.now();
 
@@ -2958,7 +2962,24 @@ export function selectBestKey(
     if (usable.length === 0) {
       return { key: null, reason: 'All free lanes are temporarily unavailable.' };
     }
-    usable.sort((a, b) => freeProviderKeyPriority(a.id) - freeProviderKeyPriority(b.id));
+    // Preferred lane pin: clean pin (or explicit owner pin of a
+    // train/caution lane) leads; a visitor train/caution pin only
+    // leads the tail behind clean lanes. Fallback = registry order.
+    const pinned = normalizePreferredFreeLaneId(preferredFreeLaneId);
+    const pinnedLane = pinned ? freeProviderById(pinned) : undefined;
+    const pinRank = (k: KeyConfig): number => {
+      if (!pinned || !pinnedLane) return 0;
+      const lane = freeProviderForKeyId(k.id);
+      if (!lane) return 0;
+      const isPinned = lane.id === pinned;
+      if (explicitFreeLaneConsent || !isFreeTrainOrCautionLane(pinnedLane)) {
+        return isPinned ? 0 : 1;
+      }
+      if (!isFreeTrainOrCautionLane(lane)) return 0;
+      return isPinned ? 1 : 2;
+    };
+    usable.sort((a, b) => pinRank(a) - pinRank(b)
+      || freeProviderKeyPriority(a.id) - freeProviderKeyPriority(b.id));
     return { key: usable[0] };
   }
 
@@ -10921,6 +10942,10 @@ export interface OrchestratedChatRequest {
    * free-turn tool fencing whenever a free lane serves the turn;
    * it never grants owner tools/MCP/GitHub. */
   useFreeLanes?: boolean;
+  /** Preferred free lane pin (Dashboard lane click). A preference
+   * only: validated against the registry; owner/admin free entry
+   * additionally requires useFreeLanes (explicit consent pair). */
+  preferredFreeLane?: string | null;
   /** Whether route admission already charged the build budget. */
   freeTierIsBuild?: boolean;
   /** Internal: detached launcher already holds a global turn slot. */
@@ -11870,6 +11895,10 @@ async function handleOrchestratedChatInner(
   // turns never burn a visitor's daily budget, and isBuild is known.
   let turnIsAdmin = false;
   let freeTierCandidate = false;
+  const preferredFreeLane = normalizePreferredFreeLaneId(req.preferredFreeLane);
+  // Explicit consent = owner/admin pin (resolved below); a visitor
+  // pin never steers a train/caution lane ahead of clean lanes.
+  let freeLanePinConsent = false;
   let freeTierTurn = false; // admitted + synthetic keys injected (task path)
   let freeTierAdmitted = false;
   let freeTierSlotId: string | null = null;
@@ -11996,9 +12025,13 @@ async function handleOrchestratedChatInner(
     const hasStudioEnvKey = Boolean(cleanEnvKeyValue(process.env.GEMINI_API_KEY)) && !preferOnlyCustomKeys && isOwnerPairing(req.pairingId ?? null);
     // Owner orders 2026-12-14: signed-in non-owner with no USABLE
     // own keys = free lanes like keyless; key holder may opt in
-    // (useFreeLanes toggle, default off) to free-first. Owner/
-    // admin/job/legacy never enter; fencing applies on free turns.
+    // (useFreeLanes toggle, default off) to free-first. Owner/admin
+    // enter only with an explicit lane pin too; job/legacy never
+    // enter; fencing applies on free turns.
     const useFreeLanesOptIn = req.useFreeLanes === true;
+    const pinnedLaneCfg = preferredFreeLane ? freeProviderById(preferredFreeLane) : undefined;
+    const explicitFreeLanePin = pinnedLaneCfg !== undefined
+      && isFreeProviderLaneConfigured(pinnedLaneCfg);
     const preliminary = evaluateFreeTierEligibility({
       configured: true,
       pairingId: req.pairingId ?? null,
@@ -12008,6 +12041,7 @@ async function handleOrchestratedChatInner(
       hasConfiguredKeys: hasClientKeys || hasStudioEnvKey,
       hasUsableOwnKeys: hasStudioEnvKey, // client keys probed below (dead keys don't deny)
       useFreeLanesOptIn,
+      explicitFreeLanePin,
       poolReadFailed: false,
       isJob: Boolean(req.jobId),
     });
@@ -12067,6 +12101,8 @@ async function handleOrchestratedChatInner(
         }
       }
       turnIsAdmin = isAdmin;
+      freeLanePinConsent = explicitFreeLanePin
+        && (isOwnerPairing(req.pairingId ?? null) || isAdmin);
       freeTierCandidate = evaluateFreeTierEligibility({
         configured: true,
         pairingId: req.pairingId ?? null,
@@ -12076,6 +12112,7 @@ async function handleOrchestratedChatInner(
         hasConfiguredKeys,
         hasUsableOwnKeys,
         useFreeLanesOptIn,
+        explicitFreeLanePin,
         poolReadFailed,
         isJob: Boolean(req.jobId),
       }).eligible;
@@ -12152,6 +12189,7 @@ async function handleOrchestratedChatInner(
     stickyKeyId: reqStickyKeyId,
     freeTier: req.freeTier === true || Boolean(req.freeTierSlotId) || freeTierCandidate,
     useFreeLanes: req.useFreeLanes,
+    preferredFreeLane: req.preferredFreeLane ?? undefined,
     turnId: req.turnId ?? req.resumeCheckpoint?.turnId,
     initialFailedApis: req.resumeCheckpoint?.failedApis,
     initialModifiedFiles: req.resumeCheckpoint?.modifiedFiles,
@@ -13156,6 +13194,8 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       }
       const { text, model, usage, providerId: freeProviderId } = freeTierCandidate
         ? await freeProviderChatOnce({
+            preferredLaneId: preferredFreeLane,
+            explicitConsent: freeLanePinConsent,
             system: `You are Nexus, a helpful assistant. Reply in the user's language, warmly and briefly.\n[FREE-TIER CHAT: no turn limit; text only here — no image/video/live-call/grounding in casual chat. Website building, free Pollinations image and web_search are available in a build turn. Some free models may train on prompts; warn against secret code if asked.]`,
             user: lastMessage,
             maxTokens: 800,
@@ -13596,7 +13636,10 @@ When modifying or adding features to the current session app, FIRST inspect the 
       // Generic lanes: native-tool coding models only, priority
       // order (Kilo last — may train on prompts, labelled in its
       // key name and in the note below when it is in the pool).
-      const freeKeys = await buildFreeProviderKeyConfigs();
+      const freeKeys = await buildFreeProviderKeyConfigs({
+        preferredLaneId: preferredFreeLane,
+        explicitConsent: freeLanePinConsent,
+      });
       if (freeKeys.length > 0) {
         activePool.splice(0, activePool.length, ...freeKeys);
         freeTierTurn = true;
@@ -13610,7 +13653,11 @@ When modifying or adding features to the current session app, FIRST inspect the 
         const cautionNote = freeKeys.some((k) => k.name.includes('caution lane'))
           ? ' শেষ বিকল্প লেনে প্রম্পট কিছুদিন লগ থাকতে বা অন্য দেশের সার্ভার/অংশীদার প্রতিষ্ঠানের কাছে যেতে পারে — গোপন/ব্যক্তিগত কোড দেবেন না।'
           : '';
-        sendEvent({ type: 'action', action: `🆓 এই টার্নটা ফ্রি সার্ভিসে চলছে — প্রম্পটটা তৃতীয় পক্ষের ফ্রি মডেলের কাছে যাচ্ছে, গোপন/ব্যক্তিগত কোড দেবেন না। নিজের API key থাকলে ফ্রি জায়গার অপেক্ষা লাগে না ও বেশি টুল পাওয়া যায়, তবে সেই key-এর নিজের ফ্রি সীমা থাকে।${kiloNote}${cautionNote}` });
+        const pinnedLane = preferredFreeLane ? freeProviderById(preferredFreeLane) : undefined;
+        const pinNote = pinnedLane
+          ? ` পছন্দের লেন: ${pinnedLane.label}${pinnedLane.terms.trainOnPrompts ? ' (প্রম্পট শেখার কাজে ব্যবহার করতে পারে)' : pinnedLane.cautionLabel ? ' (সতর্ক লেন)' : ''} — আগে এই লেন, ব্যর্থ হলে বাকি লেন।`
+          : '';
+        sendEvent({ type: 'action', action: `🆓 এই টার্নটা ফ্রি সার্ভিসে চলছে${pinNote} — প্রম্পটটা তৃতীয় পক্ষের ফ্রি মডেলের কাছে যাচ্ছে, গোপন/ব্যক্তিগত কোড দেবেন না। নিজের API key থাকলে ফ্রি জায়গার অপেক্ষা লাগে না ও বেশি টুল পাওয়া যায়, তবে সেই key-এর নিজের ফ্রি সীমা থাকে।${kiloNote}${cautionNote}` });
       } else if (!freeTierRefusalMessage) {
         // Admitted but every coding lane is parked/unconfigured:
         // graceful Bengali exhaustion, never an owner-key fallback.
@@ -14131,7 +14178,7 @@ When modifying or adding features to the current session app, FIRST inspect the 
     // A parked tool-failure escalation overrides the provider preference:
     // the next attempt must land on an OpenRouter key (selectBestKey falls
     // back to the unfiltered pool when no OpenRouter key exists).
-    const { key, reason: selectionReason } = selectBestKey(activePool, effectivePreferredProvider, excludedKeyIds, reqStickyKeyId ?? getLastSuccessfulKeyId(turnGoogleSub ?? turnOwnerKey));
+    const { key, reason: selectionReason } = selectBestKey(activePool, effectivePreferredProvider, excludedKeyIds, reqStickyKeyId ?? getLastSuccessfulKeyId(turnGoogleSub ?? turnOwnerKey), preferredFreeLane, freeLanePinConsent);
 
     if (key) {
       excludedKeyIds.add(key.id);
@@ -14671,7 +14718,7 @@ When modifying or adding features to the current session app, FIRST inspect the 
         if (isAuthError) sawAuthError = true;
         if (isNetworkError) sawNetworkError = true;
 
-        const nextCandidateHint = selectBestKey(activePool, effectivePreferredProvider, excludedKeyIds, reqStickyKeyId ?? getLastSuccessfulKeyId(turnGoogleSub ?? turnOwnerKey)).key;
+        const nextCandidateHint = selectBestKey(activePool, effectivePreferredProvider, excludedKeyIds, reqStickyKeyId ?? getLastSuccessfulKeyId(turnGoogleSub ?? turnOwnerKey), preferredFreeLane, freeLanePinConsent).key;
         const nextKeyDesc = nextCandidateHint
           ? `${nextCandidateHint.name} (${nextCandidateHint.provider.toUpperCase()})`
           : 'next fallback API';
@@ -15388,6 +15435,7 @@ export async function resumeInterruptedChatTurns(): Promise<number> {
       // free (no slot id is persisted or reused).
       freeTier: cp.freeTier,
       useFreeLanes: cp.useFreeLanes,
+      preferredFreeLane: cp.preferredFreeLane,
       resumeCheckpoint: cp,
       resumeFromRestart: true,
     }, {

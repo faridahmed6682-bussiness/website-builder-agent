@@ -101,7 +101,7 @@ import { addRouterKey, addRouterKeysBulk, isRouterKeyDuplicate, invalidatePoolDu
 import { classifyTask } from './server/agent/llmClient.ts';
 import { freeTierEnabled, shouldApplyFreeTierCaps, admitFreeTurn, releaseFreeSlot, ensureFreeTierCapsReady, noteFreeTierOwnerTurnStart, noteFreeTierOwnerTurnEnd, touchFreeTierOwnerTurn, touchFreeSlot, freeTierVisitorStatus, recordFreeTurnUsage, FREE_TIER_MESSAGES } from './server/agent/freeTierCaps.ts';
 import { FREE_CHAT_MAX_BODY_BYTES, createFreeChatBodyParser, registerFreeChatRoute } from './server/agent/freeChatRoute.ts';
-import { freeProviderLaneStatus, validateFreeProviderRegistryAtBoot, isFreeTierConfigured } from './server/agent/freeProviders.ts';
+import { freeProviderById, freeProviderLaneStatus, isFreeProviderLaneConfigured, normalizePreferredFreeLaneId, validateFreeProviderRegistryAtBoot, isFreeTierConfigured } from './server/agent/freeProviders.ts';
 import { recordKeySuccess, recordKeyFailure, normalizeKeyGroup, isKeyUsable, reserveDailyUse, refundDailyUse, setProjectId, setKeyGroup, leaseKey, releaseKey } from './server/agent/keyState.ts';
 export { normalizeKeyGroup } from './server/agent/keyState.ts';
 import {
@@ -823,6 +823,8 @@ export function parseOrchestratedChatRequest(body: Record<string, unknown>): Orc
     coderEngine: body.coderEngine === 'chat' || body.coderEngine === 'antigravity' ? body.coderEngine : undefined,
     preferOnlyCustomKeys: typeof body.preferOnlyCustomKeys === 'boolean' ? body.preferOnlyCustomKeys : undefined,
     useFreeLanes: typeof body.useFreeLanes === 'boolean' ? body.useFreeLanes : undefined,
+    preferredFreeLane: typeof body.preferredFreeLane === 'string' && body.preferredFreeLane.length <= 32
+      ? body.preferredFreeLane : undefined,
     stickyKeyId: typeof body.stickyKeyId === 'string' || body.stickyKeyId === null ? body.stickyKeyId : undefined,
     // Pass1 A16-M3: mime allowlist + base64 shape — a crafted mime was
     // interpolated into the provider data URL verbatim.
@@ -2091,7 +2093,9 @@ export async function startServer() {
         dailyLimit: status.dailyLimit,
         remainingToday: status.remainingToday,
         resetsAt: status.resetsAt,
-        freeTierLanes: [],
+        // Owner pairing (cookie check only, no identity work) still
+        // sees the full lane list so a killed tier is diagnosable.
+        freeTierLanes: isOwnerRequest(req) ? freeProviderLaneStatus() : [],
       });
     }
     const throttle = dualThrottleCheck(freeTierStatusThrottle, 30, 60_000, req);
@@ -2101,18 +2105,29 @@ export async function startServer() {
     }
     const pairingId = resolvePairingId(req);
     let uid: string | null = null;
+    let isAdmin = false;
     const authHeader = req.headers.authorization;
     let bearerInvalid = false;
     if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
       try {
-        uid = (await verifyFirebaseIdToken(authHeader.slice('Bearer '.length).trim())).uid;
+        const profile = await verifyFirebaseIdToken(authHeader.slice('Bearer '.length).trim());
+        uid = profile.uid;
+        isAdmin = roleForEmail(profile.email, profile.email_verified) === 'admin';
       } catch { bearerInvalid = true; /* Pass2 B01-L8: no slot fallback */ }
     }
     if (!uid && !bearerInvalid && pairingId) {
       try {
-        uid = (await getGoogleIdentity(pairingId))?.uid ?? null;
+        const identity = await getGoogleIdentity(pairingId);
+        uid = identity?.uid ?? null;
+        isAdmin = identity?.role === 'admin';
       } catch { /* status stays pairing/IP-scoped */ }
     }
+    // Full lane list is owner/admin-only: recorded owner pairing
+    // (registry hydrated first) or a verified/slot admin identity.
+    // An invalid Bearer never falls back to the slot (B01-L8); the
+    // owner pairing alone remains an independent credential.
+    await ensurePairingRegistryReady().catch(() => false);
+    const privileged = isOwnerRequest(req) || isAdmin;
     if (freeTierEnabled()) await ensureFreeTierCapsReady();
     const status = freeTierVisitorStatus({ pairingId, ip: req.ip ?? null, uid });
     res.json({
@@ -2123,12 +2138,15 @@ export async function startServer() {
       dailyLimit: status.dailyLimit,
       remainingToday: status.remainingToday,
       resetsAt: status.resetsAt,
-      // B11-L4: only train-on-prompts labels are public (UI
-      // disclosure); lane ids/availability/configured set stay
-      // server-side.
-      freeTierLanes: freeProviderLaneStatus()
-        .filter((lane) => lane.configured && lane.trainOnPrompts)
-        .map((lane) => ({ label: lane.label, trainOnPrompts: true })),
+      // B11-L4: visitors get train-on-prompts labels only (UI
+      // disclosure). Owner/admin get all 24 lanes (id, configured/
+      // available, train/caution, kind, chat-only, parked, model
+      // count) — still no env names, keys or upstream model ids.
+      freeTierLanes: privileged
+        ? freeProviderLaneStatus()
+        : freeProviderLaneStatus()
+          .filter((lane) => lane.configured && lane.trainOnPrompts)
+          .map((lane) => ({ label: lane.label, trainOnPrompts: true })),
     });
   }));
   app.post('/api/auth/unpair', toAsyncHandler(async (req, res) => {
@@ -3071,8 +3089,15 @@ export async function startServer() {
         // Owner order 2026-12-14: signed-in non-owner users with no
         // USABLE own keys get free lanes exactly like keyless
         // visitors; key holders may opt in via the UI toggle
-        // (useFreeLanes, default off). Owner/admin never enter.
+        // (useFreeLanes, default off). Owner/admin enter only with an
+        // explicit preferred-lane pin too (consent pair).
         const useFreeLanesOptIn = parsed.useFreeLanes === true;
+        // Explicit preferred-lane pin (Dashboard click): with the
+        // toggle it is the owner/admin consent to run free at all.
+        const pinnedLaneId = normalizePreferredFreeLaneId(parsed.preferredFreeLane);
+        const pinnedLane = pinnedLaneId ? freeProviderById(pinnedLaneId) : undefined;
+        const explicitFreeLanePin = pinnedLane !== undefined
+          && isFreeProviderLaneConfigured(pinnedLane);
         // A01-L8: env keys are the owner's, not the visitor's own —
         // they count as own keys only for the owner himself.
         // B11-M1: client-sent presence alone is not usable — dead
@@ -3145,7 +3170,7 @@ export async function startServer() {
           res.status(503).json({ success: false, error: 'Could not verify eligibility — please try again in a moment.', retryAfterSeconds: 30 });
           clearInterval(heartbeat); return;
         }
-        if (!eligibilityUnknown && shouldApplyFreeTierCaps({ enabled: true, isOwner, isAdmin, hasOwnKeys, useFreeLanesOptIn })) {
+        if (!eligibilityUnknown && shouldApplyFreeTierCaps({ enabled: true, isOwner, isAdmin, hasOwnKeys, useFreeLanesOptIn, explicitFreeLanePin })) {
           if (!pairingId) {
             // Cookie-less legacy must never enter owner scope via
             // the free tier: mint an isolated non-owner visitor

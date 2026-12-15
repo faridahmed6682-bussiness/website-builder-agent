@@ -64,6 +64,13 @@ export type FreeAiTask = 'coding' | 'cheap' | 'chat' | 'planning';
 
 export const FREEAI_MODEL_EXPIRY: Readonly<Record<string, string>> = Object.freeze({
   'muse-ember-1.1': '2026-12-15',
+  // Re-verify deadlines (fail closed after): the registry mirror in
+  // freeProviders.ts reads THIS map, so every EXPIRY_MS entry must
+  // appear here too or the lane walk would serve past the deadline.
+  // Date-only = end of that UTC day, so 2027-01-13 aligns with the
+  // 2027-01-14T00:00:00Z instant in EXPIRY_MS below.
+  'nemotron-3.5-lightning-free': '2027-01-13',
+  'flint-v1.1': '2027-01-13',
 });
 /** C03-L9: exact expiry instants, aligned with modelChain
  * (muse-ember free window ends 11:59pm PT 15 Dec 2026 =
@@ -172,6 +179,12 @@ export interface FreeTierEligibilityInput {
    * owner/admin/job/legacy/pool-read-failed denial, and free-turn
    * tool fencing applies whenever a free lane serves the turn. */
   useFreeLanesOptIn?: boolean;
+  /** Explicit preferred-lane pin (Dashboard lane click). Together
+   * with useFreeLanesOptIn this is the owner/admin consent to run
+   * on free lanes at all — and, for a train/caution lane, to serve
+   * that lane first with disclosure. Without both, owner/admin
+   * never enter the free tier (unchanged). */
+  explicitFreeLanePin?: boolean;
   poolReadFailed: boolean;
   isJob: boolean;
 }
@@ -187,8 +200,9 @@ export function evaluateFreeTierEligibility(
   if (!input.pairingId || input.ownerKey === 'legacy') {
     return { eligible: false, reason: 'legacy' };
   }
-  if (input.isOwner) return { eligible: false, reason: 'owner' };
-  if (input.isAdmin) return { eligible: false, reason: 'admin' };
+  const ownerPinConsent = input.useFreeLanesOptIn === true && input.explicitFreeLanePin === true;
+  if (input.isOwner && !ownerPinConsent) return { eligible: false, reason: 'owner' };
+  if (input.isAdmin && !ownerPinConsent) return { eligible: false, reason: 'admin' };
   if (input.isJob) return { eligible: false, reason: 'job' };
   if (input.poolReadFailed) return { eligible: false, reason: 'pool-read-failed' };
   if (input.useFreeLanesOptIn) return { eligible: true, reason: 'ok' };
