@@ -211,6 +211,7 @@ export async function callProvider(
     try {
       return await fetch(endpoint, {
         method: 'POST',
+        redirect: 'error', // Audit5: credentialed stream leg, like the non-stream leg below
         headers,
         body: bodyJson,
         signal: req.signal ? AbortSignal.any([req.signal, headerAbort.signal]) : headerAbort.signal,

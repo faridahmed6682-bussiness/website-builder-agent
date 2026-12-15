@@ -506,6 +506,7 @@ const SandpackInner: React.FC<SandpackInnerProps> = ({
   const [errorExpanded, setErrorExpanded] = useState(false);
   const lastRefreshRef = useRef(refreshNonce);
   const mountedSigRef = useRef(filesSignature);
+  const mountedPathsRef = useRef<Set<string>>(new Set(Object.keys(sandpackFiles)));
 
   useEffect(() => {
     if (mountedSigRef.current === filesSignature) return;
@@ -514,6 +515,14 @@ const SandpackInner: React.FC<SandpackInnerProps> = ({
     for (const [filePath, fileObj] of Object.entries(sandpackFiles)) {
       nextFiles[filePath] = fileObj.code;
     }
+    // Audit5: removed/renamed files are deleted in place — the provider
+    // no longer remounts on file-set changes (remount only on explicit
+    // refresh / session / entry / dependency change), so preview state
+    // survives a rebuild that renames a file.
+    for (const oldPath of mountedPathsRef.current) {
+      if (!(oldPath in nextFiles)) sandpack.deleteFile(oldPath, false);
+    }
+    mountedPathsRef.current = new Set(Object.keys(nextFiles));
     sandpack.updateFile(nextFiles, undefined, true);
   }, [filesSignature, sandpackFiles, sandpack]);
 
@@ -759,13 +768,13 @@ export const SandpackPreview: React.FC<SandpackPreviewProps> = ({
     return hashString(serialized);
   }, [prepared.dependencies]);
 
-  // Remount provider cleanly when session, entry, file set, or dependencies change.
-  // L7 (r2p1-s26): the old key used only the file COUNT, so a rebuild
-  // that renamed a file (one removed, one added — same count) never
-  // remounted, and updateFile only merges, so the removed file lingered
-  // in the preview. The sorted file-name set remounts exactly when the
-  // set changes; content-only changes still go through updateFile.
-  const providerKey = `${sessionKey}:${prepared.entry}:${Object.keys(prepared.sandpackFiles).sort().join(',')}:${depsHash}`;
+  // Audit5: remount the provider ONLY on session / entry / dependency
+  // change (explicit refresh goes through refreshNonce dispatch, never
+  // a remount). File-set changes used to remount too (L7 r2p1-s26,
+  // because updateFile only merges and removed files lingered) — the
+  // inner component now deleteFile()s removed paths in place, so a
+  // rename no longer nukes preview state.
+  const providerKey = `${sessionKey}:${prepared.entry}:${depsHash}`;
 
   return (
     <div className="flex-1 flex flex-col h-full w-full min-h-0 bg-[#131314] overflow-hidden">

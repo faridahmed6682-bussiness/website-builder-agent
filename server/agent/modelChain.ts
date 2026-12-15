@@ -1044,7 +1044,7 @@ async function fetchFreeLLMAPI(deadlineMs?: number): Promise<string[]> {
   const apiKey = process.env.FREE_LLM_API_KEY || '';
   if (!baseUrl || !apiKey) return [];
   const res = await fetch(`${baseUrl}/models`, {
-    redirect: 'manual',
+    redirect: 'error', // Audit5: Bearer credential must never ride a redirect
     headers: { Authorization: `Bearer ${apiKey}` },
     signal: AbortSignal.timeout(Math.max(1, Math.min(20000, (deadlineMs ?? Date.now() + 20000) - Date.now()))),
   });
@@ -1085,7 +1085,7 @@ export async function fetchGeminiModels(apiKey: string, deadlineMs?: number): Pr
     if (deadlineMs !== undefined && Date.now() >= deadlineMs) break;
     const url = `https://generativelanguage.googleapis.com/v1beta/models?pageSize=100${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
     const res = await fetch(url, {
-      redirect: 'manual',
+      redirect: 'error', // Audit5: x-goog-api-key must never ride a redirect
       headers: { Accept: 'application/json', 'x-goog-api-key': apiKey },
       signal: AbortSignal.timeout(Math.max(1, Math.min(20000, (deadlineMs ?? Date.now() + 20000) - Date.now()))),
     });

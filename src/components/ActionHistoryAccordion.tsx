@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { 
   ChevronDown, 
   ChevronRight, 
@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { ActionStep } from '../types/secrets';
 import { cn } from '../lib/utils';
+import { actionStepSignature, dedupeActionSteps, noProgressSeconds } from '../lib/actionEvents';
 
 export const DEFAULT_STUDIO_STEPS: ActionStep[] = [];
 
@@ -45,9 +46,35 @@ export const ActionHistoryAccordion: React.FC<ActionHistoryAccordionProps> = ({
     }
   }, [isLoading]);
 
+  // Audit5: replay/reattach re-delivers identical events — collapse
+  // consecutive duplicates so history/counts stay honest.
+  const dedupedSteps = useMemo(() => dedupeActionSteps(steps), [steps]);
+  const dedupedFiles = useMemo(() => [...new Set(modifiedFiles)], [modifiedFiles]);
+  // Audit5 no-progress banner: while loading, track when the visible
+  // progress signature last changed; after a long silence say so
+  // plainly instead of spinning as if work were visibly advancing.
+  const progressSig = dedupedSteps.map(actionStepSignature).join('|')
+    + `#${String(activityLogs?.length ?? 0)}:${activityLogs?.[activityLogs.length - 1] ?? ''}`;
+  const lastProgressAtRef = useRef(Date.now());
+  const lastProgressSigRef = useRef(progressSig);
+  const [, setProgressTick] = useState(0);
+  useEffect(() => {
+    if (lastProgressSigRef.current !== progressSig) {
+      lastProgressSigRef.current = progressSig;
+      lastProgressAtRef.current = Date.now();
+    }
+  }, [progressSig]);
+  useEffect(() => {
+    if (!isLoading) return;
+    lastProgressAtRef.current = Date.now();
+    const t = setInterval(() => { setProgressTick((n) => n + 1); }, 5000);
+    return () => { clearInterval(t); };
+  }, [isLoading]);
+  const stalledSec = isLoading ? noProgressSeconds(lastProgressAtRef.current, Date.now()) : null;
+
   // CLI-L2: the header used to show only the first running step — when
   // several run in parallel, name them all (truncated to two + count).
-  const runningSteps = steps.filter(s => s.status === 'running');
+  const runningSteps = dedupedSteps.filter(s => s.status === 'running');
 
   const getStepIcon = (step: ActionStep) => {
     if (step.status === 'running') {
@@ -116,10 +143,10 @@ export const ActionHistoryAccordion: React.FC<ActionHistoryAccordionProps> = ({
             <span className="truncate" title={isLoading && runningSteps.length > 0 ? runningSteps.map(s => s.label).join(' • ') : undefined}>{isLoading ? (runningSteps.length > 0 ? runningSteps.slice(0, 2).map(s => s.label).join(' • ') + (runningSteps.length > 2 ? ` (+${String(runningSteps.length - 2)} more)` : '') : 'Working...') : 'Action history'}</span>
           </div>
           <span className="px-2 py-0.5 rounded-full bg-slate-800 text-[10px] text-slate-400 font-mono border border-slate-700/60 flex-shrink-0">
-            {steps.length} {steps.length === 1 ? 'step' : 'steps'}
+            {dedupedSteps.length} {dedupedSteps.length === 1 ? 'step' : 'steps'}
           </span>
           <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-500/10 text-[10px] text-indigo-300 font-mono border border-indigo-500/20 truncate max-w-[180px]">
-            ⚡ {modelName}
+            ⚡ {modelName.trim() || 'Auto chain'}
           </span>
         </button>
 
@@ -156,6 +183,12 @@ export const ActionHistoryAccordion: React.FC<ActionHistoryAccordionProps> = ({
         </div>
       </div>
 
+      {stalledSec !== null && (
+        <div role="status" className="px-4 py-2 bg-amber-500/10 border-t border-amber-500/30 text-[11px] text-amber-200">
+          ⏳ {stalledSec}s ধরে নতুন অগ্রগতি দেখা যাচ্ছে না — কাজ চলছে, অপেক্ষা করুন অথবা Stop চাপুন। (No new progress for {stalledSec}s — still waiting.)
+        </div>
+      )}
+
       {/* Expanded Accordion Body */}
       {isOpen && (
         <div className="px-4 py-3.5 border-t border-slate-800/80 space-y-3.5 bg-[#0b101d]">
@@ -167,13 +200,13 @@ export const ActionHistoryAccordion: React.FC<ActionHistoryAccordionProps> = ({
           </div>
 
           {/* Real Modified Files Section with green checkmarks matching screenshot */}
-          {modifiedFiles.length > 0 && (
+          {dedupedFiles.length > 0 && (
             <div className="space-y-2 py-1">
               <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
-                <span className="text-emerald-400">✎</span> Edited {modifiedFiles.length} {modifiedFiles.length === 1 ? 'file' : 'files'}
+                <span className="text-emerald-400">✎</span> Edited {dedupedFiles.length} {dedupedFiles.length === 1 ? 'file' : 'files'}
               </div>
               <div className="pl-4 space-y-1.5 font-mono text-[11px]">
-                {modifiedFiles.map((file, idx) => (
+                {dedupedFiles.map((file, idx) => (
                   <div key={idx} className="flex items-center justify-between py-1 px-2.5 rounded-lg bg-slate-950/70 border border-slate-800/80">
                     <span className="text-slate-300 truncate">{file}</span>
                     <span className="w-4 h-4 rounded-full bg-emerald-500/15 text-emerald-400 flex items-center justify-center flex-shrink-0">
@@ -186,9 +219,9 @@ export const ActionHistoryAccordion: React.FC<ActionHistoryAccordionProps> = ({
           )}
 
           {/* Real-time Steps List */}
-          {steps.length > 0 ? (
+          {dedupedSteps.length > 0 ? (
             <div className="space-y-1.5 font-mono text-[11px] pt-1 border-t border-slate-800/60">
-              {steps.map((step, idx) => {
+              {dedupedSteps.map((step, idx) => {
                 const stepKey = step.id || `step-${String(idx)}`;
                 const isManuallyExpanded = expandedStepIds.has(stepKey);
                 // Show-details gating (standing rule): with Show details
@@ -362,7 +395,7 @@ export const ActionHistoryAccordion: React.FC<ActionHistoryAccordionProps> = ({
                 <span>{activityLogs.length} entries</span>
               </div>
               <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800 max-h-48 overflow-y-auto space-y-1 font-mono text-[10px] text-slate-300">
-                {activityLogs.slice(-30).map((log, i) => (
+                {activityLogs.filter((log, i) => i === 0 || log !== activityLogs[i - 1]).slice(-30).map((log, i) => (
                   <div key={i} className="leading-relaxed break-words border-b border-slate-900/80 last:border-none pb-0.5">
                     {log}
                   </div>

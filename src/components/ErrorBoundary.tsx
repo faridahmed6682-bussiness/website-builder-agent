@@ -29,7 +29,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
   render() {
     if (!this.state.hasError) return this.props.children;
     return (
-      <div className="min-h-screen bg-[#020617] text-slate-200 flex items-center justify-center p-6 font-sans">
+      <div className="min-h-dvh bg-[#020617] text-slate-200 flex items-center justify-center p-6 font-sans">
         <div className="max-w-md w-full bg-slate-900 border border-slate-700 rounded-2xl p-6 text-center">
           <h1 className="text-white font-bold text-lg mb-2">কিছু একটা সমস্যা হয়েছে</h1>
           <p className="text-sm text-slate-400 leading-relaxed mb-1">

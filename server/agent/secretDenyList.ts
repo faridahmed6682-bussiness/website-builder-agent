@@ -109,6 +109,13 @@ export const SECRET_BASENAMES: ReadonlySet<string> = new Set([
   'passwords.txt',
   'wallet.dat',
   'generated-index.json',
+  // Audit5: pairing registry (pairing ids + owner flags), the browser
+  // profile encryption key, and the Google identity store
+  // (google-identity.json / google-identity-<pairing>.json — the
+  // per-pairing spelling is covered by the regex in isSecretBasename).
+  'pairings.json',
+  'browser-profile-enc-key',
+  'google-identity.json',
 ]);
 
 /** Basename prefixes that are secret whatever follows them. */
@@ -153,6 +160,9 @@ const SECRET_BASENAME_PREFIXES = [
   'deploy-services.json',
   '.share-token-secret',
   'share-token-epochs.json',
+  // Audit5: .corrupt-<ts>/.tmp-<pid> variants of the stores above.
+  'pairings.json',
+  'browser-profile-enc-key',
 ];
 
 /** True when `name` (a basename, or a path whose basename is used) is a secret store. */
@@ -197,6 +207,9 @@ export function isSecretBasename(name: string): boolean {
   if (/^tokens?\.(json|txt|ya?ml)$/.test(base)) return true;
   if (/^passwords?\.(txt|json|ya?ml)$/.test(base)) return true;
   if (base.endsWith('.p8') || base.endsWith('.ovpn')) return true;
+  // Audit5: google-identity*.json — legacy + per-pairing identity
+  // stores (data/google-identity-<pairingId>.json, googleSignIn.ts).
+  if (/^google-identity.*\.json$/.test(base)) return true;
   return false;
 }
 

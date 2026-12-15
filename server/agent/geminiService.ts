@@ -3212,10 +3212,10 @@ export async function runClawDoctor(runNetworkCheck: boolean = false) {
 
   // 3. Git binary & branch
   try {
-    const { stdout: gitVer } = await execPromise('git --version', { env: probeEnv, timeout: 10000 });
+    const { stdout: gitVer } = await execPromise('git --version', { env: gitHardenedEnv(probeEnv), timeout: 10000 });
     // L11: a failed rev-parse used to report branch 'main' as if
     // measured — report unknown when the branch was never read.
-    const { stdout: branch } = await execPromise('git rev-parse --abbrev-ref HEAD', { env: probeEnv, timeout: 10000 }).catch(() => ({ stdout: 'unknown' }));
+    const { stdout: branch } = await execPromise('git rev-parse --abbrev-ref HEAD', { env: gitHardenedEnv(probeEnv), timeout: 10000 }).catch(() => ({ stdout: 'unknown' }));
     checks.push({ name: 'Git Version Control', status: 'ok', message: `${gitVer.trim()} (branch: ${branch.trim()})` });
   } catch (e: unknown) {
     checks.push({ name: 'Git Version Control', status: 'warn', message: errorText(e) });
@@ -10941,7 +10941,7 @@ export async function executeServerTool(
           // never succeed in production. The mount is public now;
           // selfFetchHeaders is kept for the same call shape.
           const previewUrl = `http://127.0.0.1:${String(port)}${previewPath}`;
-          const res = await fetch(previewUrl, { headers: selfFetchHeaders(previewUrl, execCtx), signal: AbortSignal.timeout(5000) });
+          const res = await fetch(previewUrl, { headers: selfFetchHeaders(previewUrl, execCtx), redirect: 'error', signal: AbortSignal.timeout(5000) }); // Audit5: server-token header must never ride a redirect
           const body = await res.text();
           if (!res.ok) return { success: false, error: `Preview serves HTTP ${String(res.status)} after refresh — not live yet.` };
           return { success: true, message: `Preview refreshed and serving fresh (HTTP ${String(res.status)}, ${String(body.length)} bytes). No process restart exists in this deployment; server.ts/config changes need a redeploy from main.`, httpStatus: res.status, bytes: body.length };

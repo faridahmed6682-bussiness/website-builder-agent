@@ -639,6 +639,7 @@ export async function chatOnce(rawOpts: ChatOnceOptions): Promise<{ text: string
         try {
           res = await fetch(`${baseUrl}/chat/completions`, {
             method: 'POST',
+            redirect: 'error', // Audit5: Bearer credential must never ride a redirect
             headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
             body: JSON.stringify({
               model,

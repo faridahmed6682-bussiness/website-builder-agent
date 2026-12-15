@@ -358,7 +358,7 @@ export async function testFirebaseConfig(config: FirebaseWebConfig): Promise<{ o
   try {
     const res = await fetch(
       `https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=${encodeURIComponent(config.apiKey)}`,
-      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}), signal: AbortSignal.timeout(15000) },
+      { method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}), signal: AbortSignal.timeout(15000) }, // Audit5: api key in query
     );
     const body: unknown = await res.json().catch(() => null);
     // R-MED-5: never default to valid. A null/non-JSON body means the

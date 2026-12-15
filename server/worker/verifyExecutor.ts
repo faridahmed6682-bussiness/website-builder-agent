@@ -187,6 +187,11 @@ export function isSecretFileName(name: string): boolean {
   if (lower.endsWith('.p12') || lower.endsWith('.pfx')) return true;
   if (/^id_(rsa|ed25519|ecdsa|dsa)/.test(lower)) return true;
   if (/^credentials.*\.json$/.test(lower)) return true;
+  // Audit5: same secret stores the shared deny-list names — never ship
+  // the pairing registry, browser-profile key, or Google identity.
+  if (lower === 'pairings.json' || lower.startsWith('pairings.json.')) return true;
+  if (lower === 'browser-profile-enc-key' || lower.startsWith('browser-profile-enc-key.')) return true;
+  if (/^google-identity.*\.json$/.test(lower)) return true;
   return false;
 }
 

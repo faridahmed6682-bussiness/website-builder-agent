@@ -347,6 +347,8 @@ interface GoogleAIStudioCoderViewProps {
   onOpenTools: () => void;
   onOpenSecrets?: () => void;
   onOpenLogs?: () => void;
+  /** Audit5: dismiss the error box (App owns the error state). */
+  onDismissError?: () => void;
   /** Open the Dashboard (Keys / Usage / Jobs) — without this the
       Dashboard is unreachable in General/Coding mode: its only opener
       was the fallback-view header (image/search modes). */
@@ -512,6 +514,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   onOpenTools,
   onOpenSecrets,
   onOpenLogs,
+  onDismissError,
   onOpenDashboard,
   topBanner,
   activeKeysCount = 0,
@@ -780,6 +783,16 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   const restoreAttemptedSessionRef = useRef<string | null>(null);
   const [sandpackRuntimeError, setSandpackRuntimeError] = useState(false);
   const [previewLoadTimedOut, setPreviewLoadTimedOut] = useState(false);
+  // Audit5: preview REMOUNT nonce — bumped ONLY by explicit Reload /
+  // refresh taps. previewKey (App) still bumps on content changes to
+  // reload the disk src via its cache-buster, but neither the iframe
+  // element nor Sandpack remounts/refreshes for those or for tab
+  // switches, so preview-internal state survives.
+  const [previewRefreshNonce, setPreviewRefreshNonce] = useState(0);
+  const handlePreviewRefresh = useCallback(() => {
+    setPreviewKey((k) => k + 1);
+    setPreviewRefreshNonce((k) => k + 1);
+  }, [setPreviewKey]);
   // Pass2 B26-M1: a successful load cancels the timeout banner.
   const previewLoadedRef = useRef(false);
   useEffect(() => {
@@ -1418,15 +1431,21 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   // Pass3 C26-L1: generation bumped at save QUEUE time.
   const modelPrefGenRef = useRef(0);
   const [modelPrefSaveError, setModelPrefSaveError] = useState<string | null>(null);
+  // Audit5 selector honesty: loading + stale state for the live model
+  // list. A failed refresh used to silently keep the old (or built-in
+  // fallback) list looking live.
+  const [modelsLoading, setModelsLoading] = useState(true);
+  const [modelsStale, setModelsStale] = useState(false);
 
   const refreshLiveModels = useCallback(async () => {
     const seq = ++refreshLiveModelsSeqRef.current;
     const genAtStart = modelPrefGenRef.current;
+    setModelsLoading(true);
     try {
       const res = await fetch('/api/models/chain');
       const data: unknown = await parseJsonSafe(res);
       if (seq !== refreshLiveModelsSeqRef.current) return;
-      if (!res.ok || !isRecord(data)) return;
+      if (!res.ok || !isRecord(data)) { setModelsStale(true); return; }
       // R2-P2-S25-L18: narrow payload shapes; server preferences REPLACE
       // local ones so server-deleted prefs disappear too.
       if (isRecord(data.byTask)) {
@@ -1437,6 +1456,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             isRecord(m) && typeof m.id === 'string' && typeof m.label === 'string');
         }
         setModelsByTask(byTask);
+        setModelsStale(false);
+      } else {
+        setModelsStale(true);
       }
       // Pass2 B26-M10: never overwrite prefs with a snapshot older
       // than a pending save (it reverted the just-made choice).
@@ -1455,7 +1477,12 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
           return merged;
         });
       }
-    } catch { /* fallback to MODEL_OPTIONS */ }
+    } catch {
+      // Fallback to MODEL_OPTIONS / last known list — but say it is stale.
+      if (seq === refreshLiveModelsSeqRef.current) setModelsStale(true);
+    } finally {
+      if (seq === refreshLiveModelsSeqRef.current) setModelsLoading(false);
+    }
   }, []);
 
   useEffect(() => {
@@ -1467,6 +1494,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   }, [showModelDropdown, refreshLiveModels]);
 
   const effectiveModel = selectedModel ?? selectedModelLabel;
+  const effectiveModelRef = useRef(effectiveModel);
+  effectiveModelRef.current = effectiveModel;
   const handleSelectModel = (modelId: string) => {
     setSelectedModelLabel(modelId);
     setSelectedModel?.(modelId);
@@ -1486,6 +1515,10 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     // the optimistic choice back instead of showing a model the server
     // never stored (the next refresh then reverted it silently).
     const prevTaskModel: string | undefined = taskModelPrefs[task];
+    // Audit5: the coding choice also moves selectedModel (App state +
+    // persisted settings) — capture it so a failed save rolls THAT
+    // back too, not only the per-task pref.
+    const prevSelectedModel = effectiveModelRef.current;
     const nextPrefs: Partial<Record<SelectableModelTask, string>> = { ...taskModelPrefs };
     if (modelId === 'Default') {
       delete nextPrefs[task];
@@ -1503,6 +1536,10 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       setShowModelDropdown(false);
     }
     const rollbackTask = (): void => {
+      if (task === 'coding' && effectiveModelRef.current === modelId) {
+        setSelectedModelLabel(prevSelectedModel);
+        setSelectedModel?.(prevSelectedModel);
+      }
       setTaskModelPrefs((prev) => {
         const next = { ...prev };
         if (prevTaskModel === undefined) delete next[task]; else next[task] = prevTaskModel;
@@ -2541,7 +2578,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   };
 
   return (
-    <div className="flex flex-col h-screen bg-[#131314] text-slate-100 font-sans overflow-hidden">
+    <div className="flex flex-col h-dvh pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] bg-[#131314] text-slate-100 font-sans overflow-hidden">
       {/* Toast Notification — R2 N4: capped to the viewport +
           centred text so the longest message (~66 chars ≈ 456px
           uncapped) wraps inside 360px instead of clipping ~48px
@@ -2840,7 +2877,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                             steps={msgSteps}
                             modifiedFiles={msgFiles}
                             isLoading={isLatestStreamingModel}
-                            modelName={m.keyInfo?.model || (currentActiveKeyInfo?.model || (effectiveModel === 'Default' ? 'Gemini 3.8 Flash' : effectiveModel))}
+                            modelName={m.keyInfo?.model || (isLatestStreamingModel ? (currentActiveKeyInfo?.model || (effectiveModel === 'Default' ? 'Auto chain (free / key)' : effectiveModel)) : 'Model not recorded')}
                             durationText={isLatestStreamingModel || m.runDuration ? formatDuration(isLatestStreamingModel ? executionDuration : (m.runDuration ?? 0)) : ''}
                             defaultExpanded={isLatestStreamingModel}
                             activityLogs={isLatestStreamingModel ? activityLogs : undefined}
@@ -2868,7 +2905,6 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                             <button
                               onClick={() => {
                                 setActiveCoderTab('preview');
-                                setPreviewKey(k => k + 1);
                               }}
                               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-indigo-300 text-xs font-semibold transition-colors cursor-pointer"
                             >
@@ -2976,7 +3012,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     steps={actionSteps}
                     modifiedFiles={modifiedFiles}
                     isLoading={true}
-                    modelName={currentActiveKeyInfo?.model || (effectiveModel === 'Default' ? 'Gemini 3.8 Flash' : effectiveModel)}
+                    modelName={currentActiveKeyInfo?.model || (effectiveModel === 'Default' ? 'Auto chain (free / key)' : effectiveModel)}
                     durationText={formatDuration(executionDuration)}
                     defaultExpanded={true}
                     activityLogs={activityLogs}
@@ -2986,9 +3022,19 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
 
               {/* Error box */}
               {error && (
-                <div className="max-w-2xl xl:max-w-4xl mx-auto w-full p-3.5 bg-rose-500/10 border border-rose-500/25 rounded-2xl text-rose-300 text-xs flex flex-wrap items-center justify-between gap-2.5 shadow-lg">
-                  <div className="flex-1 whitespace-pre-wrap leading-relaxed">{error}</div>
+                <div role="alert" className="max-w-2xl xl:max-w-4xl mx-auto w-full p-3.5 bg-rose-500/10 border border-rose-500/25 rounded-2xl text-rose-300 text-xs flex flex-wrap items-center justify-between gap-2.5 shadow-lg">
+                  <div className="flex-1 min-w-0 whitespace-pre-wrap break-words [overflow-wrap:anywhere] leading-relaxed">{error}</div>
                   <div className="flex items-center gap-2 flex-shrink-0">
+                    {onDismissError && (
+                      <button
+                        onClick={onDismissError}
+                        className="p-1.5 text-rose-300/80 hover:text-rose-200 flex-shrink-0 cursor-pointer"
+                        title="Dismiss error (বন্ধ করুন)"
+                        aria-label="Dismiss error (বন্ধ করুন)"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    )}
                     {onAnalyzeError && (
                       <button
                         onClick={() => { onAnalyzeError(error); }}
@@ -3428,9 +3474,22 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                             </button>
                           ))}
                         </div>
+                        {modelsLoading && (
+                          <div role="status" className="px-2 py-1 mb-1 text-[10px] text-sky-300 bg-sky-950/40 rounded">
+                            ⟳ Loading live models…
+                          </div>
+                        )}
+                        {!modelsLoading && modelsStale && (
+                          <div role="status" className="px-2 py-1 mb-1 text-[10px] text-amber-300 bg-amber-950/40 rounded">
+                            ⚠ Live list unavailable — showing {Object.values(modelsByTask).some((l) => l && l.length > 0) ? 'last known (stale)' : 'built-in fallback'} models
+                          </div>
+                        )}
                         {modelPrefSaveError && (
-                          <div className="px-2 py-1 mb-1 text-[10px] text-amber-300 bg-amber-950/40 rounded">
-                            {modelPrefSaveError}
+                          <div role="alert" className="px-2 py-1 mb-1 text-[10px] text-amber-300 bg-amber-950/40 rounded flex items-start justify-between gap-2">
+                            <span className="min-w-0">{modelPrefSaveError}</span>
+                            <button type="button" aria-label="Dismiss model save error" title="Dismiss" onClick={() => { setModelPrefSaveError(null); }} className="flex-shrink-0 cursor-pointer text-amber-300/80 hover:text-amber-200">
+                              <X className="w-3 h-3" />
+                            </button>
                           </div>
                         )}
                         <div className="max-h-[260px] overflow-y-auto space-y-0.5">
@@ -3653,7 +3712,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 <button
                   onClick={() => {
                     if (currentSessionId) void loadProjectFiles(currentSessionId);
-                    setPreviewKey(k => k + 1);
+                    handlePreviewRefresh();
                   }}
                   className="p-1.5 text-slate-400 hover:text-white rounded-lg transition-colors"
                   title="Reload"
@@ -3889,7 +3948,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             {!isPreviewFullscreen && previewLoadTimedOut && !noProjectYet && !isSandpackActive && (
               <div className="bg-amber-500/10 border-b border-amber-500/30 px-4 py-2.5 flex items-center justify-between gap-3 flex-shrink-0" role="alert">
                 <p className="text-xs text-amber-200 min-w-0">প্রিভিউ লোড হতে দেরি হচ্ছে — সার্ভার জেগে উঠছে।</p>
-                <button type="button" onClick={() => { setPreviewKey((k) => k + 1); }} className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-100 text-[11px] font-bold flex-shrink-0 cursor-pointer">রিফ্রেশ করুন</button>
+                <button type="button" onClick={handlePreviewRefresh} className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-100 text-[11px] font-bold flex-shrink-0 cursor-pointer">রিফ্রেশ করুন</button>
               </div>
             )}
             {!isPreviewFullscreen && projectFilesLoading && !hasAnyProjectFiles && (
@@ -3937,7 +3996,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                   type="button"
                   onClick={() => {
                     if (currentSessionId) void loadProjectFiles(currentSessionId);
-                    setPreviewKey(k => k + 1);
+                    handlePreviewRefresh();
                   }}
                   className="p-1.5 text-slate-300 hover:text-white rounded-full transition-colors cursor-pointer"
                   title="Reload Preview"
@@ -3992,7 +4051,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     dependencies={activePf.dependencies}
                     entry={activePf.entry}
                     sessionKey={currentSessionId || 'default'}
-                    refreshNonce={previewKey}
+                    refreshNonce={previewRefreshNonce}
                     showCode={sandpackShowCode && !isPreviewFullscreen}
                     fullscreen={isPreviewFullscreen}
                     onRuntimeErrorChange={setSandpackRuntimeError}
@@ -4018,7 +4077,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                       CSS only, preview state survives. Opaque-origin
                       sandbox kept (no allow-same-origin). */}
                   <iframe
-                    key={previewKey}
+                    key={`${currentSessionId ?? ''}-${String(previewRefreshNonce)}`}
                     ref={previewIframeRef}
                     onLoad={() => { previewLoadedRef.current = true; setPreviewLoadTimedOut(false); sendAnnotationModeToPreview(annotationMode); }}
                     {...(shouldUseDiskIframe || !currentSessionHtml
@@ -4174,7 +4233,6 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             aria-selected={activeCoderTab === 'preview'}
             onClick={() => {
               setActiveCoderTab('preview');
-              setPreviewKey(k => k + 1);
             }}
             className={cn(
               "px-2 sm:px-4 min-h-10 rounded-full text-[11px] sm:text-xs font-semibold transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap",

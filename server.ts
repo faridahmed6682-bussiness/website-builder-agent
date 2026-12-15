@@ -10000,8 +10000,8 @@ service cloud.firestore {
       // R2P3-S22-L5: explicit maxBuffer — Node's 1 MB default killed
       // the child on a large status/diff and the route 500d before
       // the owner-scoping filters could run.
-      const { stdout: branch } = await execPromise('git branch --show-current || echo "main"', { cwd: process.cwd(), timeout: 60_000, maxBuffer: 10 * 1024 * 1024 });
-      const { stdout: status } = await execPromise('git status -s || echo ""', { cwd: process.cwd(), timeout: 60_000, maxBuffer: 10 * 1024 * 1024 });
+      const { stdout: branch } = await execPromise('git branch --show-current || echo "main"', { cwd: process.cwd(), env: gitHardenedEnv(), timeout: 60_000, maxBuffer: 10 * 1024 * 1024 });
+      const { stdout: status } = await execPromise('git status -s || echo ""', { cwd: process.cwd(), env: gitHardenedEnv(), timeout: 60_000, maxBuffer: 10 * 1024 * 1024 });
       // R3 S01 M-1: git status is repo-wide — filter to the caller's own
       // paths so a pairing never learns another pairing's session ids or
       // changed files (the legacy owner sees the full output).
@@ -10033,7 +10033,7 @@ service cloud.firestore {
       // A20-M84: refuse to stage secret files — `git add .` would
       // otherwise stage .secrets.json.corrupt-*, *.pem, *.key,
       // google-services.json and friends (see .gitignore).
-      const { stdout: statusOut } = await execFilePromise('git', ['status', '--porcelain', '--', '.'], { cwd: process.cwd(), timeout: 60_000 }).catch(() => ({ stdout: '' }));
+      const { stdout: statusOut } = await execFilePromise('git', ['status', '--porcelain', '--', '.'], { cwd: process.cwd(), env: gitHardenedEnv(), timeout: 60_000 }).catch(() => ({ stdout: '' }));
       const changed = statusOut.split('\n')
         .map((l) => l.slice(3).trim().replace(/^"(.+)"$/, '$1'))
         .filter(Boolean)
@@ -10042,14 +10042,14 @@ service cloud.firestore {
       if (secret.length > 0) {
         return res.status(400).json({ error: `Refusing to commit: these files hold key material and must never be staged: ${secret.join(', ')}` });
       }
-      await execFilePromise('git', ['add', '.'], { cwd: process.cwd(), timeout: 60_000 });
+      await execFilePromise('git', ['add', '.'], { cwd: process.cwd(), env: gitHardenedEnv(), timeout: 60_000 });
       // Defence in depth: verify nothing secret actually landed in the
       // index (e.g. a force-add elsewhere) — unstage it and refuse.
-      const { stdout: cached } = await execFilePromise('git', ['diff', '--cached', '--name-only'], { cwd: process.cwd(), timeout: 60_000 }).catch(() => ({ stdout: '' }));
+      const { stdout: cached } = await execFilePromise('git', ['diff', '--cached', '--name-only'], { cwd: process.cwd(), env: gitHardenedEnv(), timeout: 60_000 }).catch(() => ({ stdout: '' }));
       const stagedSecret = cached.split('\n').map((s) => s.trim()).filter(Boolean)
         .filter((f) => isSecretBasename(path.basename(f)) || isForbiddenToolFile(f));
       if (stagedSecret.length > 0) {
-        await execFilePromise('git', ['reset', '-q', '--', ...stagedSecret], { cwd: process.cwd(), timeout: 60_000 }).catch(() => {});
+        await execFilePromise('git', ['reset', '-q', '--', ...stagedSecret], { cwd: process.cwd(), env: gitHardenedEnv(), timeout: 60_000 }).catch(() => {});
         return res.status(400).json({ error: `Refusing to commit: these files hold key material and were unstaged: ${stagedSecret.join(', ')}` });
       }
       // S22-M3: only "nothing to commit" is a success — the old .catch
@@ -10060,7 +10060,7 @@ service cloud.firestore {
       // "committed", "nothing to commit" and "commit failed" apart.
       let commitStdout = '';
       try {
-        ({ stdout: commitStdout } = await execFilePromise('git', ['commit', '-m', message], { cwd: process.cwd(), timeout: 60_000 }));
+        ({ stdout: commitStdout } = await execFilePromise('git', ['commit', '-m', message], { cwd: process.cwd(), env: gitHardenedEnv(), timeout: 60_000 }));
       } catch (e: unknown) {
         const errOut = strField(e, 'stdout') || '';
         const errErr = strField(e, 'stderr') || '';
@@ -10078,7 +10078,7 @@ service cloud.firestore {
   // Git Diff
   app.post('/api/tools/git-diff', execThrottleGuard, toAsyncHandler(async (req, res) => {
     try {
-      const { stdout } = await execPromise('git diff || echo ""', { cwd: process.cwd(), timeout: 60_000, maxBuffer: 10 * 1024 * 1024 });
+      const { stdout } = await execPromise('git diff || echo ""', { cwd: process.cwd(), env: gitHardenedEnv(), timeout: 60_000, maxBuffer: 10 * 1024 * 1024 });
       // R3 S01 M-1: git diff is repo-wide — drop file sections that belong
       // to another pairing's session project (the legacy owner sees the
       // full diff).

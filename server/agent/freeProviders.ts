@@ -1462,6 +1462,7 @@ export async function discoverFreeProviderModels(
       const signals = [AbortSignal.timeout(timeoutMs), ...(opts.signal ? [opts.signal] : [])];
       const res = await fetchFn(`${freeProviderBaseUrl(p, env)}/models`, {
         method: 'GET',
+        redirect: 'error', // Audit5: lane Bearer credential must never ride a redirect
         headers: laneHeaders(p, env),
         signal: signals.length > 1 ? AbortSignal.any(signals) : signals[0],
       });
@@ -1810,6 +1811,7 @@ export async function freeProviderChatOnce(opts: {
           if (!p.stripParams?.includes('reasoning_effort')) payload.reasoning_effort = 'low';
           res = await fetchFn(freeProviderChatCompletionsUrl(p, env), {
             method: 'POST',
+            redirect: 'error', // Audit5: lane Bearer credential must never ride a redirect
             headers: laneHeaders(p, env),
             body: JSON.stringify(payload),
             signal: opts.signal
@@ -2153,6 +2155,7 @@ async function diagnoseOneLane(
     try {
       res = await fetchFn(freeProviderChatCompletionsUrl(p, env), {
         method: 'POST',
+        redirect: 'error', // Audit5: lane Bearer credential must never ride a redirect
         headers: laneHeaders(p, env),
         body: JSON.stringify(payload),
         signal: AbortSignal.timeout(remainingMs),
@@ -4626,6 +4629,7 @@ export async function freeProviderChatCompletion(
           try {
             res = await fetchFn(freeProviderChatCompletionsUrl(p, env), {
               method: 'POST',
+              redirect: 'error', // Audit5: lane Bearer credential must never ride a redirect
               headers: laneHeaders(p, env),
               body: JSON.stringify(payload),
               signal: attemptAbort.signal,

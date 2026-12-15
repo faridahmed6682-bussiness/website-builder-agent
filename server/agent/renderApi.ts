@@ -78,6 +78,7 @@ async function renderRequest(
 ): Promise<unknown> {
   const res = await fetchFn(`${RENDER_API_BASE}${path}`, {
     ...init,
+    redirect: 'error', // Audit5: Bearer credential must never ride a redirect
     headers: renderHeaders(apiKey, init.headers),
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
@@ -294,6 +295,7 @@ export async function checkRenderService(
   let res: Response;
   try {
     res = await fetchFn(`${RENDER_API_BASE}/services/${encodeURIComponent(serviceId)}`, {
+      redirect: 'error', // Audit5: Bearer credential must never ride a redirect
       headers: renderHeaders(apiKey, undefined),
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });

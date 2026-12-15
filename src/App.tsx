@@ -142,7 +142,7 @@ const SecretsModal = lazyWrap(SecretsModalInner);
 const LogsModal = lazyWrap(LogsModalInner);
 import { AgentPanel } from './components/AgentPanel';
 const GoogleAIStudioCoderViewInner = lazy(() => import('./components/GoogleAIStudioCoderView').then((m) => ({ default: m.GoogleAIStudioCoderView })));
-const GoogleAIStudioCoderView = lazyWrap(GoogleAIStudioCoderViewInner, <div className="flex min-h-screen items-center justify-center text-slate-400">লোড হচ্ছে…</div>);
+const GoogleAIStudioCoderView = lazyWrap(GoogleAIStudioCoderViewInner, <div className="flex min-h-dvh items-center justify-center text-slate-400">লোড হচ্ছে…</div>);
 import { getLocalKeys, restoreServerKeysFromLocal, fetchServerAccountKeysCount } from './lib/secretsManager';
 import { useGoogleAuth } from './lib/useGoogleAuth';
 import { FreeTierBanner } from './components/FreeTierBanner';
@@ -154,6 +154,7 @@ import {
   type FreeTierStatus,
 } from './lib/freeTier';
 import { isStopRequest } from './lib/stopRequest';
+import { appendActivityLog, isIdenticalActionStep } from './lib/actionEvents';
 import { repoWorkStartBlockedMessage } from './lib/repoWorkBranch';
 import {
   allowedChatImageUrl,
@@ -1111,6 +1112,12 @@ export default function App() {
   const [previewTab, setPreviewTab] = useState<'canvas' | 'code'>('canvas');
   const [copiedCode, setCopiedCode] = useState(false);
   const [previewKey, setPreviewKey] = useState(0);
+  // Audit5: preview REMOUNT nonce — bumped ONLY by an explicit Reload
+  // tap. previewKey still bumps on content changes (build/restore/
+  // template) to reload the disk src via its cache-buster, but the
+  // iframe element itself (key=) no longer remounts for those, so
+  // preview-internal state survives content updates.
+  const [previewRefreshNonce, setPreviewRefreshNonce] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [cooldown, setCooldown] = useState(0);
   // CLI-M6: a fresh load starts with NO preview URL — the old initial
@@ -2179,6 +2186,10 @@ export default function App() {
   };
   const upsertActionStep = (step: ActionStep) => {
     const current = actionStepsRef.current;
+    // Audit5: replay/reattach re-delivers the identical event under a
+    // fresh id — collapse it instead of showing the step twice.
+    const lastStep = current[current.length - 1];
+    if (lastStep && lastStep.id !== step.id && isIdenticalActionStep(lastStep, step)) return;
     const idx = current.findIndex(s => s.id === step.id);
     // Pass3 C12-M5: cap live lists like activityLogs (120).
     const next = (idx >= 0
@@ -2291,7 +2302,8 @@ export default function App() {
     onAction: (action: string) => {
       setActionLog(action);
       // A12-M9: cap the activity log (server replay cap is ~120).
-      setActivityLogs(prev => [...prev.slice(-119), action]);
+      // Audit5: identical consecutive lines (replay) collapse.
+      setActivityLogs(prev => appendActivityLog(prev, action));
     },
     onRotateKey: (_keyId: string, cooldownSec: number) => {
       setActionLog(`Rate limit detected on key. Auto-rotated to backup key (${String(cooldownSec)}s cooldown).`);
@@ -4370,6 +4382,7 @@ export default function App() {
           onOpenTools={() => { setShowToolsModal(true); }}
           onOpenSecrets={() => { setShowSecretsModal(true); }}
           onOpenLogs={() => { setShowLogsModal(true); }}
+          onDismissError={() => { setError(null); }}
           activeKeysCount={activeKeysCount}
           currentActiveKeyInfo={currentActiveKeyInfo}
           activeMode={activeMode}
@@ -4541,7 +4554,7 @@ export default function App() {
   }
 
   return (
-    <div className="relative flex h-dvh bg-[#020617] text-slate-200 font-sans overflow-hidden">
+    <div className="relative flex h-dvh pt-[env(safe-area-inset-top)] bg-[#020617] text-slate-200 font-sans overflow-hidden">
       {/* Main Chat Area — R1 S05 L4: below sm the preview is a full-width
           overlay (see below), so the chat never squeezes to ~180px. */}
       <div className={cn(
@@ -5465,7 +5478,7 @@ export default function App() {
 
                 {/* Reload Preview Button */}
                 <button
-                  onClick={() => { setPreviewKey(k => k + 1); }}
+                  onClick={() => { setPreviewKey(k => k + 1); setPreviewRefreshNonce(k => k + 1); }}
                   className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-all"
                   title="Reload Website Preview (রিফ্রেশ)"
                   aria-label="Reload Website Preview (রিফ্রেশ)"
@@ -5537,7 +5550,7 @@ export default function App() {
               <div className="fixed top-3 right-3 z-[60] flex items-center gap-1 rounded-full bg-[#18191d]/90 backdrop-blur-md border border-slate-700/80 p-1 shadow-2xl">
                 <button
                   type="button"
-                  onClick={() => { setPreviewKey(k => k + 1); }}
+                  onClick={() => { setPreviewKey(k => k + 1); setPreviewRefreshNonce(k => k + 1); }}
                   className="p-1.5 text-slate-300 hover:text-white rounded-full transition-colors cursor-pointer"
                   title="Reload Preview"
                   aria-label="Reload Preview"
@@ -5600,7 +5613,7 @@ export default function App() {
                   </div>
                   {currentSessionHtml ? (
                     <iframe 
-                      key={`mob-${String(previewKey)}`}
+                      key={`mob-${currentSessionId ?? ''}-${String(previewRefreshNonce)}`}
                       srcDoc={currentSessionHtml} 
                       className="w-full h-full border-none bg-white pt-5" 
                       title={`Mobile Preview - ${currentSessionTitle}`}
@@ -5616,8 +5629,8 @@ export default function App() {
                     </div>
                   ) : (
                     <iframe
-                      key={`mob-url-${String(previewKey)}`}
-                      src={isSafeSessionPreviewUrl(previewUrl, currentSessionId, window.location.origin) ? previewUrl : `/projects/${projectDirStem(currentSessionId ?? '')}/index.html`}
+                      key={`mob-url-${currentSessionId ?? ''}-${String(previewRefreshNonce)}`}
+                      src={appendCacheBuster(isSafeSessionPreviewUrl(previewUrl, currentSessionId, window.location.origin) ? previewUrl : `/projects/${projectDirStem(currentSessionId ?? '')}/index.html`, 'v', previewKey)}
                       className="w-full h-full border-none bg-white pt-5"
                       title={`Mobile Preview - ${currentSessionTitle}`}
                       sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads"
@@ -5627,7 +5640,7 @@ export default function App() {
               ) : (
                 currentSessionHtml ? (
                   <iframe 
-                    key={`desk-${String(previewKey)}`}
+                    key={`desk-${currentSessionId ?? ''}-${String(previewRefreshNonce)}`}
                     srcDoc={currentSessionHtml} 
                     className="w-full h-full border-none bg-white" 
                     title={`Live Preview - ${currentSessionTitle}`}
@@ -5641,8 +5654,8 @@ export default function App() {
                   </div>
                 ) : (
                   <iframe
-                    key={`desk-url-${String(previewKey)}`}
-                    src={isSafeSessionPreviewUrl(previewUrl, currentSessionId, window.location.origin) ? previewUrl : `/projects/${projectDirStem(currentSessionId ?? '')}/index.html`}
+                    key={`desk-url-${currentSessionId ?? ''}-${String(previewRefreshNonce)}`}
+                    src={appendCacheBuster(isSafeSessionPreviewUrl(previewUrl, currentSessionId, window.location.origin) ? previewUrl : `/projects/${projectDirStem(currentSessionId ?? '')}/index.html`, 'v', previewKey)}
                     className="w-full h-full border-none bg-white"
                     title={`Live Preview - ${currentSessionTitle}`}
                     sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads"

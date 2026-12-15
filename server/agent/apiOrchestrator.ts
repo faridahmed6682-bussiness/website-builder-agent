@@ -1670,7 +1670,7 @@ export async function providerEndpointFetch(
     const localUser = provider === 'freellmapi' && Boolean(baseUrl) && !isDeployedEnvironment() && u.protocol === 'http:';
     const localDirect = !provider && !isDeployedEnvironment();
     if (embedded || operatorEnv || localUser || localDirect) {
-      return fetch(endpoint, { ...init, redirect: 'manual' });
+      return fetch(endpoint, { ...init, redirect: 'error' }); // Audit5: credentialed provider leg (loopback included)
     }
     throw new Error('Refusing to fetch a loopback provider endpoint (SSRF guard).');
   }

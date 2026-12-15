@@ -39,6 +39,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { GoogleGenAI } from "@google/genai";
+import { scrubbedChildEnv } from "./childEnv.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -176,7 +177,10 @@ async function streamTarListing(
     throw signal.reason instanceof Error ? signal.reason : new Error("Antigravity snapshot tar listing aborted");
   }
   await new Promise<void>((resolve, reject) => {
+    // Audit5: tar children get the scrubbed env — they used to inherit
+    // the full server process.env (every provider key) for a listing.
     const child = spawn("tar", [verbose ? "-tvf" : "-tf", tarPath], {
+      env: scrubbedChildEnv(),
       ...(signal ? { signal } : {}),
     });
     let settled = false;
@@ -381,7 +385,7 @@ export async function defaultAntigravityClientFactory(
 
 export type FetchLike = (
   url: string,
-  init?: { headers?: Record<string, string>; signal?: AbortSignal },
+  init?: { headers?: Record<string, string>; signal?: AbortSignal; redirect?: 'error' },
 ) => Promise<{
   ok: boolean;
   status: number;
@@ -633,6 +637,7 @@ async function downloadSnapshotInner(opts: {
   downloadTimer.unref?.();
   const downloadTimeout = downloadCtl.signal;
   const res = await opts.fetchImpl(url, {
+    redirect: 'error', // Audit5: x-goog-api-key must never ride a redirect
     headers: { "x-goog-api-key": opts.apiKey },
     // R2-P2-S02-H1: a Stop during the download aborts the fetch too.
     signal: opts.signal ? AbortSignal.any([downloadTimeout, opts.signal]) : downloadTimeout,
@@ -718,6 +723,8 @@ async function downloadSnapshotInner(opts: {
       "tar",
       ["-xf", tarPath, "-C", opts.snapshotDir, "--no-same-owner", "--no-same-permissions"],
       {
+        // Audit5: scrubbed env for the extraction child too.
+        env: scrubbedChildEnv(),
         timeout: Math.max(1, Math.min(TAR_TIMEOUT_MS, remainingMs())),
         ...(opts.signal ? { signal: opts.signal } : {}),
       },

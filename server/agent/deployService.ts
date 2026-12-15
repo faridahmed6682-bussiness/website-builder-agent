@@ -593,7 +593,14 @@ function stringField(value: unknown, key: string): string | undefined {
 async function triggerRenderHook(hookUrl: string): Promise<{ deployId?: string }> {
   // B17-M5/L3: hook URL is env-configured and may carry a key in
   // the query — never follow a redirect with it.
-  const res = await fetch(hookUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', redirect: 'manual', signal: AbortSignal.timeout(30_000) });
+  let res: Response;
+  try {
+    // Audit5: redirect:'error' (was 'manual') — the capability URL must
+    // never be re-sent to a redirect target; a redirect is a failure.
+    res = await fetch(hookUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', redirect: 'error', signal: AbortSignal.timeout(30_000) });
+  } catch (err: unknown) {
+    throw new Error(`Render deploy hook failed: ${scrubKeyMaterial(err instanceof Error ? err.message : String(err)).slice(0, 200)}`);
+  }
   const { text } = await readCappedBodyText(res, 64 * 1024);
   if (!res.ok) throw new Error(`Render deploy hook failed (HTTP ${String(res.status)}): ${scrubKeyMaterial(text).slice(0, 200)}`);
   let body: unknown = {};
