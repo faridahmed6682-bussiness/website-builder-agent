@@ -809,23 +809,33 @@ await check('AUDIT3 M2: collect raw cap is 24MiB (base64 fits body limit)', asyn
   await fs.rm(projBig, { recursive: true, force: true });
 });
 await check('cp timeout/abort: copyPackage kills and throws, dest removed', async () => {
-  const { findWorkerNodeModules } = await import('../../worker/verifyExecutor.ts');
-  const workerNM = findWorkerNodeModules();
-  assert.ok(workerNM);
+  // Synthetic source, not a real package: node_modules/typescript here is
+  // a 44K stub that cp finishes in a few ms, so a 1ms budget raced the
+  // copy itself and flaked under CI load (close processed before the
+  // timer callback). 16MiB of filled (non-sparse) data cannot be copied
+  // inside 1ms on any path, and copyPackage re-checks the wall-clock
+  // deadline on completion, so the timeout rejection is deterministic.
+  const srcDir = await fs.mkdtemp(path.join(os.tmpdir(), 'wba-verify-cp-src-'));
+  const src = path.join(srcDir, 'pkg');
+  await fs.mkdir(src);
+  await fs.writeFile(path.join(src, 'big.bin'), Buffer.alloc(16 * 1024 * 1024, 97));
   const destDir = await fs.mkdtemp(path.join(os.tmpdir(), 'wba-verify-cp-'));
   const ctl = new AbortController();
   ctl.abort();
+  const abortDest = path.join(destDir, 'aborted');
   await assert.rejects(
-    copyPackageForTests(path.join(workerNM, 'react'), path.join(destDir, 'react'), { signal: ctl.signal }),
+    copyPackageForTests(src, abortDest, { signal: ctl.signal }),
     VerifyAbortedError,
   );
-  const dest = path.join(destDir, 'typescript');
+  await assert.rejects(fs.stat(abortDest));
+  const dest = path.join(destDir, 'timed-out');
   await assert.rejects(
-    copyPackageForTests(path.join(workerNM, 'typescript'), dest, { timeoutMs: 1 }),
+    copyPackageForTests(src, dest, { timeoutMs: 1 }),
     /timed out/,
   );
   await assert.rejects(fs.stat(dest));
   await fs.rm(destDir, { recursive: true, force: true });
+  await fs.rm(srcDir, { recursive: true, force: true });
 });
 
 console.log('H — re-audit fixes (B1 slash/scheme specs, B2 skipped-dir/non-file, B4 total deadline + ABORTED dedupe, W5 secret floor):');

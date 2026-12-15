@@ -1075,6 +1075,13 @@ interface CopyPackageOptions {
  * no-deps handling, and an aborted signal surfaces as ABORTED. */
 async function copyPackage(src: string, dest: string, opts?: CopyPackageOptions): Promise<void> {
   if (opts?.signal?.aborted) throw new VerifyAbortedError('verify job aborted during deps copy');
+  // Wall-clock deadline, not only the kill timer: under event-loop stall
+  // (CI load) the child's close event can be processed after the budget
+  // expired but before the timer callback runs, which used to settle as
+  // 'ok' for a copy that overran. Every completion path below re-checks
+  // elapsed time, and the fs.cp fallback shares this same deadline
+  // instead of restarting (or ignoring) the clock.
+  const deadline = Date.now() + (opts?.timeoutMs ?? COPY_PACKAGE_TIMEOUT_MS);
   await fs.mkdir(path.dirname(dest), { recursive: true });
   if (process.platform !== 'win32') {
     const outcome = await new Promise<'ok' | 'failed' | 'timeout' | 'aborted'>((resolve) => {
@@ -1093,28 +1100,50 @@ async function copyPackage(src: string, dest: string, opts?: CopyPackageOptions)
       const timer = setTimeout(() => {
         try { child.kill('SIGKILL'); } catch { /* gone */ }
         done('timeout');
-      }, opts?.timeoutMs ?? COPY_PACKAGE_TIMEOUT_MS);
+      }, Math.max(0, deadline - Date.now()));
       timer.unref();
       const onAbort = (): void => {
         try { child.kill('SIGKILL'); } catch { /* gone */ }
         done('aborted');
       };
       opts?.signal?.addEventListener('abort', onAbort, { once: true });
-      child.on('error', () => done('failed'));
-      child.on('close', (code) => done(code === 0 ? 'ok' : 'failed'));
+      child.on('error', () => done(Date.now() >= deadline ? 'timeout' : 'failed'));
+      child.on('close', (code) =>
+        done(Date.now() >= deadline ? 'timeout' : code === 0 ? 'ok' : 'failed'));
     });
     if (outcome === 'ok') return;
     await fs.rm(dest, { recursive: true, force: true }).catch(() => undefined);
     if (outcome === 'aborted') throw new VerifyAbortedError('verify job aborted during deps copy');
     if (outcome === 'timeout') throw new Error(`deps copy timed out (${path.basename(src)})`);
   }
-  await fs.cp(src, dest, {
-    recursive: true,
-    dereference: true,
-    force: false,
-    errorOnExist: false,
-    ...(opts?.signal ? { signal: opts.signal } : {}),
-  });
+  const remainingMs = deadline - Date.now();
+  if (remainingMs <= 0) {
+    await fs.rm(dest, { recursive: true, force: true }).catch(() => undefined);
+    throw new Error(`deps copy timed out (${path.basename(src)})`);
+  }
+  // fs.cp takes no AbortSignal (the option is silently ignored), so the
+  // fallback cannot be interrupted mid-copy; racing it would leave a
+  // background copy writing into dest after we remove it. Instead the
+  // deadline/abort outcome is enforced on completion: an overrun copy
+  // is removed and reported as timeout/aborted, never accepted as ok.
+  try {
+    await fs.cp(src, dest, {
+      recursive: true,
+      dereference: true,
+      force: false,
+      errorOnExist: false,
+    });
+  } catch (err) {
+    await fs.rm(dest, { recursive: true, force: true }).catch(() => undefined);
+    if (opts?.signal?.aborted) throw new VerifyAbortedError('verify job aborted during deps copy');
+    if (Date.now() >= deadline) throw new Error(`deps copy timed out (${path.basename(src)})`);
+    throw err;
+  }
+  if (opts?.signal?.aborted || Date.now() >= deadline) {
+    await fs.rm(dest, { recursive: true, force: true }).catch(() => undefined);
+    if (opts?.signal?.aborted) throw new VerifyAbortedError('verify job aborted during deps copy');
+    throw new Error(`deps copy timed out (${path.basename(src)})`);
+  }
 }
 
 /** Test hook: copyPackage timeout/abort discipline without a full job. */
