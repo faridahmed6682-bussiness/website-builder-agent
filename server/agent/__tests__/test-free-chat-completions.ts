@@ -1649,6 +1649,395 @@ await check('core stream scrub F2c: reasoning summary channels, logprobs/audio-d
   fp.resetFreeProvidersForTests();
 });
 
+// --- core: SSE scrub F2d shape-unified channels -------------------------------------
+await check('core stream scrub F2d: audio part flush, summary shape unification, legacy/delta/message logprobs', async () => {
+  const laneKey = 'plainlanevalue123456';
+  const env = { ...KILL_KEYLESS, ZAI_API_KEY: laneKey };
+  const streamText = async (sse: string): Promise<string> => {
+    fp.resetFreeProvidersForTests();
+    const fetchFn = (async () => new Response(sse, {
+      status: 200, headers: { 'Content-Type': 'text/event-stream' },
+    })) as typeof fetch;
+    const out = await fp.freeProviderChatCompletion(
+      { messages: MESSAGES, stream: true }, { env, fetchFn },
+    );
+    assert.equal(out.kind, 'stream');
+    if (out.kind !== 'stream') return '';
+    const text = await out.response.text();
+    out.settle('success');
+    return text;
+  };
+  type Rec = Record<string, unknown>;
+  const ev = (choice: Rec): string => (
+    `data: ${JSON.stringify({ choices: [{ index: 0, finish_reason: null, ...choice }] })}\n\n`
+  );
+  const events = (text: string): Rec[] => text
+    .split('\n')
+    .filter((line) => line.startsWith('data: ') && !line.includes('[DONE]'))
+    .map((line) => JSON.parse(line.slice('data: '.length)) as Rec);
+  const choiceOf = (event: Rec): Rec => (
+    (event.choices as Rec[] | undefined)?.[0] ?? {}
+  );
+  const deltaOf = (event: Rec): Rec => (
+    (choiceOf(event).delta as Rec | undefined) ?? {}
+  );
+  const summaryText = (value: unknown): string => {
+    if (typeof value === 'string') return value;
+    if (!Array.isArray(value)) return '';
+    return value.map((entry) => (
+      typeof entry === 'string'
+        ? entry
+        : typeof (entry as Rec)?.text === 'string' ? (entry as Rec).text as string : ''
+    )).join('');
+  };
+  const collectDetailSummary = (text: string, index = 0): string => events(text)
+    .map((event) => ((deltaOf(event).reasoning_details as Rec[] | undefined) ?? [])
+      .filter((d) => (d.index ?? 0) === index)
+      .map((d) => summaryText(d.summary)).join(''))
+    .join('');
+  const collectObjectSummary = (text: string): string => events(text)
+    .map((event) => {
+      const delta = deltaOf(event);
+      const reasoning = delta.reasoning as Rec | undefined;
+      return summaryText(reasoning?.summary) + summaryText(delta.reasoning_summary);
+    })
+    .join('');
+  const collectAudioData = (text: string): string => events(text)
+    .map((event) => {
+      const delta = deltaOf(event);
+      let out = typeof (delta.audio as Rec | undefined)?.data === 'string'
+        ? (delta.audio as Rec).data as string : '';
+      if (Array.isArray(delta.content)) {
+        for (const part of delta.content as Rec[]) {
+          const nested = (part.audio ?? part.output_audio) as Rec | undefined;
+          if (typeof nested?.data === 'string') out += nested.data;
+          else if (typeof part.data === 'string') out += part.data;
+        }
+      }
+      return out;
+    })
+    .join('');
+  const isRecordLike = (value: unknown): value is Rec => (
+    typeof value === 'object' && value !== null && !Array.isArray(value)
+  );
+  const collectLogprobs = (text: string): string => events(text)
+    .map((event) => {
+      const choice = choiceOf(event);
+      let out = '';
+      for (const holder of [choice, deltaOf(event), choice.message as Rec | undefined]) {
+        const logprobs = holder?.logprobs;
+        const lists = Array.isArray(logprobs)
+          ? [logprobs]
+          : isRecordLike(logprobs)
+            ? [logprobs.content, logprobs.refusal, logprobs.tokens]
+            : [];
+        for (const list of lists) {
+          if (!Array.isArray(list)) continue;
+          for (const entry of list) {
+            if (typeof entry === 'string') out += entry;
+            else if (typeof (entry as Rec)?.token === 'string') {
+              out += (entry as Rec).token as string;
+            }
+          }
+        }
+      }
+      return out;
+    })
+    .join('');
+  const partDataEvent = (data: string, finish: string | null = null): string => ev({
+    delta: { content: [{ type: 'audio', audio: { data } }] },
+    finish_reason: finish,
+  });
+  const detailSummaryEvent = (summary: unknown, finish: string | null = null): string => ev({
+    delta: { reasoning_details: [{ type: 'reasoning.summary', summary, index: 0 }] },
+    finish_reason: finish,
+  });
+
+  // (1) Audio-data flush is variant-aware: a content-part fragment
+  // flushes back as a content part, never into delta.audio.
+  let text = await streamText(`${partDataEvent('hello p')}data: [DONE]\n\n`);
+  assert.equal(collectAudioData(text), 'hello p',
+    'held innocent part audio data flushes intact');
+  {
+    const flushDelta = deltaOf(events(text).at(-1) ?? {});
+    assert.equal(flushDelta.audio, undefined, 'part flush does not invent delta.audio');
+    const parts = flushDelta.content as Rec[];
+    assert.equal((parts[0]?.audio as Rec)?.data, 'p',
+      'part flush reconstructs the audio content part');
+  }
+  text = await streamText(
+    ev({ delta: { content: [{ type: 'output_audio', output_audio: { data: 'hello p' } }] } })
+    + 'data: [DONE]\n\n',
+  );
+  {
+    const flushDelta = deltaOf(events(text).at(-1) ?? {});
+    const parts = flushDelta.content as Rec[];
+    assert.equal(parts[0]?.type, 'output_audio', 'output_audio part shape preserved');
+    assert.equal((parts[0]?.output_audio as Rec)?.data, 'p');
+  }
+  // Part and holder audio are one channel across spellings.
+  text = await streamText(
+    partDataEvent('plainlane')
+    + ev({ delta: { audio: { data: 'value123456' } }, finish_reason: 'stop' })
+    + 'data: [DONE]\n\n',
+  );
+  assert.ok(!collectAudioData(text).includes(laneKey),
+    'key split part->delta audio data redacted');
+  assert.ok(collectAudioData(text).includes('[key-redacted]'), collectAudioData(text));
+  text = await streamText(
+    ev({ delta: { audio: { data: 'plainlane' } } })
+    + partDataEvent('Xyz', 'stop') + 'data: [DONE]\n\n',
+  );
+  assert.equal(collectAudioData(text), 'plainlaneXyz',
+    'innocent delta->part audio data preserved');
+  // Finishing content (string or parts) is not destroyed by a
+  // held part flush landing in the same event.
+  text = await streamText(
+    partDataEvent('hello p')
+    + ev({ delta: { content: 'done' }, finish_reason: 'stop' }) + 'data: [DONE]\n\n',
+  );
+  {
+    const parts = deltaOf(events(text).at(-1) ?? {}).content as Rec[];
+    assert.equal(parts[0]?.text, 'done', 'finishing string content preserved as a part');
+    assert.equal((parts[1]?.audio as Rec)?.data, 'p', 'held part data appended after it');
+  }
+  text = await streamText(
+    partDataEvent('hello p')
+    + ev({
+      delta: { content: [{ type: 'text', text: 'done' }] }, finish_reason: 'stop',
+    }) + 'data: [DONE]\n\n',
+  );
+  {
+    const parts = deltaOf(events(text).at(-1) ?? {}).content as Rec[];
+    assert.equal(parts[0]?.text, 'done', 'finishing content part preserved');
+    assert.equal((parts[1]?.audio as Rec)?.data, 'p');
+  }
+
+  // (2) Summary string/entry shapes unify per detail index.
+  text = await streamText(
+    detailSummaryEvent('think plainlane')
+    + detailSummaryEvent([{ type: 'summary_text', text: 'value123456 done' }], 'stop')
+    + 'data: [DONE]\n\n',
+  );
+  assert.ok(!collectDetailSummary(text).includes(laneKey),
+    'key split summary string->entry redacted');
+  assert.ok(collectDetailSummary(text).includes('[key-redacted] done'),
+    collectDetailSummary(text));
+  text = await streamText(
+    detailSummaryEvent([{ type: 'summary_text', text: 'plainlane' }])
+    + detailSummaryEvent('Xyz', 'stop') + 'data: [DONE]\n\n',
+  );
+  assert.equal(collectDetailSummary(text), 'plainlaneXyz',
+    'innocent summary entry->string preserved');
+  // Bare-string entry flush keeps the bare shape.
+  text = await streamText(`${detailSummaryEvent(['hello p'])}data: [DONE]\n\n`);
+  {
+    const details = deltaOf(events(text).at(-1) ?? {}).reasoning_details as Rec[];
+    assert.deepEqual(details[0]?.summary, ['p'], 'bare summary entry flushes bare');
+  }
+  // Non-destructive: held entry 1 landing on a finishing string
+  // summary converts it to entries, existing string preserved.
+  text = await streamText(
+    detailSummaryEvent([
+      { type: 'summary_text', text: 'first' },
+      { type: 'summary_text', text: 'hello p' },
+    ])
+    + detailSummaryEvent('innocent', 'stop') + 'data: [DONE]\n\n',
+  );
+  {
+    const details = deltaOf(events(text).at(-1) ?? {}).reasoning_details as Rec[];
+    const summary = details[0]?.summary as Rec[];
+    assert.equal(summary[0]?.text, 'innocent', 'finishing string summary not destroyed');
+    assert.equal(summary[1]?.text, 'p', 'held entry 1 reconstructed at its index');
+  }
+  // Held string landing on finishing entries merges into entry 0,
+  // entries shape and text preserved.
+  text = await streamText(
+    detailSummaryEvent('hello p')
+    + detailSummaryEvent([{ type: 'summary_text', text: 'innocent' }], 'stop')
+    + 'data: [DONE]\n\n',
+  );
+  assert.equal(collectDetailSummary(text), 'hello pinnocent');
+  {
+    const details = deltaOf(events(text).at(-1) ?? {}).reasoning_details as Rec[];
+    assert.ok(Array.isArray(details[0]?.summary), 'finishing entries shape preserved');
+  }
+  // Entry indexes stay isolated: halves on entry 0 / entry 1 are
+  // neither combined nor lost.
+  text = await streamText(
+    detailSummaryEvent([{ type: 'summary_text', text: 'plainlane' }])
+    + detailSummaryEvent([
+      { type: 'summary_text', text: '' },
+      { type: 'summary_text', text: 'value123456' },
+    ], 'stop') + 'data: [DONE]\n\n',
+  );
+  {
+    const details = deltaOf(events(text).at(-1) ?? {}).reasoning_details as Rec[];
+    const summary = details[0]?.summary as Rec[];
+    assert.equal(summary[0]?.text, 'plainlane', 'summary entry 0 preserved');
+    assert.equal(summary[1]?.text, 'value123456', 'summary entry 1 preserved');
+  }
+
+  // (2b) reasoningObjectSummary unifies across spellings too.
+  text = await streamText(
+    ev({ delta: { reasoning: { summary: 'plainlane' } } })
+    + ev({ delta: { reasoning_summary: 'value123456' }, finish_reason: 'stop' })
+    + 'data: [DONE]\n\n',
+  );
+  assert.ok(!collectObjectSummary(text).includes(laneKey),
+    'key split reasoning.summary->reasoning_summary redacted');
+  assert.ok(collectObjectSummary(text).includes('[key-redacted]'),
+    collectObjectSummary(text));
+  text = await streamText(
+    ev({ delta: { reasoning_summary: [{ type: 'summary_text', text: 'plainlane' }] } })
+    + ev({ delta: { reasoning: { summary: 'Xyz' } }, finish_reason: 'stop' })
+    + 'data: [DONE]\n\n',
+  );
+  assert.equal(collectObjectSummary(text), 'plainlaneXyz',
+    'innocent flat entry->reasoning string preserved');
+  // Flat bare-entry flush keeps spelling and bare shape.
+  text = await streamText(
+    `${ev({ delta: { reasoning_summary: ['hello p'] } })}data: [DONE]\n\n`,
+  );
+  {
+    const flushDelta = deltaOf(events(text).at(-1) ?? {});
+    assert.deepEqual(flushDelta.reasoning_summary, ['p'],
+      'flat bare summary flushes in flat bare shape');
+    assert.equal(flushDelta.reasoning, undefined,
+      'flat flush does not invent reasoning object');
+  }
+  // Non-destructive across spellings: held flat entry 1 leaves a
+  // finishing reasoning.summary string untouched.
+  text = await streamText(
+    ev({
+      delta: {
+        reasoning_summary: [
+          { type: 'summary_text', text: 'first' },
+          { type: 'summary_text', text: 'hello p' },
+        ],
+      },
+    })
+    + ev({ delta: { reasoning: { summary: 'innocent' } }, finish_reason: 'stop' })
+    + 'data: [DONE]\n\n',
+  );
+  {
+    const flushDelta = deltaOf(events(text).at(-1) ?? {});
+    assert.equal((flushDelta.reasoning as Rec)?.summary, 'innocent',
+      'other-spelling summary not destroyed');
+    const flat = flushDelta.reasoning_summary as Rec[];
+    assert.equal(flat[1]?.text, 'p', 'held flat entry 1 reconstructed');
+  }
+  // A finishing reasoning string is preserved (moved to
+  // reasoning_content) when a held summary needs the object.
+  text = await streamText(
+    ev({
+      delta: {
+        reasoning: {
+          summary: [
+            { type: 'summary_text', text: 'first' },
+            { type: 'summary_text', text: 'hello p' },
+          ],
+        },
+      },
+    })
+    + ev({ delta: { reasoning: 'think aloud' }, finish_reason: 'stop' })
+    + 'data: [DONE]\n\n',
+  );
+  {
+    const flushDelta = deltaOf(events(text).at(-1) ?? {});
+    assert.equal(flushDelta.reasoning_content, 'think aloud',
+      'finishing reasoning string preserved');
+    const summary = (flushDelta.reasoning as Rec)?.summary as Rec[];
+    assert.equal(summary[1]?.text, 'p', 'held summary entry reconstructed');
+  }
+
+  // (3) Legacy logprobs.tokens[] and delta/message logprobs held.
+  text = await streamText(
+    ev({ delta: {}, logprobs: { tokens: ['plainlane'], token_logprobs: [-0.1] } })
+    + ev({
+      delta: {}, logprobs: { tokens: ['value123456'] }, finish_reason: 'stop',
+    }) + 'data: [DONE]\n\n',
+  );
+  assert.ok(!collectLogprobs(text).includes(laneKey),
+    'key split legacy logprobs.tokens redacted');
+  assert.ok(collectLogprobs(text).includes('[key-redacted]'), collectLogprobs(text));
+  text = await streamText(
+    `${ev({ delta: {}, logprobs: { tokens: ['hello p'] } })}data: [DONE]\n\n`,
+  );
+  assert.equal(collectLogprobs(text), 'hello p',
+    'held innocent legacy token flushes intact');
+  assert.deepEqual(
+    (choiceOf(events(text).at(-1) ?? {}).logprobs as Rec)?.tokens, ['p'],
+    'legacy flush reconstructs tokens[] bare strings',
+  );
+  // Legacy and modern spellings are one content channel.
+  text = await streamText(
+    ev({ delta: {}, logprobs: { tokens: ['plainlane'] } })
+    + ev({
+      delta: {},
+      logprobs: { content: [{ token: 'value123456', logprob: -0.1, bytes: null }] },
+      finish_reason: 'stop',
+    }) + 'data: [DONE]\n\n',
+  );
+  assert.ok(!collectLogprobs(text).includes(laneKey),
+    'key split legacy tokens->modern content redacted');
+  // Delta-nested logprobs.
+  text = await streamText(
+    ev({ delta: { logprobs: { content: [{ token: 'plainlane', logprob: -0.1 }] } } })
+    + ev({
+      delta: { logprobs: { content: [{ token: 'value123456', logprob: -0.1 }] } },
+      finish_reason: 'stop',
+    }) + 'data: [DONE]\n\n',
+  );
+  assert.ok(!collectLogprobs(text).includes(laneKey),
+    'key split delta.logprobs redacted');
+  text = await streamText(
+    `${ev({ delta: { logprobs: { content: [{ token: 'hello p' }] } } })}data: [DONE]\n\n`,
+  );
+  {
+    const flushChoice = choiceOf(events(text).at(-1) ?? {});
+    assert.equal(flushChoice.logprobs, undefined,
+      'delta logprobs flush does not move to choice');
+    const content = (deltaOf(events(text).at(-1) ?? {}).logprobs as Rec)?.content as Rec[];
+    assert.equal(content[0]?.token, 'p', 'delta logprobs flush reconstructs in delta');
+  }
+  // Message-nested logprobs, legacy spelling.
+  text = await streamText(
+    ev({ message: { logprobs: { tokens: ['plainlane'] } } })
+    + ev({
+      message: { logprobs: { tokens: ['value123456'] } }, finish_reason: 'stop',
+    }) + 'data: [DONE]\n\n',
+  );
+  assert.ok(!collectLogprobs(text).includes(laneKey),
+    'key split message.logprobs.tokens redacted');
+  text = await streamText(
+    `${ev({ message: { logprobs: { tokens: ['hello p'] } } })}data: [DONE]\n\n`,
+  );
+  {
+    const flushChoice = choiceOf(events(text).at(-1) ?? {});
+    assert.deepEqual(
+      ((flushChoice.message as Rec)?.logprobs as Rec)?.tokens, ['p'],
+      'message logprobs flush reconstructs in message',
+    );
+  }
+  // Content and refusal logprobs stay isolated channels.
+  text = await streamText(
+    ev({ delta: { logprobs: { content: [{ token: 'plainlane' }] } } })
+    + ev({
+      delta: { logprobs: { refusal: [{ token: 'value123456' }] } },
+      finish_reason: 'stop',
+    }) + 'data: [DONE]\n\n',
+  );
+  {
+    const logprobs = deltaOf(events(text).at(-1) ?? {}).logprobs as Rec;
+    assert.equal((logprobs.content as Rec[])[0]?.token, 'plainlane',
+      'content logprob preserved beside refusal');
+    assert.equal((logprobs.refusal as Rec[])[0]?.token, 'value123456',
+      'refusal logprob preserved beside content');
+  }
+  fp.resetFreeProvidersForTests();
+});
+
 // --- body-limit seam ----------------------------------------------------------------
 await check('body seam: byte caps fit scoped parser; >2MB validator-legal body parses', async () => {
   assert.ok(
