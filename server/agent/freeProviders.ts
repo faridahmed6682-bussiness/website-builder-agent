@@ -1776,10 +1776,14 @@ export async function freeProviderChatOnce(opts: {
 // ---------------------------------------------------------------------------
 //
 // The app-facing twin of freeProviderChatOnce: full messages/tools
-// forwarding instead of one casual prompt. Lane order is registry
-// priority (configuredFreeProviders); model 'free:auto' walks that
-// order, 'free:<laneId>' tries that lane first and then the same
-// fallback order. Kill switches (FREE_TIER_ENABLED / per-lane),
+// forwarding instead of one casual prompt. Lane order: tool calls
+// walk coding priority, plain chat walks chatPriority (clean lanes
+// first, train/caution lanes last — casual-walker parity); model
+// 'free:auto' walks that order, 'free:<laneId>' tries a clean lane
+// first, but a preferred train/caution lane is NEVER steered ahead
+// of clean lanes without consent — it only leads the train/caution
+// tail after every clean lane. Owner/admin (privileged) callers
+// walk clean lanes only. Kill switches (FREE_TIER_ENABLED / per-lane),
 // circuit breakers, pacing and lane concurrency all reuse the
 // machinery above — a parked/full/killed lane is skipped, never
 // waited on, and there is no owner/env-pool fallback: lane keys
@@ -1802,6 +1806,9 @@ export interface FreeChatCompletionInput {
   topP?: number;
   reasoningEffort?: string;
   streamOptions?: { include_usage?: boolean };
+  /** Owner/admin caller: clean lanes only — train/caution lanes
+   * are excluded from the walk entirely, preferred or not. */
+  privileged?: boolean;
 }
 
 type FreeChatStreamOutcome = 'success' | 'failure' | 'cancelled';
@@ -1814,6 +1821,10 @@ export type FreeChatCompletionResult =
     providerLabel: string;
     model: string;
     usageTokens?: number;
+    /** Served lane may train on prompts (route discloses it). */
+    trainOnPrompts: boolean;
+    /** Served lane is a redistribution/data-sharing caution lane. */
+    cautionLane: boolean;
   }
   | {
     kind: 'stream';
@@ -1821,6 +1832,8 @@ export type FreeChatCompletionResult =
     providerId: string;
     providerLabel: string;
     model: string;
+    trainOnPrompts: boolean;
+    cautionLane: boolean;
     /** Exactly-once settle: releases the lane slot and notes the
      * breaker outcome. The route MUST call it on every path. */
     settle: (outcome: FreeChatStreamOutcome) => void;
@@ -1854,19 +1867,95 @@ function freeChatPreferredLaneId(requestedModel: string | undefined): string | n
   );
 }
 
-/** Lane walk order for a completion: registry priority, preferred
- * lane first, morph fenced out. Breaker/pacing state is checked
- * per attempt in the walker (it moves while walking). */
+/** Train-on-prompts or redistribution/data-sharing caution lane
+ * (kilo/tokenharbor/xkiro/agnes/nara today): labelled, fenced
+ * behind clean lanes, and never served to privileged callers. */
+function isFreeTrainOrCautionLane(p: FreeProvider): boolean {
+  return p.terms.trainOnPrompts === true || p.cautionLabel === true;
+}
+
+/** Lane walk order for a completion. Tool calls sort by coding
+ * priority; plain chat sorts by chatPriority (chatPriority ??
+ * priority, casual-walker parity) so train/caution lanes stay
+ * behind clean + keyless lanes. A preferred CLEAN lane goes
+ * first; a preferred train/caution lane is not steered first
+ * without consent — every clean lane walks before it and it only
+ * leads the train/caution tail. Privileged (owner/admin) callers
+ * get clean lanes only. Morph is fenced out. Breaker/pacing
+ * state is checked per attempt in the walker. */
 export function freeChatCompletionLaneOrder(
   requestedModel: string | undefined,
   env: EnvLike = process.env,
   nowMs: number = Date.now(),
+  opts: { withTools?: boolean; privileged?: boolean } = {},
 ): FreeProvider[] {
   const preferred = freeChatPreferredLaneId(requestedModel);
-  const lanes = configuredFreeProviders(env, nowMs).filter((p) => p.id !== 'morph');
+  const rank = (p: FreeProvider): number => (opts.withTools
+    ? p.priority
+    : (p.chatPriority ?? p.priority));
+  const lanes = configuredFreeProviders(env, nowMs)
+    .filter((p) => p.id !== 'morph')
+    .filter((p) => !opts.privileged || !isFreeTrainOrCautionLane(p))
+    .sort((a, b) => rank(a) - rank(b) || a.priority - b.priority
+      || a.id.localeCompare(b.id));
   if (!preferred) return lanes;
   const head = lanes.filter((p) => p.id === preferred);
-  return [...head, ...lanes.filter((p) => p.id !== preferred)];
+  if (head.length === 0) return lanes; // preferred lane unconfigured/excluded
+  if (!isFreeTrainOrCautionLane(head[0] as FreeProvider)) {
+    return [...head, ...lanes.filter((p) => p.id !== preferred)];
+  }
+  const clean = lanes.filter((p) => !isFreeTrainOrCautionLane(p));
+  const tail = lanes.filter(
+    (p) => isFreeTrainOrCautionLane(p) && p.id !== preferred,
+  );
+  return [...clean, ...head, ...tail];
+}
+
+export interface FreeChatModelEntry {
+  id: string;
+  object: 'model';
+  created: number;
+  owned_by: string;
+  label: string;
+  trainOnPrompts: boolean;
+  cautionLane: boolean;
+}
+
+/** Secret-free model list for GET /api/free/models: 'free:auto'
+ * plus one 'free:<laneId>' per configured lane (morph fenced
+ * out, matching the completion walk; privileged callers see
+ * clean lanes only). Lane keys/env names never appear. */
+export function listFreeChatModels(
+  env: EnvLike = process.env,
+  nowMs: number = Date.now(),
+  opts: { privileged?: boolean } = {},
+): FreeChatModelEntry[] {
+  const created = Math.floor(nowMs / 1000);
+  const lanes = configuredFreeProviders(env, nowMs)
+    .filter((p) => p.id !== 'morph')
+    .filter((p) => !opts.privileged || !isFreeTrainOrCautionLane(p))
+    .sort((a, b) => (a.chatPriority ?? a.priority) - (b.chatPriority ?? b.priority)
+      || a.priority - b.priority || a.id.localeCompare(b.id));
+  return [
+    {
+      id: 'free:auto', object: 'model', created, owned_by: 'free-lanes',
+      label: 'Free lanes (auto)',
+      // Honest flags: a visitor auto walk can reach a train/caution
+      // lane after clean lanes; privileged lists are clean-only, so
+      // both flags compute false there.
+      trainOnPrompts: lanes.some((p) => p.terms.trainOnPrompts === true),
+      cautionLane: lanes.some((p) => p.cautionLabel === true),
+    },
+    ...lanes.map((p): FreeChatModelEntry => ({
+      id: `free:${p.id}`,
+      object: 'model',
+      created,
+      owned_by: 'free-lanes',
+      label: p.label,
+      trainOnPrompts: p.terms.trainOnPrompts === true,
+      cautionLane: p.cautionLabel === true,
+    })),
+  ];
 }
 
 const FREE_CHAT_MAX_ATTEMPTS = 64;
@@ -1879,20 +1968,90 @@ function freeChatModelRank(m: FreeModel, withTools: boolean): number {
   return m.task === 'cheap' ? 0 : m.task === 'chat' ? 1 : m.task === 'coding' ? 2 : 3;
 }
 
+/** Exact lane-key literal scrub (raw + JSON-escaped spellings) —
+ * the same literal pass for JSON bodies and SSE lines, so a key
+ * echoed bare (not key-shaped, no Bearer prefix) still never
+ * leaves. Callers pass '' for keyless lanes: their placeholder
+ * credential ('keyless') is not a secret and scrubbing it would
+ * mangle legitimate content. */
+function scrubLaneKeyLiteral(text: string, laneKey: string): string {
+  if (!laneKey || laneKey.length < 4) return text;
+  let out = text;
+  if (out.includes(laneKey)) out = out.split(laneKey).join('[key-redacted]');
+  const escaped = JSON.stringify(laneKey).slice(1, -1);
+  if (escaped !== laneKey && out.includes(escaped)) {
+    out = out.split(escaped).join('[key-redacted]');
+  }
+  return out;
+}
+
+function laneKeyToScrub(p: FreeProvider, env: EnvLike): string {
+  return p.envKeyName ? laneApiKey(p, env) : '';
+}
+
 /** Scrub a parsed upstream body before it leaves the server: the
- * exact lane key first (raw + JSON-escaped spellings), then the
- * shared deep key-material scrubber. */
+ * exact lane key first, then the shared deep scrubber. */
 function scrubFreeChatBody(body: Record<string, unknown>, laneKey: string): Record<string, unknown> {
   let parsed: unknown = body;
   if (laneKey && laneKey.length >= 4) {
-    let text = JSON.stringify(body);
-    const escaped = JSON.stringify(laneKey).slice(1, -1);
-    if (text.includes(laneKey)) text = text.split(laneKey).join('[key-redacted]');
-    if (escaped !== laneKey && text.includes(escaped)) text = text.split(escaped).join('[key-redacted]');
+    const text = scrubLaneKeyLiteral(JSON.stringify(body), laneKey);
     try { parsed = JSON.parse(text) as unknown; } catch { parsed = body; }
   }
   const scrubbed = scrubDeep(parsed, 0, { nodes: 200_000 });
   return isRecord(scrubbed) ? scrubbed : {};
+}
+
+const FREE_CHAT_SSE_LINE_CAP = 1024 * 1024;
+
+/** Line-buffered SSE scrub transform: the exact lane key is
+ * removed from every complete line (a key split across upstream
+ * chunks is caught whole once its line completes), matching the
+ * JSON literal scrub. The route relay adds the generic
+ * key-material scrub as a second layer. An over-cap line errors
+ * the stream instead of buffering unboundedly. */
+function scrubFreeChatSseStream(
+  source: ReadableStream<Uint8Array>,
+  laneKey: string,
+): ReadableStream<Uint8Array> {
+  if (!laneKey || laneKey.length < 4) return source;
+  const reader = source.getReader();
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  let pending = '';
+  let sourceDone = false;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      for (;;) {
+        const newline = pending.indexOf('\n');
+        if (newline !== -1) {
+          const line = pending.slice(0, newline);
+          pending = pending.slice(newline + 1);
+          controller.enqueue(encoder.encode(`${scrubLaneKeyLiteral(line, laneKey)}\n`));
+          return;
+        }
+        if (pending.length > FREE_CHAT_SSE_LINE_CAP) {
+          await reader.cancel().catch(() => {});
+          controller.error(new Error('upstream SSE line too large'));
+          return;
+        }
+        if (sourceDone) {
+          pending += decoder.decode();
+          if (pending) {
+            controller.enqueue(encoder.encode(scrubLaneKeyLiteral(pending, laneKey)));
+            pending = '';
+          }
+          controller.close();
+          return;
+        }
+        const next = await reader.read();
+        if (next.done) sourceDone = true;
+        else pending += decoder.decode(next.value, { stream: true });
+      }
+    },
+    async cancel(reason) {
+      await reader.cancel(reason).catch(() => {});
+    },
+  });
 }
 
 function freeChatChoice(body: unknown): Record<string, unknown> | null {
@@ -1939,7 +2098,10 @@ export async function freeProviderChatCompletion(
   );
   const deadlineMs = Date.now() + timeoutMs;
   // Throws 400 on an unregistered model shape before any lane work.
-  const lanes = freeChatCompletionLaneOrder(input.requestedModel, env, opts.nowMs ?? Date.now());
+  const lanes = freeChatCompletionLaneOrder(input.requestedModel, env, opts.nowMs ?? Date.now(), {
+    withTools,
+    privileged: input.privileged === true,
+  });
   const attemptStatuses: number[] = [];
   let attempts = 0;
   let lastRetryAfterSeconds: number | undefined;
@@ -2052,7 +2214,7 @@ export async function freeProviderChatCompletion(
                 break;
               }
               noteFreeProviderSuccess(p.id, attemptStartedAtMs, model.id);
-              const body = scrubFreeChatBody(data, laneApiKey(p, env));
+              const body = scrubFreeChatBody(data, laneKeyToScrub(p, env));
               const safeChoice = freeChatChoice(body) ?? choice;
               const message = isRecord(safeChoice.message) ? safeChoice.message : {};
               const chunk = {
@@ -2081,6 +2243,8 @@ export async function freeProviderChatCompletion(
                 providerId: p.id,
                 providerLabel: p.label,
                 model: model.id,
+                trainOnPrompts: p.terms.trainOnPrompts === true,
+                cautionLane: p.cautionLabel === true,
                 settle: () => { /* already settled; no slot held */ },
               };
             }
@@ -2163,13 +2327,18 @@ export async function freeProviderChatCompletion(
             let settled = false;
             return {
               kind: 'stream',
-              response: new Response(bodyStream, {
-                status: 200,
-                headers: { 'Content-Type': 'text/event-stream' },
-              }),
+              response: new Response(
+                scrubFreeChatSseStream(bodyStream, laneKeyToScrub(p, env)),
+                {
+                  status: 200,
+                  headers: { 'Content-Type': 'text/event-stream' },
+                },
+              ),
               providerId: p.id,
               providerLabel: p.label,
               model: model.id,
+              trainOnPrompts: p.terms.trainOnPrompts === true,
+              cautionLane: p.cautionLabel === true,
               settle: (outcome) => {
                 if (settled) return;
                 settled = true;
@@ -2214,7 +2383,7 @@ export async function freeProviderChatCompletion(
             break;
           }
           noteFreeProviderSuccess(p.id, attemptStartedAtMs, model.id);
-          const body = scrubFreeChatBody(data, laneApiKey(p, env));
+          const body = scrubFreeChatBody(data, laneKeyToScrub(p, env));
           if (typeof body.id !== 'string' || !body.id) body.id = `chatcmpl-free-${p.id}-${String(Date.now())}`;
           if (typeof body.object !== 'string' || !body.object) body.object = 'chat.completion';
           if (typeof body.created !== 'number') body.created = Math.floor(Date.now() / 1000);
@@ -2226,6 +2395,8 @@ export async function freeProviderChatCompletion(
             providerId: p.id,
             providerLabel: p.label,
             model: model.id,
+            trainOnPrompts: p.terms.trainOnPrompts === true,
+            cautionLane: p.cautionLabel === true,
             ...(usageTokens !== undefined ? { usageTokens } : {}),
           };
         }

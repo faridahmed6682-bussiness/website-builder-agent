@@ -1,5 +1,6 @@
 // POST /api/free/chat/completions — OpenAI-compatible free-lane
-// completions for the app (2026-12-15).
+// completions for the app (2026-12-15), plus GET /api/free/models
+// (same auth; 'free:auto' + 'free:<laneId>' ids, no keys).
 //
 // Auth (either credential, owner allowed):
 // - x-nexus-pairing header (or the pairing cookie) naming a
@@ -12,8 +13,13 @@
 //   like ownKeyGateVerdict in server.ts.
 // No credential / bad credential => 401 OpenAI-shaped error.
 //
-// Admission: owner/admin bypass free-tier caps (owner priority is
-// still noted so free builds are not admitted beside them);
+// Admission: owner/admin bypass free-tier caps AND walk clean
+// lanes only (train/caution lanes excluded, preferred or not;
+// owner priority is still noted so free builds are not admitted
+// beside them). A served train lane is disclosed with
+// X-Free-Train-On-Prompts: true (caution: X-Free-Caution-Lane);
+// a preferred train/caution lane is never steered ahead of clean
+// lanes without consent (freeProviders lane order).
 // everyone else goes through admitFreeTurn (concurrency 1 +
 // owner priority, no turn limit) and holds the slot for the whole
 // completion, stream included. Lane kill switches / breakers /
@@ -26,8 +32,10 @@ import type { Express, Request, Response as ExpressResponse } from 'express';
 import {
   FreeChatCompletionError,
   freeProviderChatCompletion,
+  listFreeChatModels,
   type FreeChatCompletionInput,
   type FreeChatCompletionResult,
+  type FreeChatModelEntry,
 } from './freeProviders.ts';
 import { isPlainRecord as isRecord } from './guards.ts';
 import { scrubKeyMaterial } from './keyScrub.ts';
@@ -55,10 +63,23 @@ export interface FreeChatRouteDeps {
     input: FreeChatCompletionInput,
     opts: { signal?: AbortSignal },
   ) => Promise<FreeChatCompletionResult>;
+  listModels?: (privileged: boolean) => FreeChatModelEntry[];
 }
 
+/** Validator caps are BYTE caps (serialized JSON, UTF-8): the
+ * scoped express parser for this route (server.ts) must carry
+ * messages + tools + bounded overhead, so its limit is this
+ * constant — 1.8 MB + 512 KB + overhead < 3 MiB — instead of the
+ * 2 MB global parser, which rejected validator-legal bodies. */
+export const FREE_CHAT_MESSAGES_MAX_BYTES = 1_800_000;
+export const FREE_CHAT_TOOLS_MAX_BYTES = 512_000;
+export const FREE_CHAT_MAX_BODY_BYTES = 3 * 1024 * 1024;
+
 function serializedSize(v: unknown): number {
-  try { return JSON.stringify(v)?.length ?? 0; } catch { return Number.POSITIVE_INFINITY; }
+  try {
+    const text = JSON.stringify(v);
+    return text === undefined ? 0 : Buffer.byteLength(text, 'utf8');
+  } catch { return Number.POSITIVE_INFINITY; }
 }
 
 export type FreeChatValidation =
@@ -101,7 +122,7 @@ export function validateFreeChatRequest(body: unknown): FreeChatValidation {
       return bad('Message tool_call_id must be a short string.', 'messages');
     }
   }
-  if (serializedSize(body.messages) > 1_800_000) {
+  if (serializedSize(body.messages) > FREE_CHAT_MESSAGES_MAX_BYTES) {
     return bad('Messages payload too large.', 'messages', 413);
   }
   let tools: unknown[] | undefined;
@@ -128,7 +149,7 @@ export function validateFreeChatRequest(body: unknown): FreeChatValidation {
       }
       toolNames.add(fn.name);
     }
-    if (serializedSize(body.tools) > 512_000) return bad('Tools payload too large.', 'tools', 413);
+    if (serializedSize(body.tools) > FREE_CHAT_TOOLS_MAX_BYTES) return bad('Tools payload too large.', 'tools', 413);
     if (body.tools.length > 0) tools = body.tools;
   }
   let toolChoice: unknown;
@@ -339,47 +360,96 @@ async function relayFreeChatStream(
   }
 }
 
+interface FreeChatAuth {
+  pairingId: string | null;
+  pairingValid: boolean;
+  isOwner: boolean;
+  uid: string | null;
+  isAdmin: boolean;
+  privileged: boolean;
+}
+
 export function registerFreeChatRoute(app: Express, deps: FreeChatRouteDeps): void {
   const chatCompletion = deps.chatCompletion
     ?? ((input, opts) => freeProviderChatCompletion(input, opts));
-  app.post('/api/free/chat/completions', (req, res) => {
-    void (async () => {
-      res.setHeader('Cache-Control', 'no-store');
-      // --- auth -----------------------------------------------------
-      await deps.ensurePairingRegistryReady().catch(() => false);
-      const pairingId = deps.resolvePairingId(req);
-      const pairingValid = pairingId !== null
-        && deps.isPairingRegistered(pairingId)
-        && !deps.isPairingRevoked(pairingId);
-      const isOwner = pairingValid && deps.isOwnerPairing(pairingId);
-      let uid: string | null = null;
-      let isAdmin = false;
-      const authHeader = req.headers.authorization;
-      const bearer = typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
-        ? authHeader.slice('Bearer '.length).trim() : '';
-      if (bearer) {
-        try {
-          const profile = await deps.verifyFirebaseIdToken(bearer);
-          uid = profile.uid;
-          isAdmin = deps.roleForEmail(profile.email, profile.email_verified) === 'admin';
-        } catch {
-          // Invalid Bearer: no pairing-slot fallback (B01-L8). The
-          // recorded owner pairing is an independent credential
-          // and may continue past a stale token (server.ts parity).
-          if (!isOwner) {
-            sendError(res, 401, 'Invalid or expired Firebase token.', 'unauthorized', 'invalid_request_error');
-            return;
-          }
+  const listModels = deps.listModels
+    ?? ((privileged: boolean) => listFreeChatModels(
+      process.env, Date.now(), { privileged },
+    ));
+  /** Shared auth for completions + models: identical credential
+   * rules on both. Sends the 401 itself and returns null. */
+  const authenticate = async (
+    req: Request,
+    res: ExpressResponse,
+  ): Promise<FreeChatAuth | null> => {
+    await deps.ensurePairingRegistryReady().catch(() => false);
+    const pairingId = deps.resolvePairingId(req);
+    const pairingValid = pairingId !== null
+      && deps.isPairingRegistered(pairingId)
+      && !deps.isPairingRevoked(pairingId);
+    const isOwner = pairingValid && deps.isOwnerPairing(pairingId);
+    let uid: string | null = null;
+    let isAdmin = false;
+    const authHeader = req.headers.authorization;
+    const bearer = typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+      ? authHeader.slice('Bearer '.length).trim() : '';
+    if (bearer) {
+      try {
+        const profile = await deps.verifyFirebaseIdToken(bearer);
+        uid = profile.uid;
+        isAdmin = deps.roleForEmail(profile.email, profile.email_verified) === 'admin';
+      } catch {
+        // Invalid Bearer: no pairing-slot fallback (B01-L8). The
+        // recorded owner pairing is an independent credential
+        // and may continue past a stale token (server.ts parity).
+        if (!isOwner) {
+          sendError(res, 401, 'Invalid or expired Firebase token.', 'unauthorized', 'invalid_request_error');
+          return null;
         }
       }
-      if (!pairingValid && !uid) {
+    }
+    if (!pairingValid && !uid) {
+      sendError(
+        res, 401,
+        'Authentication required — present a registered x-nexus-pairing header or a Firebase ID token in the Authorization header.',
+        'unauthorized', 'invalid_request_error',
+      );
+      return null;
+    }
+    return {
+      pairingId, pairingValid, isOwner, uid, isAdmin,
+      privileged: isOwner || isAdmin,
+    };
+  };
+  app.get('/api/free/models', (req, res) => {
+    void (async () => {
+      res.setHeader('Cache-Control', 'no-store');
+      const auth = await authenticate(req, res);
+      if (!auth) return;
+      if (!deps.freeTierEnabled()) {
         sendError(
-          res, 401,
-          'Authentication required — present a registered x-nexus-pairing header or a Firebase ID token in the Authorization header.',
-          'unauthorized', 'invalid_request_error',
+          res, 503,
+          'Free service is currently switched off.',
+          'FREE_TIER_DISABLED', 'server_error', { retryAfterSeconds: 300 },
         );
         return;
       }
+      // Read-only list: no caps slot. Privileged callers see the
+      // clean lanes they can actually walk; train/caution flags
+      // let the app disclose before a visitor prefers one.
+      res.status(200).json({ object: 'list', data: listModels(auth.privileged) });
+    })().catch(() => {
+      try {
+        sendError(res, 500, 'Internal error.', 'internal_error', 'server_error');
+      } catch { /* socket already gone */ }
+    });
+  });
+  app.post('/api/free/chat/completions', (req, res) => {
+    void (async () => {
+      res.setHeader('Cache-Control', 'no-store');
+      const auth = await authenticate(req, res);
+      if (!auth) return;
+      const { pairingId, pairingValid, uid } = auth;
       // --- validation -------------------------------------------------
       const validation = validateFreeChatRequest(req.body ?? {});
       if (!validation.ok) {
@@ -388,7 +458,10 @@ export function registerFreeChatRoute(app: Express, deps: FreeChatRouteDeps): vo
         });
         return;
       }
-      const input = validation.input;
+      const input: FreeChatCompletionInput = {
+        ...validation.input,
+        privileged: auth.privileged,
+      };
       // --- admission --------------------------------------------------
       if (!deps.freeTierEnabled()) {
         sendError(
@@ -398,7 +471,7 @@ export function registerFreeChatRoute(app: Express, deps: FreeChatRouteDeps): vo
         );
         return;
       }
-      const privileged = isOwner || isAdmin;
+      const privileged = auth.privileged;
       let slotId: string | null = null;
       let ownerTracked = false;
       const identity: FreeTurnIdentity = {
@@ -443,6 +516,8 @@ export function registerFreeChatRoute(app: Express, deps: FreeChatRouteDeps): vo
         const result = await chatCompletion(input, { signal: abort.signal });
         res.setHeader('X-Free-Lane', result.providerId);
         res.setHeader('X-Free-Model', scrubKeyMaterial(result.model).slice(0, 200));
+        if (result.trainOnPrompts) res.setHeader('X-Free-Train-On-Prompts', 'true');
+        if (result.cautionLane) res.setHeader('X-Free-Caution-Lane', 'true');
         if (result.kind === 'json') {
           if (result.usageTokens !== undefined && !privileged) {
             try { deps.recordUsageTokens({ ...identity, tokens: result.usageTokens }); } catch { /* metrics only */ }

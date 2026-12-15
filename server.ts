@@ -99,7 +99,7 @@ import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion, flushPersist
 import { addRouterKey, addRouterKeysBulk, isRouterKeyDuplicate, invalidatePoolDuplicateCache, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo, hasAnyRouterKey, hasOwnRouterKey, type RouterProvider } from './server/router/keys.ts';
 import { classifyTask } from './server/agent/llmClient.ts';
 import { freeTierEnabled, shouldApplyFreeTierCaps, admitFreeTurn, releaseFreeSlot, ensureFreeTierCapsReady, noteFreeTierOwnerTurnStart, noteFreeTierOwnerTurnEnd, touchFreeTierOwnerTurn, touchFreeSlot, freeTierVisitorStatus, recordFreeTurnUsage, FREE_TIER_MESSAGES } from './server/agent/freeTierCaps.ts';
-import { registerFreeChatRoute } from './server/agent/freeChatRoute.ts';
+import { FREE_CHAT_MAX_BODY_BYTES, registerFreeChatRoute } from './server/agent/freeChatRoute.ts';
 import { freeProviderLaneStatus, validateFreeProviderRegistryAtBoot, isFreeTierConfigured } from './server/agent/freeProviders.ts';
 import { recordKeySuccess, recordKeyFailure, normalizeKeyGroup, isKeyUsable, reserveDailyUse, refundDailyUse, setProjectId, setKeyGroup, leaseKey, releaseKey } from './server/agent/keyState.ts';
 export { normalizeKeyGroup } from './server/agent/keyState.ts';
@@ -1470,6 +1470,13 @@ export async function startServer() {
   // parser that can actually carry it (the 2 MB global rejected
   // legitimate restores first).
   app.post('/api/projects/:id/restore-files', largeBodyGuard, express.json({ limit: '5mb' }));
+  // Free completions: the validator's byte caps (messages 1.8 MB +
+  // tools 512 KB + bounded overhead) exceed the 2 MB global parser,
+  // which rejected validator-legal bodies before the route ran.
+  // Scoped parser at the validator's own ceiling; no largeBodyGuard
+  // (a long SSE stream would hold its slot for minutes) — the
+  // apiGuard chat bucket above already bounds this route pre-parse.
+  app.post('/api/free/chat/completions', express.json({ limit: FREE_CHAT_MAX_BODY_BYTES }));
   // R2 MEMORY F5: the old global limit was 50 MB — one oversized
   // body allocated a 50 MB string plus a parsed object graph (~2–3×
   // the JSON size) transiently, ~100–150 MB against ~174 MB of
@@ -2034,9 +2041,10 @@ export async function startServer() {
   // route does identity work (token verify + identity read) per hit.
   const freeTierStatusThrottle = new SlidingWindowBuckets();
   // OpenAI-compatible free-lane completions for the app
-  // (POST /api/free/chat/completions): registered pairing header
-  // OR Firebase Bearer, owner allowed, registry-priority lane
-  // walk with native tools + SSE passthrough (freeChatRoute.ts).
+  // (POST /api/free/chat/completions + GET /api/free/models):
+  // registered pairing header OR Firebase Bearer, owner allowed
+  // (clean lanes only), chat/coding lane walk with native tools +
+  // SSE passthrough (freeChatRoute.ts).
   registerFreeChatRoute(app, {
     resolvePairingId,
     isPairingRegistered,

@@ -508,6 +508,9 @@ export function apiGuardFamily(url: string, method: string): ApiGuardFamily {
   // Free-lane completions spend server lane quota like a chat turn,
   // never the 300/min generalPost bucket.
   if (url === '/api/free/chat/completions' && method === 'POST') return 'chat';
+  // Model list verifies a Firebase token per hit — heavy bucket,
+  // never the 1200/min generalGet bucket.
+  if (url === '/api/free/models' && method === 'GET') return 'heavy';
   if (url === '/api/browser/live/start') return 'liveStart';
   if (url.startsWith('/api/browser/live/')) return 'live';
   if (url === '/api/tools/file-read') return 'fileRead';

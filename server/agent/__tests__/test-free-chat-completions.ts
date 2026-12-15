@@ -31,10 +31,18 @@ const caps = await import('../freeTierCaps.ts');
 const guards = await import('../auditPass1Guards.ts');
 
 let passed = 0;
+const failures: Array<{ name: string; error: unknown }> = [];
+/** Collect-all: every check runs even when an earlier one fails;
+ * the summary at the end fails the file if any check failed. */
 async function check(name: string, fn: () => void | Promise<void>): Promise<void> {
-  await fn();
-  passed += 1;
-  console.log(`ok - ${name}`);
+  try {
+    await fn();
+    passed += 1;
+    console.log(`ok - ${name}`);
+  } catch (error) {
+    failures.push({ name, error });
+    console.log(`FAIL - ${name}: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -95,10 +103,11 @@ await check('validation: allowlist, tools/tool_choice, aliases, rejects', () => 
     if (!verdict.ok) assert.equal(verdict.param, param);
   }
   assert.equal(guards.apiGuardFamily('/api/free/chat/completions', 'POST'), 'chat');
+  assert.equal(guards.apiGuardFamily('/api/free/models', 'GET'), 'heavy');
 });
 
 // --- lane order ---------------------------------------------------------------
-await check('lane order: registry priority, free:<lane> first, bad model 400', () => {
+await check('lane order: chat vs coding priority, clean preference first, train preference fenced, bad model 400', () => {
   fp.resetFreeProvidersForTests();
   const env = {
     ...KILL_KEYLESS,
@@ -115,10 +124,54 @@ await check('lane order: registry priority, free:<lane> first, bad model 400', (
     fp.freeChatCompletionLaneOrder(undefined, env).map((p) => p.id),
     ['zai', 'freeai', 'sambanova', 'agnes'],
   );
+  // Preferred train/caution lane is never steered ahead of clean
+  // lanes without consent: clean lanes walk first in both modes.
   assert.deepEqual(
     fp.freeChatCompletionLaneOrder('free:agnes', env).map((p) => p.id),
-    ['agnes', 'zai', 'freeai', 'sambanova'],
+    ['zai', 'freeai', 'sambanova', 'agnes'],
   );
+  assert.deepEqual(
+    fp.freeChatCompletionLaneOrder('free:agnes', env, Date.now(), { withTools: true })
+      .map((p) => p.id),
+    ['zai', 'freeai', 'sambanova', 'agnes'],
+  );
+  // Preferred CLEAN lane still goes first.
+  assert.deepEqual(
+    fp.freeChatCompletionLaneOrder('free:sambanova', env).map((p) => p.id),
+    ['sambanova', 'zai', 'freeai', 'agnes'],
+  );
+  // No-tools chat sorts by chatPriority (kilo 85 behind the keyless
+  // fallback lanes), tool calls by coding priority (kilo 63 first).
+  assert.deepEqual(
+    fp.freeChatCompletionLaneOrder('free:auto', {}).map((p) => p.id),
+    ['uncloseai', 'pollinations', 'kilo', 'aihorde'],
+  );
+  assert.deepEqual(
+    fp.freeChatCompletionLaneOrder('free:auto', {}, Date.now(), { withTools: true })
+      .map((p) => p.id),
+    ['kilo', 'uncloseai', 'pollinations', 'aihorde'],
+  );
+  assert.deepEqual(
+    fp.freeChatCompletionLaneOrder('free:kilo', {}).map((p) => p.id),
+    ['uncloseai', 'pollinations', 'aihorde', 'kilo'],
+    'preferred kilo leads only the train/caution tail',
+  );
+  // Privileged (owner/admin): clean lanes only, all five
+  // train/caution lanes excluded even when preferred.
+  const allEnv = {
+    ...env,
+    TOKENHARBOR_API_KEY: 'th-test-key',
+    XKIRO_API_KEY: 'xkiro-test-key',
+    NARA_API_KEY: 'nara-test-key',
+    FREE_PROVIDER_KILO_ENABLED: 'true',
+  };
+  const privilegedOrder = fp.freeChatCompletionLaneOrder(
+    'free:agnes', allEnv, Date.now(), { privileged: true },
+  ).map((p) => p.id);
+  assert.deepEqual(privilegedOrder, ['zai', 'freeai', 'sambanova']);
+  for (const banned of ['kilo', 'tokenharbor', 'xkiro', 'agnes', 'nara']) {
+    assert.ok(!privilegedOrder.includes(banned), `${banned} excluded for privileged`);
+  }
   for (const model of ['gpt-4o', 'free:unknownlane', 'free:', 'zai']) {
     assert.throws(
       () => fp.freeChatCompletionLaneOrder(model, env),
@@ -392,9 +445,11 @@ class FakeRes extends EventEmitter {
 
 interface RouteHarness {
   handler: (req: unknown, res: unknown) => void;
+  modelsHandler: (req: unknown, res: unknown) => void;
   calls: {
     completions: number;
     admissions: Array<Record<string, unknown>>;
+    inputs: Array<Record<string, unknown>>;
     releases: number;
     ownerStarts: number;
     ownerEnds: number;
@@ -402,13 +457,18 @@ interface RouteHarness {
 }
 function makeRoute(overrides: Partial<FreeChatRouteDeps> = {}): RouteHarness {
   const calls: RouteHarness['calls'] = {
-    completions: 0, admissions: [], releases: 0, ownerStarts: 0, ownerEnds: 0,
+    completions: 0, admissions: [], inputs: [], releases: 0, ownerStarts: 0, ownerEnds: 0,
   };
   let handler: RouteHarness['handler'] | null = null;
+  let modelsHandler: RouteHarness['modelsHandler'] | null = null;
   const app = {
     post: (pathArg: string, fn: RouteHarness['handler']) => {
       assert.equal(pathArg, '/api/free/chat/completions');
       handler = fn;
+    },
+    get: (pathArg: string, fn: RouteHarness['modelsHandler']) => {
+      assert.equal(pathArg, '/api/free/models');
+      modelsHandler = fn;
     },
   };
   const deps: FreeChatRouteDeps = {
@@ -437,19 +497,26 @@ function makeRoute(overrides: Partial<FreeChatRouteDeps> = {}): RouteHarness {
     noteOwnerTurnStart: () => { calls.ownerStarts += 1; },
     noteOwnerTurnEnd: () => { calls.ownerEnds += 1; },
     recordUsageTokens: () => {},
-    chatCompletion: async () => {
+    chatCompletion: async (input) => {
       calls.completions += 1;
+      calls.inputs.push({ ...input });
       return {
         kind: 'json' as const,
         body: { id: 'chatcmpl-1', choices: [{ message: { content: 'ok' } }] },
         providerId: 'zai', providerLabel: 'Z.ai GLM', model: 'glm-4.7-flash', usageTokens: 5,
+        trainOnPrompts: false, cautionLane: false,
       };
     },
     ...overrides,
   };
   route.registerFreeChatRoute(app as never, deps);
   assert.ok(handler);
-  return { handler: handler as RouteHarness['handler'], calls };
+  assert.ok(modelsHandler);
+  return {
+    handler: handler as RouteHarness['handler'],
+    modelsHandler: modelsHandler as RouteHarness['modelsHandler'],
+    calls,
+  };
 }
 async function callRoute(
   harness: RouteHarness,
@@ -535,6 +602,7 @@ await check('route: validation 400, busy admission 429, core error mapping, stre
         { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
       ),
       providerId: 'zai', providerLabel: 'Z.ai GLM', model: 'glm-4.7-flash',
+      trainOnPrompts: false, cautionLane: false,
       settle: (outcome: string) => { settled = outcome; },
     }),
   });
@@ -550,4 +618,294 @@ await check('route: validation 400, busy admission 429, core error mapping, stre
   assert.equal(streaming.calls.releases, 1, 'caps slot released after stream');
 });
 
-console.log(`\n${String(passed)} checks passed`);
+
+// --- core: train preference fencing + privileged clean-only ---------------------
+await check('core train fence: preferred agnes not first; train-only serves flagged; privileged never', async () => {
+  fp.resetFreeProvidersForTests();
+  const hosts: string[] = [];
+  const env = {
+    ...KILL_KEYLESS,
+    ZAI_API_KEY: 'zai-test-key',
+    AGNES_API_KEY: 'agnes-test-key',
+  };
+  const fetchFn = (async (url: string) => {
+    hosts.push(String(url));
+    return completion('served');
+  }) as typeof fetch;
+  const cleanFirst = await fp.freeProviderChatCompletion(
+    { requestedModel: 'free:agnes', messages: MESSAGES }, { env, fetchFn },
+  );
+  assert.equal(cleanFirst.providerId, 'zai', 'clean lane serves before preferred train lane');
+  assert.equal(cleanFirst.trainOnPrompts, false);
+  assert.equal(cleanFirst.cautionLane, false);
+  assert.ok(hosts[0]?.includes('api.z.ai'), hosts.join(','));
+
+  fp.resetFreeProvidersForTests();
+  const trainOnly = await fp.freeProviderChatCompletion(
+    { requestedModel: 'free:agnes', messages: MESSAGES },
+    { env: { ...KILL_KEYLESS, AGNES_API_KEY: 'agnes-test-key' }, fetchFn },
+  );
+  assert.equal(trainOnly.providerId, 'agnes');
+  assert.equal(trainOnly.trainOnPrompts, true, 'served train lane is flagged');
+  assert.equal(trainOnly.cautionLane, true);
+
+  fp.resetFreeProvidersForTests();
+  let privilegedCalls = 0;
+  const countingFetch = (async () => {
+    privilegedCalls += 1;
+    return completion('should not serve');
+  }) as typeof fetch;
+  await assert.rejects(
+    fp.freeProviderChatCompletion(
+      { requestedModel: 'free:agnes', messages: MESSAGES, privileged: true },
+      { env: { ...KILL_KEYLESS, AGNES_API_KEY: 'agnes-test-key' }, fetchFn: countingFetch },
+    ),
+    (err: unknown) => err instanceof fp.FreeChatCompletionError && err.status === 503,
+  );
+  assert.equal(privilegedCalls, 0, 'privileged caller never reaches a train/caution lane');
+  const privilegedClean = await fp.freeProviderChatCompletion(
+    { requestedModel: 'free:agnes', messages: MESSAGES, privileged: true },
+    { env, fetchFn },
+  );
+  assert.equal(privilegedClean.providerId, 'zai');
+  fp.resetFreeProvidersForTests();
+});
+
+// --- core: models list ------------------------------------------------------------
+await check('models list: free:<lane> ids, flags, privileged clean-only, no keys', () => {
+  const env = {
+    ...KILL_KEYLESS,
+    ZAI_API_KEY: 'zai-secret-value-1',
+    AGNES_API_KEY: 'agnes-secret-value-2',
+    TOKENHARBOR_API_KEY: 'th-secret-value-3',
+  };
+  const models = fp.listFreeChatModels(env, 1_700_000_000_000);
+  assert.deepEqual(
+    models.map((m) => m.id),
+    ['free:auto', 'free:zai', 'free:tokenharbor', 'free:agnes'],
+  );
+  assert.equal(models[0]?.object, 'model');
+  assert.equal(models[0]?.trainOnPrompts, true, 'auto flag honest when train lane reachable');
+  assert.equal(models.find((m) => m.id === 'free:agnes')?.trainOnPrompts, true);
+  assert.equal(models.find((m) => m.id === 'free:tokenharbor')?.cautionLane, true);
+  assert.equal(models.find((m) => m.id === 'free:zai')?.trainOnPrompts, false);
+  const text = JSON.stringify(models);
+  for (const secret of ['zai-secret-value-1', 'agnes-secret-value-2', 'th-secret-value-3', 'API_KEY']) {
+    assert.ok(!text.includes(secret), `models list must not contain ${secret}`);
+  }
+  assert.deepEqual(
+    fp.listFreeChatModels(env, 1_700_000_000_000, { privileged: true }).map((m) => m.id),
+    ['free:auto', 'free:zai'],
+  );
+  assert.deepEqual(
+    fp.listFreeChatModels({ ...env, FREE_TIER_ENABLED: 'off' }).map((m) => m.id),
+    ['free:auto'],
+  );
+});
+
+// --- core: SSE exact lane-key scrub ------------------------------------------------
+await check('core stream scrub: exact lane key removed even split across chunks; keyless text kept', async () => {
+  fp.resetFreeProvidersForTests();
+  const laneKey = 'plainlanevalue123456';
+  const splitStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const enc = new TextEncoder();
+      controller.enqueue(enc.encode(
+        'data: {"choices":[{"delta":{"content":"echo plainlane',
+      ));
+      controller.enqueue(enc.encode('value123456 end"}}]}\n\ndata: [DONE]\n\n'));
+      controller.close();
+    },
+  });
+  const fetchFn = (async () => new Response(splitStream, {
+    status: 200, headers: { 'Content-Type': 'text/event-stream' },
+  })) as typeof fetch;
+  const out = await fp.freeProviderChatCompletion(
+    { messages: MESSAGES, stream: true },
+    { env: { ...KILL_KEYLESS, ZAI_API_KEY: laneKey }, fetchFn },
+  );
+  assert.equal(out.kind, 'stream');
+  if (out.kind === 'stream') {
+    const text = await out.response.text();
+    assert.ok(!text.includes(laneKey), 'exact lane key never leaves in SSE');
+    assert.ok(text.includes('[key-redacted]'), text);
+    assert.ok(text.includes('[DONE]'), text);
+    out.settle('success');
+  }
+
+  fp.resetFreeProvidersForTests();
+  const keylessFetch = (async () => new Response(
+    'data: {"choices":[{"delta":{"content":"keyless reply"}}]}\n\ndata: [DONE]\n\n',
+    { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+  )) as typeof fetch;
+  const keylessOut = await fp.freeProviderChatCompletion(
+    { messages: MESSAGES, stream: true },
+    {
+      env: {
+        FREE_PROVIDER_KILO_ENABLED: 'false',
+        FREE_PROVIDER_UNCLOSEAI_ENABLED: 'false',
+        FREE_PROVIDER_AIHORDE_ENABLED: 'false',
+      },
+      fetchFn: keylessFetch,
+    },
+  );
+  assert.equal(keylessOut.providerId, 'pollinations');
+  if (keylessOut.kind === 'stream') {
+    const text = await keylessOut.response.text();
+    assert.ok(text.includes('keyless reply'), 'placeholder credential is not scrubbed from content');
+    keylessOut.settle('success');
+  }
+  fp.resetFreeProvidersForTests();
+});
+
+// --- route: models auth + privileged wiring + train header -------------------------
+await check('route models: same auth as completions; privileged clean-only; no keys', async () => {
+  const harness = makeRoute();
+  const callModels = async (headers: Record<string, string>): Promise<FakeRes> => {
+    const res = new FakeRes();
+    harness.modelsHandler({ headers, ip: '1.2.3.4' }, res);
+    await res.done;
+    return res;
+  };
+  let res = await callModels({});
+  assert.equal(res.statusCode, 401, 'unauth models must be 401');
+  res = await callModels({ 'x-nexus-pairing': 'c'.repeat(32) });
+  assert.equal(res.statusCode, 401, 'invented pairing refused on models');
+  res = await callModels({
+    'x-nexus-pairing': 'a'.repeat(32), authorization: 'Bearer stale-token',
+  });
+  assert.equal(res.statusCode, 401, 'invalid bearer: no pairing fallback on models');
+
+  res = await callModels({ 'x-nexus-pairing': 'a'.repeat(32) });
+  assert.equal(res.statusCode, 200);
+  const visitor = res.body as {
+    object: string;
+    data: Array<{ id: string; trainOnPrompts: boolean }>;
+  };
+  assert.equal(visitor.object, 'list');
+  assert.equal(visitor.data[0]?.id, 'free:auto');
+  assert.ok(visitor.data.some((m) => m.id === 'free:kilo' && m.trainOnPrompts),
+    'visitor list includes flagged train lane');
+  assert.ok(!JSON.stringify(visitor).includes('API_KEY'), 'no env names/keys in models list');
+  assert.equal(harness.calls.admissions.length, 0, 'models list takes no caps slot');
+
+  res = await callModels({ 'x-nexus-pairing': 'b'.repeat(32) });
+  assert.equal(res.statusCode, 200, 'owner models allowed');
+  const owner = res.body as { data: Array<{ id: string }> };
+  assert.ok(!owner.data.some((m) => m.id === 'free:kilo'),
+    'owner list is clean lanes only');
+  res = await callModels({ authorization: 'Bearer admin-token' });
+  const admin = res.body as { data: Array<{ id: string }> };
+  assert.ok(!admin.data.some((m) => m.id === 'free:kilo'),
+    'admin list is clean lanes only');
+});
+
+await check('route privileged + train disclosure headers', async () => {
+  const harness = makeRoute();
+  let res = await callRoute(harness, { 'x-nexus-pairing': 'a'.repeat(32) });
+  assert.equal(res.statusCode, 200);
+  assert.equal(harness.calls.inputs.at(-1)?.privileged, false, 'visitor is not privileged');
+  assert.equal(res.headers.get('x-free-train-on-prompts'), undefined,
+    'clean lane: no train header');
+  assert.equal(res.headers.get('x-free-caution-lane'), undefined);
+
+  res = await callRoute(harness, { 'x-nexus-pairing': 'b'.repeat(32) });
+  assert.equal(harness.calls.inputs.at(-1)?.privileged, true, 'owner walks clean-only');
+  res = await callRoute(harness, { authorization: 'Bearer admin-token' });
+  assert.equal(harness.calls.inputs.at(-1)?.privileged, true, 'admin walks clean-only');
+
+  const trainServed = makeRoute({
+    chatCompletion: async () => ({
+      kind: 'json' as const,
+      body: { id: 'chatcmpl-2', choices: [{ message: { content: 'ok' } }] },
+      providerId: 'agnes', providerLabel: 'Agnes', model: 'agnes-2.0-flash',
+      trainOnPrompts: true, cautionLane: true,
+    }),
+  });
+  res = await callRoute(trainServed, { 'x-nexus-pairing': 'a'.repeat(32) }, {
+    model: 'free:agnes', messages: MESSAGES,
+  });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.headers.get('x-free-lane'), 'agnes');
+  assert.equal(res.headers.get('x-free-train-on-prompts'), 'true',
+    'served train lane disclosed');
+  assert.equal(res.headers.get('x-free-caution-lane'), 'true');
+});
+
+// --- body-limit seam ----------------------------------------------------------------
+await check('body seam: byte caps fit scoped parser; >2MB validator-legal body parses', async () => {
+  assert.ok(
+    route.FREE_CHAT_MESSAGES_MAX_BYTES + route.FREE_CHAT_TOOLS_MAX_BYTES + 65_536
+      < route.FREE_CHAT_MAX_BODY_BYTES,
+    'validator caps + overhead fit the scoped parser limit',
+  );
+  assert.ok(route.FREE_CHAT_MAX_BODY_BYTES > 2 * 1024 * 1024,
+    'scoped limit exceeds the 2MB global parser that caused the seam');
+  // Byte-accurate caps: 700k Bengali chars = 2.1MB UTF-8 > 1.8MB cap.
+  const bengali = route.validateFreeChatRequest({
+    messages: [{ role: 'user', content: 'ব'.repeat(700_000) }],
+  });
+  assert.equal(bengali.ok, false);
+  if (!bengali.ok) {
+    assert.equal(bengali.status, 413);
+    assert.equal(bengali.param, 'messages');
+  }
+  // Validator-legal yet over the old 2MB global parser: messages
+  // 1.75MB + tools ~485KB, each under its own byte cap.
+  const largeLegal = {
+    model: 'free:auto',
+    messages: [{ role: 'user', content: 'x'.repeat(1_750_000) }],
+    tools: Array.from({ length: 60 }, (_v, i) => ({
+      type: 'function',
+      function: {
+        name: `tool_${String(i)}`,
+        description: 'd'.repeat(8000),
+        parameters: { type: 'object', properties: {} },
+      },
+    })),
+  };
+  assert.equal(route.validateFreeChatRequest(largeLegal).ok, true);
+  const largeLegalBytes = Buffer.byteLength(JSON.stringify(largeLegal));
+  assert.ok(largeLegalBytes > 2 * 1024 * 1024,
+    `validator-legal body is ${String(largeLegalBytes)} bytes, over the old global limit`);
+  assert.ok(largeLegalBytes < route.FREE_CHAT_MAX_BODY_BYTES);
+
+  const express = (await import('express')).default;
+  const app = express();
+  app.post(
+    '/api/free/chat/completions',
+    express.json({ limit: route.FREE_CHAT_MAX_BODY_BYTES }),
+    (req, res) => { res.json({ ok: true, chars: String(req.body.messages[0].content).length }); },
+  );
+  const server = app.listen(0, '127.0.0.1');
+  try {
+    await new Promise<void>((resolve) => { server.once('listening', resolve); });
+    const address = server.address() as { port: number };
+    const url = `http://127.0.0.1:${String(address.port)}/api/free/chat/completions`;
+    let response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(largeLegal),
+    });
+    assert.equal(response.status, 200, 'scoped parser carries validator-legal >2MB bodies');
+    await response.text();
+    const overCap = {
+      messages: [{ role: 'user', content: 'z'.repeat(route.FREE_CHAT_MAX_BODY_BYTES) }],
+    };
+    response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(overCap),
+    });
+    assert.equal(response.status, 413, 'scoped parser still bounds body size');
+    await response.text();
+  } finally {
+    server.close();
+  }
+});
+
+console.log(`\n${String(passed)} checks passed, ${String(failures.length)} failed`);
+if (failures.length > 0) {
+  for (const failure of failures) console.error(`failed: ${failure.name}`);
+  process.exitCode = 1;
+}
