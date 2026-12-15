@@ -1306,53 +1306,143 @@ function priceValue(value: unknown): number | null {
   }
   return null;
 }
-/** Prompt+completion per-token price, or null when unpriced/partial. */
-function nestedPrice(v: unknown): number | null {
-  if (isRecord(v)) {
-    const pm = priceValue(v.price_per_million_t ?? v.per_million
-      ?? v.price_per_m_decimal ?? v.price_per_million_decimal
-      ?? v.price_per_million ?? v.per_million_tokens);
-    if (pm !== null) return pm / 1_000_000;
-    return priceValue(v.price);
+/** Pricing shapes must never mask each other (audit NO-GO): every
+ * present spelling — pricingPerMillion (top-level and nested under
+ * pricing), pricing prompt/input + completion/output (scalar or
+ * nested per-million/price record), and direct input_price/
+ * output_price — is validated independently. A malformed or
+ * negative spelling, or a present-but-partial shape, excludes the
+ * model outright; entryPrice is the MAX total across complete
+ * shapes (never the first/cheapest), and any single nonzero
+ * component anywhere vetoes free-only admission. Null/undefined
+ * counts as absent (it cannot mask anything once every other
+ * spelling is checked on its own). */
+interface PriceSide { value: number | null; malformed: boolean; nonzero: boolean }
+interface PriceAnalysis { malformed: boolean; nonzero: boolean; total: number | null }
+const PER_MILLION_KEYS = [
+  'price_per_million_t', 'per_million', 'price_per_m_decimal',
+  'price_per_million_decimal', 'price_per_million', 'per_million_tokens',
+] as const;
+function pricePresent(o: Record<string, unknown>, key: string): boolean {
+  return key in o && o[key] !== undefined && o[key] !== null;
+}
+/** One price spelling normalised to per-token. scalarDivisor is
+ * the shape's own unit (1e6 for pricingPerMillion holders, the
+ * pricing unit divisor, else 1); nested per-million keys always
+ * divide by 1e6 (never double-divided by a unit declaration),
+ * a nested plain `price` uses scalarDivisor. A record with no
+ * recognised spelling (e.g. {amount: 5}) is malformed. */
+function priceSpelling(value: unknown, scalarDivisor: number): PriceSide {
+  if (isRecord(value)) {
+    let best: number | null = null;
+    let malformed = false;
+    let nonzero = false;
+    let recognised = false;
+    const take = (raw: unknown, divisor: number): void => {
+      recognised = true;
+      const n = priceValue(raw);
+      if (n === null) { malformed = true; return; }
+      if (n > 0) nonzero = true;
+      const perToken = n / divisor;
+      best = best === null ? perToken : Math.max(best, perToken);
+    };
+    for (const key of PER_MILLION_KEYS) {
+      if (pricePresent(value, key)) take(value[key], 1_000_000);
+    }
+    if (pricePresent(value, 'price')) take(value.price, scalarDivisor);
+    if (!recognised) malformed = true;
+    return { value: best, malformed, nonzero };
   }
-  return priceValue(v);
+  const n = priceValue(value);
+  if (n === null) return { value: null, malformed: true, nonzero: false };
+  return { value: n / scalarDivisor, malformed: false, nonzero: n > 0 };
 }
-/** PublicAI/Nscale catalog shape: pricingPerMillion {input,output}
- * (also nested under pricing, or prompt/completion spellings).
- * Normalised to per-token prompt+completion, null when partial. */
-function pricingPerMillionPrice(entry: Record<string, unknown>): number | null {
-  const holder = isRecord(entry.pricingPerMillion) ? entry.pricingPerMillion
-    : isRecord(entry.pricing) && isRecord(entry.pricing.pricingPerMillion)
-      ? entry.pricing.pricingPerMillion : null;
-  if (!holder) return null;
-  const a = priceValue(holder.input ?? holder.prompt ?? holder.input_price);
-  const b = priceValue(holder.output ?? holder.completion ?? holder.output_price);
-  return a !== null && b !== null ? (a + b) / 1_000_000 : null;
+/** One side (prompt or completion) across all its alias
+ * spellings: each present alias validated, side = max. */
+function priceSide(
+  holder: Record<string, unknown>, aliases: readonly string[], scalarDivisor: number,
+): PriceSide {
+  let best: number | null = null;
+  let malformed = false;
+  let nonzero = false;
+  for (const alias of aliases) {
+    if (!pricePresent(holder, alias)) continue;
+    const side = priceSpelling(holder[alias], scalarDivisor);
+    malformed = malformed || side.malformed;
+    nonzero = nonzero || side.nonzero;
+    if (side.value !== null) best = best === null ? side.value : Math.max(best, side.value);
+  }
+  return { value: best, malformed, nonzero };
 }
-function hasPricingPerMillion(entry: Record<string, unknown>): boolean {
-  return isRecord(entry.pricingPerMillion)
-    || (isRecord(entry.pricing) && isRecord(entry.pricing.pricingPerMillion));
+function analyzeEntryPricing(entry: Record<string, unknown>): PriceAnalysis {
+  let malformed = false;
+  let nonzero = false;
+  const totals: number[] = [];
+  // A present shape must be complete: both sides present and
+  // valid, or the whole entry is refused.
+  const addShape = (a: PriceSide, b: PriceSide): void => {
+    malformed = malformed || a.malformed || b.malformed;
+    nonzero = nonzero || a.nonzero || b.nonzero;
+    if (a.value === null || b.value === null) { malformed = true; return; }
+    const total = a.value + b.value;
+    if (!Number.isFinite(total)) { malformed = true; return; }
+    totals.push(total);
+  };
+  const addHolder = (holder: unknown): void => {
+    if (!isRecord(holder)) { malformed = true; return; }
+    addShape(
+      priceSide(holder, ['input', 'prompt', 'input_price'], 1_000_000),
+      priceSide(holder, ['output', 'completion', 'output_price'], 1_000_000),
+    );
+  };
+  if (pricePresent(entry, 'pricingPerMillion')) addHolder(entry.pricingPerMillion);
+  if (pricePresent(entry, 'pricing')) {
+    if (!isRecord(entry.pricing)) {
+      malformed = true;
+    } else {
+      const pricing = entry.pricing;
+      const hasNestedHolder = pricePresent(pricing, 'pricingPerMillion');
+      if (hasNestedHolder) addHolder(pricing.pricingPerMillion);
+      const sideAliases = ['prompt', 'input', 'input_price', 'completion', 'output', 'output_price'];
+      const hasSides = sideAliases.some((k) => pricePresent(pricing, k));
+      if (hasSides) {
+        // Declared per-1M unit normalises scalar/plain prices;
+        // conflicting unit spellings take the larger price.
+        const units = ['unit', 'units']
+          .filter((k) => pricePresent(pricing, k))
+          .map((k) => String(pricing[k]).toLowerCase());
+        const divisor = units.length > 0
+          && units.every((u) => /1m|million|per_million/.test(u)) ? 1_000_000 : 1;
+        addShape(
+          priceSide(pricing, ['prompt', 'input', 'input_price'], divisor),
+          priceSide(pricing, ['completion', 'output', 'output_price'], divisor),
+        );
+      } else if (!hasNestedHolder) {
+        // A pricing object stating no recognised price at all
+        // (empty, unit-only, unknown keys) is malformed, not free.
+        malformed = true;
+      }
+    }
+  }
+  if (pricePresent(entry, 'input_price') || pricePresent(entry, 'output_price')) {
+    addShape(
+      priceSide(entry, ['input_price'], 1),
+      priceSide(entry, ['output_price'], 1),
+    );
+  }
+  return {
+    malformed,
+    nonzero,
+    total: malformed || totals.length === 0 ? null : Math.max(...totals),
+  };
 }
 function entryPrice(entry: Record<string, unknown>): number | null {
-  const perMillion = pricingPerMillionPrice(entry);
-  if (perMillion !== null) return perMillion;
-  if (!isRecord(entry.pricing)) {
-    const directA = priceValue(entry.input_price); const directB = priceValue(entry.output_price);
-    return directA !== null && directB !== null ? directA + directB : null;
-  }
-  const a = nestedPrice(entry.pricing.prompt ?? entry.pricing.input);
-  const b = nestedPrice(entry.pricing.completion ?? entry.pricing.output);
-  if (a === null || b === null) return null;
-  // C11-M4: declared per-1M pricing normalises to per-token.
-  const unit = String(entry.pricing.unit ?? entry.pricing.units ?? '').toLowerCase();
-  const divisor = /1m|million|per_million/.test(unit) ? 1_000_000 : 1;
-  return (a + b) / divisor;
+  return analyzeEntryPricing(entry).total;
 }
 function pricingMalformed(entry: Record<string, unknown>): boolean {
-  // C11-M8: a pricing object present must parse fully, non-negative.
-  if (hasPricingPerMillion(entry) && pricingPerMillionPrice(entry) === null) return true;
-  if (!isRecord(entry.pricing)) return false;
-  return entryPrice(entry) === null;
+  // C11-M8: any present pricing spelling must parse fully,
+  // non-negative, with no shape masking another.
+  return analyzeEntryPricing(entry).malformed;
 }
 /** C11-M9: expired promo models (bare + :free variants). */
 export function isExpiredPromoModel(id: string, nowMs: number = Date.now()): boolean {
@@ -1362,15 +1452,7 @@ export function isExpiredPromoModel(id: string, nowMs: number = Date.now()): boo
 }
 /** C03-M10: any single nonzero price component vetoes free-only. */
 function hasNonzeroPriceComponent(entry: Record<string, unknown>): boolean {
-  const perMillion = pricingPerMillionPrice(entry);
-  if (perMillion !== null && perMillion > 0) return true;
-  if (!isRecord(entry.pricing)) {
-    const a = priceValue(entry.input_price); const b = priceValue(entry.output_price);
-    return (a !== null && a > 0) || (b !== null && b > 0);
-  }
-  const a = nestedPrice(entry.pricing.prompt ?? entry.pricing.input) ?? priceValue(entry.input_price);
-  const b = nestedPrice(entry.pricing.completion ?? entry.pricing.output) ?? priceValue(entry.output_price);
-  return (a !== null && a > 0) || (b !== null && b > 0);
+  return analyzeEntryPricing(entry).nonzero;
 }
 function truthyFlag(v: unknown): boolean {
   return v === true || v === 1 || (typeof v === 'string' && ['true','yes','1'].includes(v.trim().toLowerCase()));

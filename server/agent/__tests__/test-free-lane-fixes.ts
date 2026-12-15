@@ -119,6 +119,67 @@ await check('parser: pricingPerMillion (publicai/nscale), novita price_per_m_dec
   assert.deepEqual(xk.map((m) => m.id), ['b/model:free']);
 });
 
+await check('parser: pricing shapes never mask each other (max across shapes, malformed/negative excludes, nonzero covers all)', () => {
+  // PublicAI (starter ceiling): a $0 pricingPerMillion must not
+  // mask a dear / garbage / negative pricing.prompt beside it.
+  const pub = fp.parseDiscoveredModels(lane('publicai'), {
+    data: [
+      { id: 'ok/model', pricingPerMillion: { input: 0.1, output: 0.2 },
+        pricing: { prompt: 0.0000001, completion: 0.0000002 } },
+      { id: 'masked-dear/model', pricingPerMillion: { input: 0, output: 0 },
+        pricing: { prompt: 0.001, completion: 0 } },
+      { id: 'masked-garbage/model', pricingPerMillion: { input: 0, output: 0 },
+        pricing: { prompt: 'garbage', completion: 0 } },
+      { id: 'masked-negative/model', pricingPerMillion: { input: 0, output: 0 },
+        pricing: { prompt: -5, completion: 0 } },
+      // Alias conflict inside one holder: input 0 must not mask prompt 99.
+      { id: 'alias-conflict/model', pricingPerMillion: { input: 0, prompt: 99, output: 0 } },
+      // Top-level holder must not mask the nested holder.
+      { id: 'nested-holder/model', pricingPerMillion: { input: 0, output: 0 },
+        pricing: { pricingPerMillion: { input: 99, output: 0 } } },
+    ],
+  });
+  assert.deepEqual(pub.map((m) => m.id), ['ok/model']);
+  // Nscale: nested decimal 0 must not mask a plain price 99 in
+  // the same record; nested holder 0 must not mask pricing sides.
+  const nsc = fp.parseDiscoveredModels(lane('nscale'), {
+    data: [
+      { id: 'ok', pricing: { pricingPerMillion: { prompt: 0.5, completion: 0.5 } } },
+      { id: 'decimal-masks-price', pricing: {
+        input: { price_per_m_decimal: 0, price: 99 },
+        output: { price_per_m_decimal: 0, price: 0 },
+      } },
+      { id: 'holder-masks-sides', pricing: {
+        pricingPerMillion: { prompt: 0, completion: 0 },
+        prompt: 0.001, completion: 0,
+      } },
+    ],
+  });
+  assert.deepEqual(nsc.map((m) => m.id), ['ok']);
+  // Kilo/Requesty: :free + garbage in any spelling excludes,
+  // even beside a clean $0 shape; direct prices count too.
+  for (const id of ['kilo', 'requesty']) {
+    const models = fp.parseDiscoveredModels(lane(id), {
+      data: [
+        { id: 'clean/model:free', supported_parameters: ['tools'],
+          pricing: { prompt: '0', completion: '0' } },
+        { id: 'alias-garbage/model:free', supported_parameters: ['tools'],
+          pricing: { prompt: 0, completion: 0, input: 'garbage' } },
+        { id: 'holder-garbage/model:free', supported_parameters: ['tools'],
+          pricingPerMillion: { input: 0, output: 0 },
+          pricing: { prompt: 'garbage', completion: 0 } },
+        { id: 'direct-dear/model:free', supported_parameters: ['tools'],
+          pricing: { prompt: 0, completion: 0 },
+          input_price: 99, output_price: 0 },
+        { id: 'direct-garbage/model:free', supported_parameters: ['tools'],
+          pricing: { prompt: 0, completion: 0 },
+          input_price: 'garbage', output_price: 0 },
+      ],
+    });
+    assert.deepEqual(models.map((m) => m.id), ['clean/model:free'], id);
+  }
+});
+
 await check('parser: bytez unpriced chat-only + closed prefixes excluded; horde worker sort; reasoning/sealion floors', () => {
   const bytez = fp.parseDiscoveredModels(lane('bytez'), {
     data: [
