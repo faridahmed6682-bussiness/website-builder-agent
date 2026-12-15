@@ -509,8 +509,11 @@ export function apiGuardFamily(url: string, method: string): ApiGuardFamily {
   // never the 300/min generalPost bucket.
   if (url === '/api/free/chat/completions' && method === 'POST') return 'chat';
   // Model list verifies a Firebase token per hit — heavy bucket,
-  // never the 1200/min generalGet bucket.
-  if (url === '/api/free/models' && method === 'GET') return 'heavy';
+  // never the 1200/min generalGet bucket. HEAD included: Express
+  // serves HEAD through the app.get handler (auth included), so a
+  // HEAD-only check would leave the same token-verify work in the
+  // loose generalGet bucket.
+  if (url === '/api/free/models' && isGet) return 'heavy';
   if (url === '/api/browser/live/start') return 'liveStart';
   if (url.startsWith('/api/browser/live/')) return 'live';
   if (url === '/api/tools/file-read') return 'fileRead';

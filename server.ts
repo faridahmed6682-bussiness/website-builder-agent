@@ -99,7 +99,7 @@ import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion, flushPersist
 import { addRouterKey, addRouterKeysBulk, isRouterKeyDuplicate, invalidatePoolDuplicateCache, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo, hasAnyRouterKey, hasOwnRouterKey, type RouterProvider } from './server/router/keys.ts';
 import { classifyTask } from './server/agent/llmClient.ts';
 import { freeTierEnabled, shouldApplyFreeTierCaps, admitFreeTurn, releaseFreeSlot, ensureFreeTierCapsReady, noteFreeTierOwnerTurnStart, noteFreeTierOwnerTurnEnd, touchFreeTierOwnerTurn, touchFreeSlot, freeTierVisitorStatus, recordFreeTurnUsage, FREE_TIER_MESSAGES } from './server/agent/freeTierCaps.ts';
-import { FREE_CHAT_MAX_BODY_BYTES, registerFreeChatRoute } from './server/agent/freeChatRoute.ts';
+import { FREE_CHAT_MAX_BODY_BYTES, createFreeChatBodyParser, registerFreeChatRoute } from './server/agent/freeChatRoute.ts';
 import { freeProviderLaneStatus, validateFreeProviderRegistryAtBoot, isFreeTierConfigured } from './server/agent/freeProviders.ts';
 import { recordKeySuccess, recordKeyFailure, normalizeKeyGroup, isKeyUsable, reserveDailyUse, refundDailyUse, setProjectId, setKeyGroup, leaseKey, releaseKey } from './server/agent/keyState.ts';
 export { normalizeKeyGroup } from './server/agent/keyState.ts';
@@ -1473,10 +1473,19 @@ export async function startServer() {
   // Free completions: the validator's byte caps (messages 1.8 MB +
   // tools 512 KB + bounded overhead) exceed the 2 MB global parser,
   // which rejected validator-legal bodies before the route ran.
-  // Scoped parser at the validator's own ceiling; no largeBodyGuard
-  // (a long SSE stream would hold its slot for minutes) — the
-  // apiGuard chat bucket above already bounds this route pre-parse.
-  app.post('/api/free/chat/completions', express.json({ limit: FREE_CHAT_MAX_BODY_BYTES }));
+  // Scoped parser at the validator's own ceiling, wrapped in a
+  // parse-phase concurrency bound (freeChatRoute.ts): the apiGuard
+  // chat bucket bounds rate, not concurrent slow 3 MiB bodies
+  // buffering pre-auth. Not largeBodyGuard — its slot is held to
+  // response finish, so a long SSE stream would hold it for
+  // minutes; the parse slot releases when parsing settles.
+  app.post(
+    '/api/free/chat/completions',
+    createFreeChatBodyParser(
+      express.json({ limit: FREE_CHAT_MAX_BODY_BYTES }),
+      { isOwner: (req) => isOwnerRequest(req) },
+    ),
+  );
   // R2 MEMORY F5: the old global limit was 50 MB — one oversized
   // body allocated a 50 MB string plus a parsed object graph (~2–3×
   // the JSON size) transiently, ~100–150 MB against ~174 MB of
@@ -2053,6 +2062,12 @@ export async function startServer() {
     ensurePairingRegistryReady,
     verifyFirebaseIdToken,
     roleForEmail,
+    // Slot-admin parity (ownKeyGateVerdict): with no Bearer, the
+    // pairing slot's stored identity decides admin privilege.
+    resolvePairingIdentity: async (pairingId) => {
+      const identity = await getGoogleIdentity(pairingId);
+      return identity ? { uid: identity.uid, isAdmin: identity.role === 'admin' } : null;
+    },
     freeTierEnabled,
     ensureFreeTierCapsReady,
     admitFreeTurn,

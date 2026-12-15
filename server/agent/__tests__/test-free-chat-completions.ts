@@ -104,6 +104,9 @@ await check('validation: allowlist, tools/tool_choice, aliases, rejects', () => 
   }
   assert.equal(guards.apiGuardFamily('/api/free/chat/completions', 'POST'), 'chat');
   assert.equal(guards.apiGuardFamily('/api/free/models', 'GET'), 'heavy');
+  // HEAD is served by the same app.get handler (auth included),
+  // so it must land in the same heavy bucket, not generalGet.
+  assert.equal(guards.apiGuardFamily('/api/free/models', 'HEAD'), 'heavy');
 });
 
 // --- lane order ---------------------------------------------------------------
@@ -446,6 +449,7 @@ class FakeRes extends EventEmitter {
 interface RouteHarness {
   handler: (req: unknown, res: unknown) => void;
   modelsHandler: (req: unknown, res: unknown) => void;
+  deps: FreeChatRouteDeps;
   calls: {
     completions: number;
     admissions: Array<Record<string, unknown>>;
@@ -486,6 +490,10 @@ function makeRoute(overrides: Partial<FreeChatRouteDeps> = {}): RouteHarness {
       throw new Error('bad token');
     },
     roleForEmail: (email) => (email === 'admin@example.com' ? 'admin' : 'user'),
+    resolvePairingIdentity: () => Promise.resolve(null),
+    // Explicit env override (keyless lanes only) so the models
+    // list never depends on the ambient process env.
+    listModels: (privileged) => fp.listFreeChatModels({}, Date.now(), { privileged }),
     freeTierEnabled: () => true,
     ensureFreeTierCapsReady: async () => true,
     admitFreeTurn: (input) => {
@@ -515,6 +523,7 @@ function makeRoute(overrides: Partial<FreeChatRouteDeps> = {}): RouteHarness {
   return {
     handler: handler as RouteHarness['handler'],
     modelsHandler: modelsHandler as RouteHarness['modelsHandler'],
+    deps,
     calls,
   };
 }
@@ -697,9 +706,41 @@ await check('models list: free:<lane> ids, flags, privileged clean-only, no keys
     fp.listFreeChatModels(env, 1_700_000_000_000, { privileged: true }).map((m) => m.id),
     ['free:auto', 'free:zai'],
   );
+  // Zero walkable lanes: no lone free:auto promising a walk that
+  // cannot serve (tier killed / morph-only / train-only for a
+  // privileged caller).
   assert.deepEqual(
-    fp.listFreeChatModels({ ...env, FREE_TIER_ENABLED: 'off' }).map((m) => m.id),
-    ['free:auto'],
+    fp.listFreeChatModels({ ...env, FREE_TIER_ENABLED: 'off' }),
+    [],
+  );
+  assert.deepEqual(
+    fp.listFreeChatModels({ ...KILL_KEYLESS, MORPH_API_KEY: 'morph-test-key' }),
+    [],
+    'morph-only is zero walkable lanes',
+  );
+  const trainOnlyEnv = { ...KILL_KEYLESS, AGNES_API_KEY: 'agnes-secret-value-2' };
+  assert.deepEqual(
+    fp.listFreeChatModels(trainOnlyEnv).map((m) => m.id),
+    ['free:auto', 'free:agnes'],
+  );
+  assert.deepEqual(
+    fp.listFreeChatModels(trainOnlyEnv, Date.now(), { privileged: true }),
+    [],
+    'train-only for a privileged caller is zero clean lanes',
+  );
+  // Env overrides: per-lane kill switch removes a lane from the
+  // list; re-enabling a keyless lane brings it back.
+  assert.deepEqual(
+    fp.listFreeChatModels({ ...env, FREE_PROVIDER_ZAI_ENABLED: 'false' }).map((m) => m.id),
+    ['free:auto', 'free:tokenharbor', 'free:agnes'],
+  );
+  assert.ok(
+    fp.listFreeChatModels({ FREE_PROVIDER_KILO_ENABLED: 'true' })
+      .some((m) => m.id === 'free:kilo'),
+  );
+  assert.ok(
+    !fp.listFreeChatModels({ FREE_PROVIDER_KILO_ENABLED: 'false' })
+      .some((m) => m.id === 'free:kilo'),
   );
 });
 
@@ -830,6 +871,309 @@ await check('route privileged + train disclosure headers', async () => {
   assert.equal(res.headers.get('x-free-train-on-prompts'), 'true',
     'served train lane disclosed');
   assert.equal(res.headers.get('x-free-caution-lane'), 'true');
+});
+
+// --- route: slot-admin privileged ----------------------------------------------
+await check('route slot-admin: pairing-slot admin privileged; bearer authoritative; invalid bearer no fallback', async () => {
+  let slotCalls = 0;
+  const harness = makeRoute({
+    resolvePairingIdentity: (pairingId) => {
+      slotCalls += 1;
+      return Promise.resolve(pairingId === 'a'.repeat(32)
+        ? { uid: 'uid-slot-admin', isAdmin: true }
+        : null);
+    },
+  });
+  let res = await callRoute(harness, { 'x-nexus-pairing': 'a'.repeat(32) });
+  assert.equal(res.statusCode, 200);
+  assert.equal(harness.calls.inputs.at(-1)?.privileged, true,
+    'slot admin walks clean lanes only');
+  assert.equal(harness.calls.admissions.length, 0, 'slot admin bypasses caps');
+  assert.equal(harness.calls.ownerStarts, 1);
+
+  const modelsRes = new FakeRes();
+  harness.modelsHandler({ headers: { 'x-nexus-pairing': 'a'.repeat(32) }, ip: '1.2.3.4' }, modelsRes);
+  await modelsRes.done;
+  assert.equal(modelsRes.statusCode, 200);
+  const slotAdminModels = modelsRes.body as { data: Array<{ id: string }> };
+  assert.ok(!slotAdminModels.data.some((m) => m.id === 'free:kilo'),
+    'slot admin models list is clean lanes only');
+
+  const slotCallsBefore = slotCalls;
+  res = await callRoute(harness, {
+    'x-nexus-pairing': 'a'.repeat(32), authorization: 'Bearer stale-token',
+  });
+  assert.equal(res.statusCode, 401, 'invalid bearer: no slot-admin fallback');
+  assert.equal(slotCalls, slotCallsBefore, 'slot identity not consulted past a presented bearer');
+
+  res = await callRoute(harness, {
+    'x-nexus-pairing': 'a'.repeat(32), authorization: 'Bearer good-token',
+  });
+  assert.equal(res.statusCode, 200);
+  assert.equal(harness.calls.inputs.at(-1)?.privileged, false,
+    'valid bearer identity is authoritative over the slot');
+  assert.equal(harness.calls.admissions.at(-1)?.uid, 'uid-9');
+
+  const slotUser = makeRoute({
+    resolvePairingIdentity: () => Promise.resolve({ uid: 'uid-slot-user', isAdmin: false }),
+  });
+  res = await callRoute(slotUser, { 'x-nexus-pairing': 'a'.repeat(32) });
+  assert.equal(res.statusCode, 200);
+  assert.equal(slotUser.calls.inputs.at(-1)?.privileged, false);
+  assert.equal(slotUser.calls.admissions.at(-1)?.uid, 'uid-slot-user',
+    'slot uid scopes caps admission');
+
+  const slotDown = makeRoute({
+    resolvePairingIdentity: () => Promise.reject(new Error('slot unreadable')),
+  });
+  res = await callRoute(slotDown, { 'x-nexus-pairing': 'a'.repeat(32) });
+  assert.equal(res.statusCode, 200, 'unreadable slot: pairing still a visitor credential');
+  assert.equal(slotDown.calls.inputs.at(-1)?.privileged, false,
+    'unreadable slot fails closed on privilege');
+});
+
+// --- route: zero-lane models honesty + HEAD --------------------------------------
+await check('route models: zero lanes 503; HEAD reaches auth handler like GET', async () => {
+  const zero = makeRoute({ listModels: () => [] });
+  const zeroRes = new FakeRes();
+  zero.modelsHandler({ headers: { 'x-nexus-pairing': 'a'.repeat(32) }, ip: '1.2.3.4' }, zeroRes);
+  await zeroRes.done;
+  assert.equal(zeroRes.statusCode, 503, 'zero walkable lanes is an honest 503');
+  assert.equal(
+    (zeroRes.body as { error: { code: string } }).error.code,
+    'FREE_TIER_UNAVAILABLE',
+  );
+
+  const express = (await import('express')).default;
+  const harness = makeRoute();
+  const app = express();
+  route.registerFreeChatRoute(app, harness.deps);
+  const server = app.listen(0, '127.0.0.1');
+  try {
+    await new Promise<void>((resolve) => { server.once('listening', resolve); });
+    const address = server.address() as { port: number };
+    const url = `http://127.0.0.1:${String(address.port)}/api/free/models`;
+    let response = await fetch(url, { method: 'HEAD' });
+    assert.equal(response.status, 401, 'unauth HEAD models hits the auth handler');
+    await response.text();
+    response = await fetch(url, {
+      method: 'HEAD',
+      headers: { 'x-nexus-pairing': 'a'.repeat(32) },
+    });
+    assert.equal(response.status, 200, 'auth HEAD models allowed');
+    assert.equal(await response.text(), '', 'HEAD carries no body');
+    response = await fetch(url, { headers: { 'x-nexus-pairing': 'a'.repeat(32) } });
+    assert.equal(response.status, 200);
+    await response.text();
+  } finally {
+    server.close();
+  }
+});
+
+// --- parse-phase concurrency bound -------------------------------------------------
+await check('parse bound: concurrency/per-IP/owner-reserve, release on settle/close, env override', () => {
+  assert.equal(route.freeChatParseMaxConcurrent({}), 4);
+  assert.equal(route.freeChatParseMaxConcurrent({ FREE_CHAT_PARSE_MAX_CONCURRENT: '3' }), 3);
+  assert.equal(route.freeChatParseMaxConcurrent({ FREE_CHAT_PARSE_MAX_CONCURRENT: '99' }), 8);
+  assert.equal(route.freeChatParseMaxConcurrent({ FREE_CHAT_PARSE_MAX_CONCURRENT: '1' }), 2);
+  assert.equal(route.freeChatParseMaxConcurrent({ FREE_CHAT_PARSE_MAX_CONCURRENT: 'junk' }), 4);
+
+  const pending: Array<(err?: unknown) => void> = [];
+  const parser = ((_req: unknown, _res: unknown, next: (err?: unknown) => void) => {
+    pending.push(next);
+  }) as never;
+  const middleware = route.createFreeChatBodyParser(parser, {
+    env: { FREE_CHAT_PARSE_MAX_CONCURRENT: '2' },
+    isOwner: (req) => req.headers['x-owner'] === '1',
+  });
+  const attempt = (ip: string, owner = false): { res: FakeRes; nextCalls: unknown[] } => {
+    const res = new FakeRes();
+    const nextCalls: unknown[] = [];
+    middleware(
+      { ip, headers: owner ? { 'x-owner': '1' } : {} } as never,
+      res as never,
+      ((err?: unknown) => { nextCalls.push(err ?? null); }) as never,
+    );
+    return { res, nextCalls };
+  };
+
+  // max 2, one owner-reserved: a single non-owner parse at a time.
+  const first = attempt('1.1.1.1');
+  assert.equal(pending.length, 1, 'first body parses');
+  const sameIp = attempt('1.1.1.1');
+  assert.equal(sameIp.res.statusCode, 503, 'second parse from same IP refused');
+  assert.equal(
+    (sameIp.res.body as { error: { code: string } }).error.code,
+    'FREE_TIER_BUSY',
+  );
+  const otherIp = attempt('2.2.2.2');
+  assert.equal(otherIp.res.statusCode, 503, 'non-owner cap is max-1 (owner reserve)');
+  const owner = attempt('3.3.3.3', true);
+  assert.equal(pending.length, 2, 'owner uses the reserved slot');
+  const ownerOverflow = attempt('4.4.4.4', true);
+  assert.equal(ownerOverflow.res.statusCode, 503, 'total cap still binds');
+
+  // Parse settle releases immediately (not at response finish):
+  // the next body may parse while the first response streams on.
+  pending.shift()?.();
+  assert.deepEqual(first.nextCalls, [null]);
+  const afterRelease = attempt('2.2.2.2');
+  assert.equal(pending.length, 2, 'slot freed at parse settle');
+  // Parse error releases too.
+  pending.shift()?.(new Error('bad json'));
+  assert.equal(owner.nextCalls.length, 1);
+  assert.ok(owner.nextCalls[0] instanceof Error);
+  // Client close mid-parse releases; the late parser callback
+  // must not double-free (a fresh pair still fits exactly).
+  afterRelease.res.emit('close');
+  const refillA = attempt('5.5.5.5');
+  assert.equal(refillA.res.statusCode, 200);
+  pending.shift()?.(); // afterRelease's late callback: no double-free
+  const refillB = attempt('6.6.6.6');
+  assert.equal(refillB.res.statusCode, 503, 'no double-free from late callback');
+  pending.shift()?.();
+  assert.deepEqual(refillA.nextCalls, [null]);
+});
+
+// --- core: SSE encoded + delta-split scrub ------------------------------------------
+await check('core stream scrub: encoded spellings and delta-split key never leave; held text flushes', async () => {
+  const laneKey = 'plainlanevalue123456';
+  const env = { ...KILL_KEYLESS, ZAI_API_KEY: laneKey };
+  const deltaEvent = (content: string, finish: string | null = null): string => (
+    `data: ${JSON.stringify({
+      choices: [{ index: 0, delta: { content }, finish_reason: finish }],
+    })}\n\n`
+  );
+  const streamText = async (sse: string): Promise<string> => {
+    fp.resetFreeProvidersForTests();
+    const fetchFn = (async () => new Response(sse, {
+      status: 200, headers: { 'Content-Type': 'text/event-stream' },
+    })) as typeof fetch;
+    const out = await fp.freeProviderChatCompletion(
+      { messages: MESSAGES, stream: true }, { env, fetchFn },
+    );
+    assert.equal(out.kind, 'stream');
+    if (out.kind !== 'stream') return '';
+    const text = await out.response.text();
+    out.settle('success');
+    return text;
+  };
+  const collectedContent = (text: string): string => text
+    .split('\n')
+    .filter((line) => line.startsWith('data: ') && !line.includes('[DONE]'))
+    .map((line) => {
+      const parsed = JSON.parse(line.slice('data: '.length)) as {
+        choices?: Array<{ delta?: { content?: string } }>;
+      };
+      return parsed.choices?.[0]?.delta?.content ?? '';
+    })
+    .join('');
+
+  // Raw key split across two delta events.
+  let text = await streamText(
+    deltaEvent('echo plainlane') + deltaEvent('value123456 end', 'stop') + 'data: [DONE]\n\n',
+  );
+  assert.ok(!collectedContent(text).includes(laneKey), 'delta-split raw key redacted');
+  assert.ok(collectedContent(text).includes('[key-redacted] end'), collectedContent(text));
+
+  // \uXXXX spelling inside the SSE JSON payload.
+  text = await streamText(
+    'data: {"choices":[{"index":0,"delta":{"content":"echo \\u0070lainlanevalue123456 end"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+  );
+  assert.ok(!collectedContent(text).includes(laneKey), 'unicode-escaped key redacted');
+  assert.ok(collectedContent(text).includes('[key-redacted] end'), collectedContent(text));
+
+  // Mixed per-character encodings in one delta.
+  text = await streamText(
+    deltaEvent('echo p%6cainlanevalue123456 and &#112;lainlanevalue123456 end', 'stop')
+    + 'data: [DONE]\n\n',
+  );
+  assert.ok(!collectedContent(text).includes(laneKey), collectedContent(text));
+  assert.ok(!collectedContent(text).includes('%6cainlane'), 'percent-mixed spelling redacted');
+  assert.ok(!collectedContent(text).includes('&#112;lainlane'), 'entity spelling redacted');
+
+  // Percent-encoded spelling split mid-escape across deltas.
+  const percent = Array.from(laneKey)
+    .map((c) => `%${c.charCodeAt(0).toString(16).padStart(2, '0')}`).join('');
+  text = await streamText(
+    deltaEvent(`echo ${percent.slice(0, 8)}`)
+    + deltaEvent(`${percent.slice(8)} end`, 'stop')
+    + 'data: [DONE]\n\n',
+  );
+  assert.ok(!collectedContent(text).includes(percent), 'delta-split percent spelling redacted');
+  assert.ok(collectedContent(text).includes('[key-redacted] end'), collectedContent(text));
+
+  // Base64 spelling split across deltas.
+  const base64 = Buffer.from(laneKey).toString('base64');
+  text = await streamText(
+    deltaEvent(`echo ${base64.slice(0, 10)}`)
+    + deltaEvent(`${base64.slice(10)} end`, 'stop')
+    + 'data: [DONE]\n\n',
+  );
+  assert.ok(!collectedContent(text).includes(base64), 'delta-split base64 spelling redacted');
+  assert.ok(collectedContent(text).includes('[key-redacted] end'), collectedContent(text));
+
+  // Tool-call arguments split across deltas.
+  const toolEvent = (args: string, finish: string | null = null): string => (
+    `data: ${JSON.stringify({
+      choices: [{
+        index: 0,
+        delta: {
+          tool_calls: [{
+            index: 0, id: 'call_1', type: 'function',
+            function: { name: 'f', arguments: args },
+          }],
+        },
+        finish_reason: finish,
+      }],
+    })}\n\n`
+  );
+  text = await streamText(
+    toolEvent('{"k":"plainlane') + toolEvent('value123456"}', 'tool_calls') + 'data: [DONE]\n\n',
+  );
+  const collectedArgs = text
+    .split('\n')
+    .filter((line) => line.startsWith('data: ') && !line.includes('[DONE]'))
+    .map((line) => {
+      const parsed = JSON.parse(line.slice('data: '.length)) as {
+        choices?: Array<{
+          delta?: { tool_calls?: Array<{ function?: { arguments?: string } }> };
+        }>;
+      };
+      return parsed.choices?.[0]?.delta?.tool_calls?.[0]?.function?.arguments ?? '';
+    })
+    .join('');
+  assert.ok(!collectedArgs.includes(laneKey), 'delta-split tool-args key redacted');
+  assert.ok(collectedArgs.includes('[key-redacted]'), collectedArgs);
+
+  // Innocent held suffix (key-prefix char) flushes intact at
+  // finish and at [DONE] without a finish event.
+  text = await streamText(
+    deltaEvent('hello p')
+    + `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`
+    + 'data: [DONE]\n\n',
+  );
+  assert.equal(collectedContent(text), 'hello p', 'held innocent text flushes at finish');
+  text = await streamText(`${deltaEvent('hello p')}data: [DONE]\n\n`);
+  assert.equal(collectedContent(text), 'hello p', 'held innocent text flushes before [DONE]');
+  assert.ok(text.indexOf('hello') < text.indexOf('[DONE]'), text);
+
+  // JSON (non-stream) body: encoded spellings scrubbed per string.
+  fp.resetFreeProvidersForTests();
+  const jsonFetch = (async () => completion(
+    `echo ${percent} and ${base64} end`,
+  )) as typeof fetch;
+  const jsonOut = await fp.freeProviderChatCompletion(
+    { messages: MESSAGES }, { env, fetchFn: jsonFetch },
+  );
+  assert.equal(jsonOut.kind, 'json');
+  if (jsonOut.kind === 'json') {
+    const bodyText = JSON.stringify(jsonOut.body);
+    assert.ok(!bodyText.includes(percent), 'percent spelling scrubbed from JSON body');
+    assert.ok(!bodyText.includes(base64), 'base64 spelling scrubbed from JSON body');
+    assert.ok(!bodyText.includes(laneKey), 'raw key scrubbed from JSON body');
+  }
+  fp.resetFreeProvidersForTests();
 });
 
 // --- body-limit seam ----------------------------------------------------------------

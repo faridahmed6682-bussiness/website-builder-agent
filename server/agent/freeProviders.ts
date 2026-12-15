@@ -1787,9 +1787,12 @@ export async function freeProviderChatOnce(opts: {
 // circuit breakers, pacing and lane concurrency all reuse the
 // machinery above — a parked/full/killed lane is skipped, never
 // waited on, and there is no owner/env-pool fallback: lane keys
-// come only from server env (laneHeaders) and are scrubbed out of
-// every returned body. Morph is excluded (specialist lane, no
-// general chat — same fence as the casual walker). When tools are
+// come only from server env (laneHeaders); returned bodies/SSE
+// are scrubbed for the exact key in its raw and common encoded
+// spellings, delta-split included (scope at scrubLaneKeyLiteral
+// — arbitrary transforms are not claimed). Morph is excluded
+// (specialist lane, no general chat — same fence as the casual
+// walker). When tools are
 // forwarded only native-tool models are eligible, so chat-fenced
 // lanes can never receive a tool payload they cannot honour.
 
@@ -1924,7 +1927,10 @@ export interface FreeChatModelEntry {
 /** Secret-free model list for GET /api/free/models: 'free:auto'
  * plus one 'free:<laneId>' per configured lane (morph fenced
  * out, matching the completion walk; privileged callers see
- * clean lanes only). Lane keys/env names never appear. */
+ * clean lanes only). Lane keys/env names never appear.
+ * Zero walkable lanes (tier killed, morph-only, or train-only
+ * for a privileged caller) returns [] — never a lone
+ * 'free:auto' promising a walk that cannot serve. */
 export function listFreeChatModels(
   env: EnvLike = process.env,
   nowMs: number = Date.now(),
@@ -1936,6 +1942,7 @@ export function listFreeChatModels(
     .filter((p) => !opts.privileged || !isFreeTrainOrCautionLane(p))
     .sort((a, b) => (a.chatPriority ?? a.priority) - (b.chatPriority ?? b.priority)
       || a.priority - b.priority || a.id.localeCompare(b.id));
+  if (lanes.length === 0) return [];
   return [
     {
       id: 'free:auto', object: 'model', created, owned_by: 'free-lanes',
@@ -1968,45 +1975,334 @@ function freeChatModelRank(m: FreeModel, withTools: boolean): number {
   return m.task === 'cheap' ? 0 : m.task === 'chat' ? 1 : m.task === 'coding' ? 2 : 3;
 }
 
-/** Exact lane-key literal scrub (raw + JSON-escaped spellings) —
- * the same literal pass for JSON bodies and SSE lines, so a key
- * echoed bare (not key-shaped, no Bearer prefix) still never
- * leaves. Callers pass '' for keyless lanes: their placeholder
- * credential ('keyless') is not a secret and scrubbing it would
- * mangle legitimate content. */
-function scrubLaneKeyLiteral(text: string, laneKey: string): string {
-  if (!laneKey || laneKey.length < 4) return text;
-  let out = text;
-  if (out.includes(laneKey)) out = out.split(laneKey).join('[key-redacted]');
-  const escaped = JSON.stringify(laneKey).slice(1, -1);
-  if (escaped !== laneKey && out.includes(escaped)) {
-    out = out.split(escaped).join('[key-redacted]');
+/** Exact lane-key scrub forms. Scope (honest claim): the raw key
+ * and its JSON-escaped / \uXXXX / \xXX / percent-encoded /
+ * HTML-entity / canonical hex / canonical base64 spellings,
+ * including mixed per-character encodings and — in SSE — a
+ * spelling split across delta events (see
+ * scrubFreeChatSseStream). Arbitrary transforms (reversed,
+ * rot13, whitespace-wrapped base64, base64 of a larger plaintext
+ * containing the key) are NOT claimed. Callers pass '' for
+ * keyless lanes: their placeholder credential ('keyless') is
+ * not a secret and scrubbing it would mangle legitimate
+ * content. */
+interface LaneKeyEncodingOption { text: string; ci: boolean }
+interface LaneKeyScrubForms {
+  chars: string[];
+  options: LaneKeyEncodingOption[][];
+  variants: string[];
+  firstChars: Set<string>;
+  maxEncodedLength: number;
+}
+let laneKeyFormsCache: { key: string; forms: LaneKeyScrubForms } | null = null;
+
+function laneKeyCharEncodings(ch: string): LaneKeyEncodingOption[] {
+  const opts: LaneKeyEncodingOption[] = [{ text: ch, ci: false }];
+  const cp = ch.codePointAt(0) ?? 0;
+  const jsonEscapes: Record<string, string> = {
+    '"': '\\"', '\\': '\\\\', '/': '\\/',
+    '\b': '\\b', '\f': '\\f', '\n': '\\n', '\r': '\\r', '\t': '\\t',
+  };
+  const jsonEscape = jsonEscapes[ch];
+  if (jsonEscape) opts.push({ text: jsonEscape, ci: false });
+  const unicodeEscape = cp <= 0xffff
+    ? `\\u${cp.toString(16).padStart(4, '0')}`
+    : Array.from(ch).map((unit) => `\\u${(unit.charCodeAt(0)).toString(16).padStart(4, '0')}`).join('');
+  opts.push({ text: unicodeEscape, ci: true });
+  if (cp <= 0xff) opts.push({ text: `\\x${cp.toString(16).padStart(2, '0')}`, ci: true });
+  const bytes = Buffer.from(ch, 'utf8');
+  opts.push({
+    text: [...bytes].map((b) => `%${b.toString(16).padStart(2, '0')}`).join(''),
+    ci: true,
+  });
+  opts.push({ text: `&#${String(cp)};`, ci: true });
+  opts.push({ text: `&#x${cp.toString(16)};`, ci: true });
+  opts.push({ text: bytes.toString('hex'), ci: true });
+  const seen = new Set<string>();
+  return opts.filter((opt) => {
+    const id = `${opt.ci ? 'i' : 's'}:${opt.text}`;
+    if (seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  });
+}
+
+function laneKeyScrubForms(laneKey: string): LaneKeyScrubForms {
+  if (laneKeyFormsCache && laneKeyFormsCache.key === laneKey) return laneKeyFormsCache.forms;
+  const chars = Array.from(laneKey);
+  const options = chars.map(laneKeyCharEncodings);
+  const bytes = Buffer.from(laneKey, 'utf8');
+  const base64 = bytes.toString('base64');
+  const base64Url = base64.replace(/\+/g, '-').replace(/\//g, '_');
+  const percent = [...bytes]
+    .map((b) => `%${b.toString(16).padStart(2, '0')}`).join('');
+  let uriComponent = '';
+  try { uriComponent = encodeURIComponent(laneKey); } catch { uriComponent = ''; }
+  const variants = [...new Set([
+    laneKey,
+    JSON.stringify(laneKey).slice(1, -1),
+    percent, percent.toUpperCase(), uriComponent,
+    base64, base64.replace(/=+$/, ''),
+    base64Url, base64Url.replace(/=+$/, ''),
+    bytes.toString('hex'), bytes.toString('hex').toUpperCase(),
+    chars.map((ch) => {
+      const cp = ch.codePointAt(0) ?? 0;
+      return cp <= 0xffff
+        ? `\\u${cp.toString(16).padStart(4, '0')}`
+        : Array.from(ch).map((unit) => `\\u${(unit.charCodeAt(0)).toString(16).padStart(4, '0')}`).join('');
+    }).join(''),
+    chars.map((ch) => `&#${String(ch.codePointAt(0) ?? 0)};`).join(''),
+    chars.map((ch) => `&#x${(ch.codePointAt(0) ?? 0).toString(16)};`).join(''),
+  ].filter((v) => v.length >= 4))].sort((a, b) => b.length - a.length);
+  const firstChars = new Set<string>();
+  for (const opt of options[0] ?? []) {
+    const first = opt.text.charAt(0);
+    firstChars.add(first);
+    if (opt.ci) {
+      firstChars.add(first.toLowerCase());
+      firstChars.add(first.toUpperCase());
+    }
   }
-  return out;
+  for (const variant of variants) firstChars.add(variant.charAt(0));
+  const forms: LaneKeyScrubForms = {
+    chars,
+    options,
+    variants,
+    firstChars,
+    maxEncodedLength: Math.max(
+      options.reduce((sum, opts) => sum + Math.max(...opts.map((o) => o.text.length)), 0),
+      ...variants.map((v) => v.length),
+    ),
+  };
+  laneKeyFormsCache = { key: laneKey, forms };
+  return forms;
+}
+
+function laneKeyEncodingMatchesAt(
+  text: string, pos: number, opt: LaneKeyEncodingOption,
+): boolean {
+  if (pos + opt.text.length > text.length) return false;
+  const slice = text.slice(pos, pos + opt.text.length);
+  return opt.ci ? slice.toLowerCase() === opt.text.toLowerCase() : slice === opt.text;
+}
+
+/** End index (exclusive) of a full encoded spelling of the key
+ * starting at `start`, or 0. Per-character encodings may mix
+ * (raw + %XX + \uXXXX …). Longest parse wins. */
+function parseEncodedLaneKeyAt(
+  text: string, start: number, forms: LaneKeyScrubForms,
+): number {
+  const memo = new Map<string, number>();
+  const best = (pos: number, idx: number): number => {
+    if (idx >= forms.chars.length) return pos;
+    const memoKey = `${String(pos)}:${String(idx)}`;
+    const hit = memo.get(memoKey);
+    if (hit !== undefined) return hit;
+    let result = 0;
+    for (const opt of forms.options[idx] ?? []) {
+      if (!laneKeyEncodingMatchesAt(text, pos, opt)) continue;
+      const end = best(pos + opt.text.length, idx + 1);
+      if (end > result) result = end;
+    }
+    memo.set(memoKey, result);
+    return result;
+  };
+  return best(start, 0);
+}
+
+/** True when `text` is a proper prefix of some encoded spelling
+ * of the key (possibly ending mid-escape, e.g. "%6" or "&#x7"),
+ * so a later delta could complete it. */
+function isEncodedLaneKeyPrefix(text: string, forms: LaneKeyScrubForms): boolean {
+  if (!text) return false;
+  const memo = new Map<string, boolean>();
+  const can = (pos: number, idx: number): boolean => {
+    if (pos >= text.length) return idx < forms.chars.length;
+    if (idx >= forms.chars.length) return false;
+    const memoKey = `${String(pos)}:${String(idx)}`;
+    const hit = memo.get(memoKey);
+    if (hit !== undefined) return hit;
+    let result = false;
+    const remaining = text.slice(pos);
+    for (const opt of forms.options[idx] ?? []) {
+      if (laneKeyEncodingMatchesAt(text, pos, opt)
+        && can(pos + opt.text.length, idx + 1)) {
+        result = true;
+        break;
+      }
+      if (remaining.length < opt.text.length
+        && (opt.ci
+          ? opt.text.toLowerCase().startsWith(remaining.toLowerCase())
+          : opt.text.startsWith(remaining))) {
+        result = true;
+        break;
+      }
+    }
+    memo.set(memoKey, result);
+    return result;
+  };
+  return can(0, 0);
+}
+
+/** Length of the longest suffix of `text` that could be the
+ * start of an encoded key spelling completed by a later delta. */
+function laneKeyHoldSuffixLength(text: string, forms: LaneKeyScrubForms): number {
+  const maxHold = Math.min(text.length, forms.maxEncodedLength - 1);
+  for (let start = text.length - maxHold; start < text.length; start += 1) {
+    if (!forms.firstChars.has(text.charAt(start))) continue;
+    const suffix = text.slice(start);
+    if (isEncodedLaneKeyPrefix(suffix, forms)) return suffix.length;
+    if (forms.variants.some((v) => v.length > suffix.length && v.startsWith(suffix))) {
+      return suffix.length;
+    }
+  }
+  return 0;
+}
+
+function scrubLaneKeyLiteral(text: string, laneKey: string): string {
+  if (!laneKey || laneKey.length < 4 || !text) return text;
+  const forms = laneKeyScrubForms(laneKey);
+  let out = text;
+  for (const variant of forms.variants) {
+    if (out.includes(variant)) out = out.split(variant).join('[key-redacted]');
+  }
+  // Mixed per-character encodings the whole-spelling variants miss.
+  let built = '';
+  let copied = 0;
+  for (let i = 0; i < out.length; i += 1) {
+    if (!forms.firstChars.has(out.charAt(i))) continue;
+    const end = parseEncodedLaneKeyAt(out, i, forms);
+    if (end > i) {
+      built += `${out.slice(copied, i)}[key-redacted]`;
+      i = end - 1;
+      copied = end;
+    }
+  }
+  return copied === 0 ? out : built + out.slice(copied);
 }
 
 function laneKeyToScrub(p: FreeProvider, env: EnvLike): string {
   return p.envKeyName ? laneApiKey(p, env) : '';
 }
 
-/** Scrub a parsed upstream body before it leaves the server: the
- * exact lane key first, then the shared deep scrubber. */
-function scrubFreeChatBody(body: Record<string, unknown>, laneKey: string): Record<string, unknown> {
-  let parsed: unknown = body;
-  if (laneKey && laneKey.length >= 4) {
-    const text = scrubLaneKeyLiteral(JSON.stringify(body), laneKey);
-    try { parsed = JSON.parse(text) as unknown; } catch { parsed = body; }
+/** Deep exact/encoded lane-key scrub of every string (and key)
+ * in a parsed JSON value. Fail-closed past the node/depth
+ * budget, mirroring scrubDeep. */
+function scrubLaneKeyDeep(
+  value: unknown,
+  laneKey: string,
+  budget: { nodes: number } = { nodes: 200_000 },
+  depth = 0,
+  changed?: { value: boolean },
+): unknown {
+  if (budget.nodes-- <= 0 || depth > 32) return '[truncated]';
+  if (typeof value === 'string') {
+    const scrubbed = scrubLaneKeyLiteral(value, laneKey);
+    if (changed && scrubbed !== value) changed.value = true;
+    return scrubbed;
   }
-  const scrubbed = scrubDeep(parsed, 0, { nodes: 200_000 });
+  if (Array.isArray(value)) {
+    return value.map((v) => scrubLaneKeyDeep(v, laneKey, budget, depth + 1, changed));
+  }
+  if (isRecord(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      const key = scrubLaneKeyLiteral(k, laneKey);
+      if (changed && key !== k) changed.value = true;
+      out[key] = scrubLaneKeyDeep(v, laneKey, budget, depth + 1, changed);
+    }
+    return out;
+  }
+  return value;
+}
+
+/** Scrub a parsed upstream body before it leaves the server: the
+ * exact lane key (raw + encoded spellings, per string — never a
+ * text-level pass whose re-parse could fail open), then the
+ * shared deep scrubber. */
+function scrubFreeChatBody(body: Record<string, unknown>, laneKey: string): Record<string, unknown> {
+  const laneScrubbed = laneKey && laneKey.length >= 4
+    ? scrubLaneKeyDeep(body, laneKey)
+    : body;
+  const scrubbed = scrubDeep(laneScrubbed, 0, { nodes: 200_000 });
   return isRecord(scrubbed) ? scrubbed : {};
 }
 
 const FREE_CHAT_SSE_LINE_CAP = 1024 * 1024;
 
-/** Line-buffered SSE scrub transform: the exact lane key is
- * removed from every complete line (a key split across upstream
- * chunks is caught whole once its line completes), matching the
- * JSON literal scrub. The route relay adds the generic
+type FreeChatSseChannelKind = 'content' | 'reasoning' | 'toolArgs' | 'functionArgs' | 'text';
+interface FreeChatSseChannel {
+  id: string;
+  choiceIndex: number;
+  kind: FreeChatSseChannelKind;
+  toolIndex: number;
+}
+interface FreeChatSseHeld {
+  text: string;
+  channel: FreeChatSseChannel;
+  template: Record<string, unknown>;
+}
+
+/** Append held delta text to an event's channel field, creating
+ * the choice/delta/tool-call scaffolding when absent. */
+function appendHeldToSseEvent(
+  event: Record<string, unknown>, held: FreeChatSseHeld,
+): void {
+  if (!Array.isArray(event.choices)) event.choices = [];
+  const choices = event.choices as unknown[];
+  let choice = choices.find(
+    (c) => isRecord(c) && c.index === held.channel.choiceIndex,
+  ) as Record<string, unknown> | undefined;
+  if (!choice) {
+    choice = { index: held.channel.choiceIndex, delta: {}, finish_reason: null };
+    choices.push(choice);
+  }
+  if (held.channel.kind === 'text') {
+    choice.text = `${typeof choice.text === 'string' ? choice.text : ''}${held.text}`;
+    return;
+  }
+  if (!isRecord(choice.delta)) choice.delta = {};
+  const delta = choice.delta as Record<string, unknown>;
+  if (held.channel.kind === 'content' || held.channel.kind === 'reasoning') {
+    const field = held.channel.kind === 'content' ? 'content' : 'reasoning_content';
+    delta[field] = `${typeof delta[field] === 'string' ? delta[field] : ''}${held.text}`;
+    return;
+  }
+  if (held.channel.kind === 'functionArgs') {
+    if (!isRecord(delta.function_call)) delta.function_call = {};
+    const fn = delta.function_call as Record<string, unknown>;
+    fn.arguments = `${typeof fn.arguments === 'string' ? fn.arguments : ''}${held.text}`;
+    return;
+  }
+  if (!Array.isArray(delta.tool_calls)) delta.tool_calls = [];
+  const toolCalls = delta.tool_calls as unknown[];
+  let toolCall = toolCalls.find(
+    (t) => isRecord(t) && t.index === held.channel.toolIndex,
+  ) as Record<string, unknown> | undefined;
+  if (!toolCall) {
+    toolCall = {
+      index: held.channel.toolIndex,
+      type: 'function',
+      function: { name: '', arguments: '' },
+    };
+    toolCalls.push(toolCall);
+  }
+  if (!isRecord(toolCall.function)) toolCall.function = { name: '', arguments: '' };
+  const fn = toolCall.function as Record<string, unknown>;
+  fn.arguments = `${typeof fn.arguments === 'string' ? fn.arguments : ''}${held.text}`;
+}
+
+/** SSE scrub transform. Line-buffered (a key split across
+ * upstream chunks is caught once its line completes), JSON-aware
+ * (data payloads are parsed, so \uXXXX spellings decode before
+ * the exact/encoded scrub), and delta-aware: streamed text
+ * fields (delta content/reasoning, tool-call arguments) hold
+ * back any suffix that is a proper prefix of an encoded key
+ * spelling until the next delta on that channel proves it
+ * innocent or completes it (then it is redacted whole). Held
+ * text flushes into the finishing event, or in a synthesised
+ * chunk before [DONE] / stream end, so legitimate content is
+ * preserved in order. The route relay adds the generic
  * key-material scrub as a second layer. An over-cap line errors
  * the stream instead of buffering unboundedly. */
 function scrubFreeChatSseStream(
@@ -2014,20 +2310,152 @@ function scrubFreeChatSseStream(
   laneKey: string,
 ): ReadableStream<Uint8Array> {
   if (!laneKey || laneKey.length < 4) return source;
+  const forms = laneKeyScrubForms(laneKey);
   const reader = source.getReader();
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
+  const held = new Map<string, FreeChatSseHeld>();
   let pending = '';
   let sourceDone = false;
+  let endFlushed = false;
+  const outQueue: string[] = [];
+
+  const flushHeldLines = (): string[] => {
+    const lines: string[] = [];
+    for (const entry of held.values()) {
+      if (!entry.text) continue;
+      const event = JSON.parse(JSON.stringify(entry.template)) as Record<string, unknown>;
+      event.choices = [{
+        index: entry.channel.choiceIndex, delta: {}, finish_reason: null,
+      }];
+      appendHeldToSseEvent(event, entry);
+      lines.push(`data: ${JSON.stringify(event)}`);
+    }
+    held.clear();
+    return lines;
+  };
+
+  const processLine = (line: string): string[] => {
+    if (!line.startsWith('data:')) return [scrubLaneKeyLiteral(line, laneKey)];
+    const payload = line.slice('data:'.length).replace(/^ /, '');
+    if (payload.trim() === '[DONE]') return [...flushHeldLines(), line];
+    let parsed: unknown;
+    try { parsed = JSON.parse(payload) as unknown; } catch {
+      return [scrubLaneKeyLiteral(line, laneKey)];
+    }
+    if (!isRecord(parsed)) return [scrubLaneKeyLiteral(line, laneKey)];
+    const changed = { value: false };
+    const event = scrubLaneKeyDeep(
+      parsed, laneKey, { nodes: 200_000 }, 0, changed,
+    ) as Record<string, unknown>;
+    const choices = Array.isArray(event.choices) ? event.choices : [];
+    const finishing = new Set<number>();
+    interface ChannelEntry {
+      channel: FreeChatSseChannel;
+      get: () => string;
+      set: (v: string) => void;
+    }
+    const entries: ChannelEntry[] = [];
+    choices.forEach((choiceRaw, position) => {
+      if (!isRecord(choiceRaw)) return;
+      const choice = choiceRaw;
+      const choiceIndex = typeof choice.index === 'number' ? choice.index : position;
+      if (choice.finish_reason !== null && choice.finish_reason !== undefined) {
+        finishing.add(choiceIndex);
+      }
+      const addStringField = (
+        holder: Record<string, unknown>,
+        field: string,
+        kind: FreeChatSseChannelKind,
+        toolIndex = 0,
+      ): void => {
+        if (typeof holder[field] !== 'string') return;
+        entries.push({
+          channel: {
+            id: `${String(choiceIndex)}:${kind}:${String(toolIndex)}`,
+            choiceIndex, kind, toolIndex,
+          },
+          get: () => holder[field] as string,
+          set: (v: string) => { holder[field] = v; },
+        });
+      };
+      // Content may arrive as text parts instead of a string;
+      // each part's text rides the same channel, in order.
+      const addContentField = (holder: Record<string, unknown>): void => {
+        addStringField(holder, 'content', 'content');
+        if (!Array.isArray(holder.content)) return;
+        for (const part of holder.content) {
+          if (isRecord(part)) addStringField(part, 'text', 'content');
+        }
+      };
+      if (isRecord(choice.delta)) {
+        const delta = choice.delta;
+        addContentField(delta);
+        addStringField(delta, 'refusal', 'content');
+        addStringField(delta, 'reasoning_content', 'reasoning');
+        addStringField(delta, 'reasoning', 'reasoning');
+        if (Array.isArray(delta.tool_calls)) {
+          delta.tool_calls.forEach((toolCallRaw, toolPosition) => {
+            if (!isRecord(toolCallRaw) || !isRecord(toolCallRaw.function)) return;
+            const toolIndex = typeof toolCallRaw.index === 'number'
+              ? toolCallRaw.index : toolPosition;
+            addStringField(toolCallRaw.function, 'arguments', 'toolArgs', toolIndex);
+          });
+        }
+        if (isRecord(delta.function_call)) {
+          addStringField(delta.function_call, 'arguments', 'functionArgs');
+        }
+      }
+      if (isRecord(choice.message)) {
+        addContentField(choice.message);
+      }
+      addStringField(choice, 'text', 'text');
+    });
+    for (const entry of entries) {
+      const prior = held.get(entry.channel.id);
+      const combined = `${prior?.text ?? ''}${entry.get()}`;
+      const scrubbed = scrubLaneKeyLiteral(combined, laneKey);
+      const holdLen = finishing.has(entry.channel.choiceIndex)
+        ? 0
+        : laneKeyHoldSuffixLength(scrubbed, forms);
+      const emit = scrubbed.slice(0, scrubbed.length - holdLen);
+      if (emit !== entry.get()) changed.value = true;
+      entry.set(emit);
+      if (holdLen > 0) {
+        held.set(entry.channel.id, {
+          text: scrubbed.slice(scrubbed.length - holdLen),
+          channel: entry.channel,
+          template: event,
+        });
+      } else {
+        held.delete(entry.channel.id);
+      }
+    }
+    // A finishing choice flushes held text from channels this
+    // event did not carry (e.g. content held, finish delta empty).
+    for (const [id, entry] of [...held]) {
+      if (!finishing.has(entry.channel.choiceIndex)) continue;
+      appendHeldToSseEvent(event, entry);
+      held.delete(id);
+      changed.value = true;
+    }
+    return [changed.value ? `data: ${JSON.stringify(event)}` : line];
+  };
+
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       for (;;) {
+        const queued = outQueue.shift();
+        if (queued !== undefined) {
+          controller.enqueue(encoder.encode(`${queued}\n`));
+          return;
+        }
         const newline = pending.indexOf('\n');
         if (newline !== -1) {
-          const line = pending.slice(0, newline);
+          const line = pending.slice(0, newline).replace(/\r$/, '');
           pending = pending.slice(newline + 1);
-          controller.enqueue(encoder.encode(`${scrubLaneKeyLiteral(line, laneKey)}\n`));
-          return;
+          outQueue.push(...processLine(line));
+          continue;
         }
         if (pending.length > FREE_CHAT_SSE_LINE_CAP) {
           await reader.cancel().catch(() => {});
@@ -2035,17 +2463,27 @@ function scrubFreeChatSseStream(
           return;
         }
         if (sourceDone) {
-          pending += decoder.decode();
           if (pending) {
-            controller.enqueue(encoder.encode(scrubLaneKeyLiteral(pending, laneKey)));
+            const line = pending.replace(/\r$/, '');
             pending = '';
+            outQueue.push(...processLine(line));
+            continue;
+          }
+          if (!endFlushed) {
+            endFlushed = true;
+            outQueue.push(...flushHeldLines());
+            continue;
           }
           controller.close();
           return;
         }
         const next = await reader.read();
-        if (next.done) sourceDone = true;
-        else pending += decoder.decode(next.value, { stream: true });
+        if (next.done) {
+          sourceDone = true;
+          pending += decoder.decode();
+        } else {
+          pending += decoder.decode(next.value, { stream: true });
+        }
       }
     },
     async cancel(reason) {
@@ -2053,7 +2491,6 @@ function scrubFreeChatSseStream(
     },
   });
 }
-
 function freeChatChoice(body: unknown): Record<string, unknown> | null {
   if (!isRecord(body) || !Array.isArray(body.choices) || body.choices.length === 0) return null;
   const choice: unknown = body.choices[0];

@@ -5,12 +5,16 @@
 // Auth (either credential, owner allowed):
 // - x-nexus-pairing header (or the pairing cookie) naming a
 //   REGISTERED, non-revoked pairing — an invented 32-hex id is
-//   not a credential and gets 401;
+//   not a credential and gets 401. With no Bearer presented, the
+//   pairing slot's stored Google identity counts too: a slot
+//   admin is privileged exactly like a Bearer admin (ownKeyGate
+//   parity), and the slot uid scopes caps admission;
 // - Firebase ID token as Authorization: Bearer, verified
-//   server-side. A presented-but-invalid Bearer never falls back
-//   to a pairing slot identity (B01-L8 parity); the recorded
-//   owner pairing alone may continue past a stale token, exactly
-//   like ownKeyGateVerdict in server.ts.
+//   server-side, and authoritative when presented. A
+//   presented-but-invalid Bearer never falls back to a pairing
+//   slot identity (B01-L8 parity); the recorded owner pairing
+//   alone may continue past a stale token, exactly like
+//   ownKeyGateVerdict in server.ts.
 // No credential / bad credential => 401 OpenAI-shaped error.
 //
 // Admission: owner/admin bypass free-tier caps AND walk clean
@@ -24,11 +28,15 @@
 // owner priority, no turn limit) and holds the slot for the whole
 // completion, stream included. Lane kill switches / breakers /
 // pacing live in freeProviders.ts (freeProviderChatCompletion).
-// Lane keys are server env only and never leave in a response:
-// JSON bodies are scrubbed in the core, SSE lines are scrubbed
-// here (line-buffered, so a key split across chunks is still
-// caught whole).
-import type { Express, Request, Response as ExpressResponse } from 'express';
+// Lane keys are server env only. Responses are scrubbed in the
+// core for the exact key in raw/common encoded spellings,
+// delta-split included (scope at scrubLaneKeyLiteral in
+// freeProviders.ts; arbitrary transforms are not claimed); the
+// SSE relay here adds the generic key-material scrub per line.
+import type {
+  Express, NextFunction, Request, RequestHandler, Response as ExpressResponse,
+} from 'express';
+import { throttleIpKey } from './auditPass1Guards.ts';
 import {
   FreeChatCompletionError,
   freeProviderChatCompletion,
@@ -51,6 +59,12 @@ export interface FreeChatRouteDeps {
     uid: string; email: string; email_verified: boolean;
   }>;
   roleForEmail: (email: string, emailVerified: boolean) => 'admin' | 'user';
+  /** Stored Google identity for a pairing slot (no Bearer
+   * presented): a slot admin is privileged like a Bearer admin.
+   * Optional for tests; absent = pairing-only identity. */
+  resolvePairingIdentity?: (
+    pairingId: string,
+  ) => Promise<{ uid: string; isAdmin: boolean } | null>;
   freeTierEnabled: () => boolean;
   ensureFreeTierCapsReady: () => Promise<boolean>;
   admitFreeTurn: (input: FreeTurnIdentity) => FreeAdmission;
@@ -249,6 +263,94 @@ function sendError(
   });
 }
 
+/** Parse-phase concurrency bound for the scoped 3 MiB parser.
+ * The apiGuard chat bucket bounds rate, not concurrency: many
+ * slow, unauthenticated 3 MiB bodies could otherwise be buffered
+ * and parsed at once (auth/admission run after parsing) against
+ * the 512 MB service. Env override
+ * FREE_CHAT_PARSE_MAX_CONCURRENT, clamped 2..8 (one slot is
+ * owner-reserved, so 1 would lock visitors out entirely). */
+export function freeChatParseMaxConcurrent(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  const raw = Number(env.FREE_CHAT_PARSE_MAX_CONCURRENT);
+  if (!Number.isFinite(raw) || raw <= 0) return 4;
+  return Math.min(8, Math.max(2, Math.floor(raw)));
+}
+
+export interface FreeChatBodyParserOptions {
+  /** Recorded-owner check (pre-auth, pairing-based): owners get
+   * the reserved slot and skip the per-IP cap. */
+  isOwner?: (req: Request) => boolean;
+  env?: Record<string, string | undefined>;
+  maxConcurrent?: number;
+}
+
+/** Wrap the scoped JSON parser with the parse-phase bound: at
+ * most maxConcurrent bodies parse at once, non-owners at most
+ * maxConcurrent-1 total and 1 per IP (/64-aggregated). The slot
+ * releases the moment parsing settles (done, error, skip, or
+ * client close) — never held through auth, admission, or a long
+ * SSE stream, unlike largeBodyGuard's finish-held slot. */
+export function createFreeChatBodyParser(
+  parser: RequestHandler,
+  opts: FreeChatBodyParserOptions = {},
+): RequestHandler {
+  const maxConcurrent = opts.maxConcurrent !== undefined
+    && Number.isFinite(opts.maxConcurrent)
+    ? Math.min(8, Math.max(2, Math.floor(opts.maxConcurrent)))
+    : freeChatParseMaxConcurrent(opts.env ?? process.env);
+  let inFlight = 0;
+  let nonOwnerInFlight = 0;
+  const byIp = new Map<string, number>();
+  return (req: Request, res: ExpressResponse, next: NextFunction): void => {
+    let owner = false;
+    try { owner = opts.isOwner?.(req) === true; } catch { owner = false; }
+    const ipKey = throttleIpKey(req.ip || 'unknown');
+    const overTotal = inFlight >= maxConcurrent;
+    const overNonOwner = !owner && nonOwnerInFlight >= maxConcurrent - 1;
+    const overIp = !owner && (byIp.get(ipKey) ?? 0) >= 1;
+    if (overTotal || overNonOwner || overIp) {
+      sendError(
+        res, 503,
+        'Server busy receiving requests — please retry shortly.',
+        'FREE_TIER_BUSY', 'server_error', { retryAfterSeconds: 5 },
+      );
+      return;
+    }
+    inFlight += 1;
+    if (!owner) {
+      nonOwnerInFlight += 1;
+      byIp.set(ipKey, (byIp.get(ipKey) ?? 0) + 1);
+    }
+    let released = false;
+    const release = (): void => {
+      if (released) return;
+      released = true;
+      inFlight -= 1;
+      if (!owner) {
+        nonOwnerInFlight -= 1;
+        const n = (byIp.get(ipKey) ?? 1) - 1;
+        if (n <= 0) byIp.delete(ipKey); else byIp.set(ipKey, n);
+      }
+    };
+    // Client vanished mid-parse: free the slot even if the
+    // parser callback never fires (release is idempotent, so a
+    // late callback cannot double-free).
+    if (typeof res.once === 'function') res.once('close', release);
+    if (typeof req.once === 'function') req.once('close', release);
+    try {
+      parser(req, res, (err?: unknown) => {
+        release();
+        next(err as Error | undefined);
+      });
+    } catch (err) {
+      release();
+      next(err as Error);
+    }
+  };
+}
+
 const FREE_CHAT_STREAM_CAP_BYTES = 8 * 1024 * 1024;
 const FREE_CHAT_STREAM_STALL_MS = 60_000;
 
@@ -407,6 +509,22 @@ export function registerFreeChatRoute(app: Express, deps: FreeChatRouteDeps): vo
           return null;
         }
       }
+    } else if (pairingValid && pairingId && deps.resolvePairingIdentity) {
+      // No Bearer: the pairing slot's stored Google identity
+      // counts (ownKeyGate parity) — a slot admin is privileged
+      // and the slot uid scopes admission, instead of the admin
+      // being capped and walked onto train/caution lanes. A
+      // presented Bearer (valid or not) never reaches here, so
+      // it stays authoritative and B01-L8 holds. An unreadable
+      // slot fails closed on privilege only: the registered
+      // pairing remains a visitor credential.
+      try {
+        const identity = await deps.resolvePairingIdentity(pairingId);
+        if (identity) {
+          uid = identity.uid;
+          isAdmin = identity.isAdmin;
+        }
+      } catch { /* non-privileged visitor; see above */ }
     }
     if (!pairingValid && !uid) {
       sendError(
@@ -437,7 +555,19 @@ export function registerFreeChatRoute(app: Express, deps: FreeChatRouteDeps): vo
       // Read-only list: no caps slot. Privileged callers see the
       // clean lanes they can actually walk; train/caution flags
       // let the app disclose before a visitor prefers one.
-      res.status(200).json({ object: 'list', data: listModels(auth.privileged) });
+      const data = listModels(auth.privileged);
+      if (data.length === 0) {
+        // Zero walkable lanes for this caller (morph-only, or
+        // train-only for a privileged caller): honest 503, never
+        // a 200 list promising a free:auto that cannot serve.
+        sendError(
+          res, 503,
+          'No free lanes are currently available.',
+          'FREE_TIER_UNAVAILABLE', 'server_error', { retryAfterSeconds: 300 },
+        );
+        return;
+      }
+      res.status(200).json({ object: 'list', data });
     })().catch(() => {
       try {
         sendError(res, 500, 'Internal error.', 'internal_error', 'server_error');
