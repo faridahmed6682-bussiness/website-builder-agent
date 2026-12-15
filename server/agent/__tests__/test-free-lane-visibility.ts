@@ -787,13 +787,26 @@ await check('diagnose client + route wiring: strict parse, privileged route, own
   const server = read('server.ts');
   const routeAt = server.indexOf("app.post('/api/free/lanes/diagnose'");
   assert.ok(routeAt > 0, 'diagnose route exists');
-  const route = server.slice(routeAt, server.indexOf("app.post('/api/auth/unpair'", routeAt));
+  // Slice ONLY the diagnose handler (to its closing `}));`), not
+  // everything up to some later route: handlers inserted after it
+  // (e.g. the WhatsApp guard, which legitimately resolves pairing
+  // identity via getGoogleIdentity for its own owner/account gate)
+  // must not be captured by this pin. Diagnose itself grants
+  // privilege only via the recorded-owner pairing or a verified
+  // admin Bearer — never a pairing-slot identity fallback — and
+  // returns only the key-free diagnose report.
+  const routeEnd = server.indexOf('}));', routeAt);
+  assert.ok(routeEnd > routeAt, 'diagnose route handler closes');
+  const route = server.slice(routeAt, routeEnd);
   assert.match(route, /Cache-Control', 'no-store'/);
   assert.match(route, /dualThrottleCheck\(freeLaneDiagnoseThrottle, 6, 60_000, req\)/);
   assert.match(route, /let privileged = isOwnerRequest\(req\)/);
   assert.match(route, /verifyFirebaseIdToken/);
   assert.match(route, /roleForEmail\(profile\.email, profile\.email_verified\) === 'admin'/);
-  assert.ok(!route.includes('getGoogleIdentity'), 'no pairing-slot identity fallback');
+  assert.ok(!route.includes('getGoogleIdentity'), 'no pairing-slot identity fallback in diagnose handler');
+  for (const banned of ['apiKey', 'envKeyName', 'baseUrl', 'process.env']) {
+    assert.ok(!route.includes(banned), `diagnose route must not leak ${banned}`);
+  }
   assert.match(route, /diagnoseFreeLanes\(\{ force: bodyRecord\(req\)\.force === true \}\)/);
   const dash = read('src/components/Dashboard.tsx');
   assert.match(dash, /googleAuth\?\.user\?\.role === 'admin'/);
