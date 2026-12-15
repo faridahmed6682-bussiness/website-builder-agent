@@ -529,6 +529,51 @@ await check('diagnose: partial force (busy lane) never overwrites the good cache
   fp.resetFreeProvidersForTests();
 });
 
+await check('diagnose: changed-state partial never overwrites good cache, plain re-probes after busy frees', async () => {
+  fp.resetFreeProvidersForTests();
+  const env = { ...KILL_KEYLESS, ZAI_API_KEY: 'test-key-zai', NOVITA_API_KEY: 'test-key-novita' };
+  let novita429 = false;
+  const posts: string[] = [];
+  const fetchFn = (async (url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') {
+      posts.push(String(url));
+      if (novita429 && String(url).includes('novita')) {
+        return new Response('slow down', { status: 429, headers: { 'Retry-After': '600' } });
+      }
+    }
+    return new Response(JSON.stringify({ model: 'm', choices: [{ message: { content: 'pong' } }] }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+  const good = await fp.diagnoseFreeLanes({ env, fetchFn });
+  assert.equal(good.lanes.find((l) => l.id === 'zai')?.status, 'ok');
+  assert.equal(good.lanes.find((l) => l.id === 'novita')?.status, 'ok');
+  assert.equal(posts.length, 2);
+  // Fill zai's slots, then force: zai skips busy while novita's
+  // 429 parks it mid-run, moving the state fingerprint. The
+  // partial must not replace the good cache under the new
+  // fingerprint (busy is not fingerprinted, so it would serve
+  // the busy skip after the slots free).
+  assert.equal(fp.acquireFreeLaneSlot('env-free-zai-1'), 'zai');
+  assert.equal(fp.acquireFreeLaneSlot('env-free-zai-1'), 'zai');
+  novita429 = true;
+  const partial = await fp.diagnoseFreeLanes({ env, fetchFn, force: true });
+  fp.releaseFreeLaneSlot('zai');
+  fp.releaseFreeLaneSlot('zai');
+  assert.equal(partial.lanes.find((l) => l.id === 'zai')?.status, 'skipped');
+  assert.equal(partial.lanes.find((l) => l.id === 'zai')?.reason, 'busy');
+  assert.equal(partial.lanes.find((l) => l.id === 'novita')?.status, 'fail');
+  assert.equal(partial.lanes.find((l) => l.id === 'novita')?.reason, 'rate-limited');
+  assert.equal(posts.length, 3, 'only novita probed by the partial force');
+  const after = await fp.diagnoseFreeLanes({ env, fetchFn });
+  assert.equal(after.cached, false, 'cached partial must not serve after the busy slots free');
+  assert.equal(after.lanes.find((l) => l.id === 'zai')?.status, 'ok', 'plain re-probes the freed lane');
+  assert.equal(after.lanes.find((l) => l.id === 'novita')?.status, 'parked');
+  assert.equal(after.lanes.find((l) => l.id === 'novita')?.reason, 'cooldown');
+  assert.equal(posts.length, 4, 'plain re-probes zai only, novita stays parked');
+  assert.equal(posts.filter((u) => u.includes('novita')).length, 2);
+  fp.resetFreeProvidersForTests();
+});
+
 await check('diagnose cache fingerprint: tier toggle and new park both miss the cache', async () => {
   fp.resetFreeProvidersForTests();
   const env = { ...KILL_KEYLESS, ZAI_API_KEY: 'test-key-zai' };
@@ -644,6 +689,41 @@ await check('diagnose: park noted by traffic during a run is not frozen into the
   assert.equal(second.lanes.find((l) => l.id === 'zai')?.status, 'parked');
   assert.equal(second.lanes.find((l) => l.id === 'zai')?.reason, 'cooldown');
   assert.equal(posts, 3, 'second run re-probes only the unparked lane');
+  fp.resetFreeProvidersForTests();
+});
+
+await check('diagnose: probe exhausting pacing is not cached as ok/available', async () => {
+  fp.resetFreeProvidersForTests();
+  const env = { ...KILL_KEYLESS, AGNES_API_KEY: 'test-key-agnes' };
+  // Agnes rpm is 10: seed 9 attempts so the diagnose probe
+  // itself is the attempt that exhausts pacing.
+  for (let i = 0; i < 9; i += 1) fp.noteFreeProviderAttempt('agnes');
+  let posts = 0;
+  const fetchFn = (async (_url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') posts += 1;
+    return new Response(JSON.stringify({ model: 'm', choices: [{ message: { content: 'pong' } }] }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+  const first = await fp.diagnoseFreeLanes({ env, fetchFn });
+  const agnes = first.lanes.find((l) => l.id === 'agnes');
+  assert.equal(agnes?.status, 'ok');
+  assert.equal(agnes?.available, true);
+  assert.equal(posts, 1);
+  const status = fp.freeProviderLaneStatus(env).find((l) => l.id === 'agnes');
+  assert.equal(status?.parked, true, 'probe attempt exhausted pacing');
+  assert.equal(status?.available, false);
+  // The ok verdict disagrees with the post-run pacing state, so
+  // it must not be cached under the pacing fingerprint: the
+  // next call re-checks and reports the pacing park instead of
+  // serving stale ok/available (and pacing is never probed).
+  const second = await fp.diagnoseFreeLanes({ env, fetchFn });
+  assert.equal(second.cached, false, 'stale ok verdict must not serve from cache');
+  const secondAgnes = second.lanes.find((l) => l.id === 'agnes');
+  assert.equal(secondAgnes?.status, 'parked');
+  assert.equal(secondAgnes?.reason, 'pacing');
+  assert.equal(secondAgnes?.parked, true);
+  assert.equal(secondAgnes?.available, false);
+  assert.equal(posts, 1, 'pacing-parked lane not re-probed');
   fp.resetFreeProvidersForTests();
 });
 

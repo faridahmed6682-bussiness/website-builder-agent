@@ -2001,7 +2001,8 @@ function diagnoseStateFingerprint(env: EnvLike, tierEnabled: boolean, nowMs: num
 /** A report is complete when every configured lane got a verdict;
  * busy / timeout-budget skips are missing verdicts (partial),
  * while the specialist skip is by design. A partial report must
- * never overwrite a complete cached report for the same state. */
+ * never overwrite a complete cached report, whatever the state
+ * fingerprint (see the cache store in diagnoseFreeLanes). */
 function diagnoseReportComplete(report: FreeLanesDiagnoseReport): boolean {
   return report.lanes.every((l) => !l.configured
     || l.status !== 'skipped' || l.reason === 'specialist');
@@ -2012,8 +2013,14 @@ function diagnoseReportComplete(report: FreeLanesDiagnoseReport): boolean {
  * end of the run. State that moved DURING the run for reasons
  * the probes did not cause (a park expiring, concurrent traffic
  * parking a lane that probed ok) would otherwise be frozen
- * into the cache keyed to the new state. Skipped lanes carry
- * no verdict and are judged by the partial rule instead. */
+ * into the cache keyed to the new state. Pacing counts here
+ * too, for ok/fail verdicts as well as parked ones: the probe
+ * attempt itself is noted, so a lane near its rpm limit can
+ * probe ok and be pacing-parked by the end of the run — that
+ * ok/available verdict must not be cached under the post-run
+ * (pacing) fingerprint and served while the lane is parked.
+ * Skipped lanes carry no verdict and are judged by the
+ * partial rule instead. */
 function diagnoseReportCacheable(
   report: FreeLanesDiagnoseReport, env: EnvLike, nowMs: number,
 ): boolean {
@@ -2021,12 +2028,16 @@ function diagnoseReportCacheable(
     if (!l.configured || l.status === 'skipped' || l.status === 'not-configured') return true;
     const p = freeProviderById(l.id);
     if (!p) return false;
-    if (l.status === 'parked' && l.reason === 'pacing') {
-      return isFreeLanePacingExhausted(p, nowMs);
-    }
+    const pacing = isFreeLanePacingExhausted(p, nowMs);
+    if (l.status === 'parked' && l.reason === 'pacing') return pacing;
     const parked = diagnoseBreakerParked(p, env, nowMs);
-    if (l.status === 'parked') return parked.parked && parked.reason === l.reason;
-    return parked.parked === l.parked;
+    if (l.status === 'parked') {
+      // Pacing outranks breaker parks in diagnoseParkedReason,
+      // so a cooldown/auth verdict no longer agrees once the
+      // lane is also pacing-exhausted.
+      return parked.parked && parked.reason === l.reason && !pacing;
+    }
+    return (parked.parked || pacing) === l.parked;
   });
 }
 
@@ -2312,12 +2323,18 @@ export async function diagnoseFreeLanes(opts: {
     // breaker/pacing state, so the pre-run fingerprint would
     // miss on the very next unchanged call. A partial report
     // (busy / timeout-budget skips) never overwrites a complete
-    // cached report for the same state — the caller still gets
-    // the partial verdicts, later plain calls keep the good set.
+    // cached report — under ANY fingerprint: state can move
+    // during the partial run (another lane's probe 429s and
+    // parks), and busy is not in the fingerprint, so caching
+    // the partial under the post-run fingerprint would serve
+    // its busy skip long after the slots free. Keeping the
+    // good report instead means the next plain call misses on
+    // the moved state and re-probes (and still hits the good
+    // set if the state reverts). The caller still gets the
+    // partial verdicts either way.
     const fingerprintAfter = diagnoseStateFingerprint(statusEnv, tierEnabled, report.checkedAt);
     const keepGoodCache = !diagnoseReportComplete(report)
       && diagnoseCache !== null
-      && diagnoseCache.fingerprint === fingerprintAfter
       && diagnoseReportComplete(diagnoseCache.report);
     if (!keepGoodCache && diagnoseReportCacheable(report, statusEnv, report.checkedAt)) {
       diagnoseCache = {
