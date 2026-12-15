@@ -321,9 +321,15 @@ check('R2P1 S26 L6: adopt failure shows an error instead of silently stopping', 
   assertPresent(SETTINGS, "setAdoptError('Adoption failed — try again.')", 'failure message set on false + on throw');
   assertPresent(SETTINGS, '{adoptError &&', 'error renders under the Paired browsers list');
 });
-// L7 — provider remount key uses the file-name set, not just the count.
-check('R2P1 S26 L7: Sandpack provider key includes the sorted file-name set', () => {
-  assertPresent(SANDPACK, "Object.keys(prepared.sandpackFiles).sort().join(',')", 'file-name set in the key');
+// L7 — removed/renamed files must not linger in the preview. Originally
+// the provider remounted on the sorted file-name set; Audit5 superseded
+// that with in-place deleteFile() of removed paths (provider remounts
+// only on session/entry/deps), so a rename no longer nukes preview
+// state. Pin the equivalent mechanism, not the old remount key.
+check('R2P1 S26 L7: Sandpack deletes removed files in place (Audit5, supersedes file-set remount key)', () => {
+  assertPresent(SANDPACK, 'const providerKey = `${sessionKey}:${prepared.entry}:${depsHash}`;', 'provider remounts only on session/entry/deps');
+  assertPresent(SANDPACK, 'if (!(oldPath in nextFiles)) sandpack.deleteFile(oldPath, false);', 'removed/renamed files are deleted in place');
+  assertAbsent(SANDPACK, "Object.keys(prepared.sandpackFiles).sort().join(',')", 'file-set remount key stays gone (Audit5)');
   assertAbsent(SANDPACK, 'String(Object.keys(prepared.sandpackFiles).length)', 'count-only key is gone');
 });
 
