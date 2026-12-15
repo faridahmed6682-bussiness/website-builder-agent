@@ -83,6 +83,9 @@ import {
   appendCacheBuster,
   modelPrefValue,
   modelPrefMatches,
+  STRONG_PIN_MODEL,
+  strongPinPreferences,
+  isStrongPinned,
 } from '../lib/previewOpen';
 
 
@@ -1426,6 +1429,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       return {};
     }
   });
+  const taskModelPrefsRef = useRef(taskModelPrefs);
+  taskModelPrefsRef.current = taskModelPrefs;
   const refreshLiveModelsSeqRef = useRef(0);
   const modelPrefSaveInFlightRef = useRef(0);
   // Pass3 C26-L1: generation bumped at save QUEUE time.
@@ -1592,6 +1597,85 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     } finally {
       modelPrefSaveInFlightRef.current = Math.max(0, modelPrefSaveInFlightRef.current - 1);
     }
+  };
+  /** Strong-model pin (one tap): pin Hydrogen for every selectable
+   * task at once, or clear all four pins back to Auto. One batch
+   * POST ({preferences}) — the server validates + persists it once
+   * (S22-M6), so routing never sees a half-applied pin. Serialised
+   * on the same chain as per-task saves; optimistic locally with
+   * rollback on failure, mirroring doSelectModelForTask. The coding
+   * choice also moves selectedModel (header label), like the
+   * per-task coding pick. */
+  const [strongPinSaving, setStrongPinSaving] = useState(false);
+  const handleStrongPin = (pin: boolean): void => {
+    modelPrefGenRef.current += 1; // queue time, like per-task saves
+    const run = modelPrefChainRef.current.then(async () => {
+      setModelPrefSaveError(null);
+      setStrongPinSaving(true);
+      const prevPrefs = taskModelPrefsRef.current;
+      const prevSelectedModel = effectiveModelRef.current;
+      const nextPrefs: Partial<Record<SelectableModelTask, string>> = pin
+        ? {
+            coding: modelPrefValue('gemini', STRONG_PIN_MODEL),
+            planning: modelPrefValue('gemini', STRONG_PIN_MODEL),
+            chat: modelPrefValue('gemini', STRONG_PIN_MODEL),
+            vision: modelPrefValue('gemini', STRONG_PIN_MODEL),
+          }
+        : {};
+      const applyLocal = (prefs: Partial<Record<SelectableModelTask, string>>): void => {
+        setTaskModelPrefs(prefs);
+        try {
+          localStorage.setItem('nexus_model_prefs_by_task', JSON.stringify(prefs));
+        } catch { /* ignore storage errors */ }
+      };
+      applyLocal(nextPrefs);
+      // Not handleSelectModel: that closes the dropdown, and the
+      // pin row must stay visible so the tap's result is seen.
+      setSelectedModelLabel(pin ? STRONG_PIN_MODEL : 'Default');
+      setSelectedModel?.(pin ? STRONG_PIN_MODEL : 'Default');
+      modelPrefSaveInFlightRef.current += 1;
+      try {
+        const res = await fetch('/api/models/preferences', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ preferences: strongPinPreferences(pin) }),
+          signal: AbortSignal.timeout(15_000),
+        });
+        const rawPayload: unknown = await parseJsonSafe(res);
+        const payload = isRecord(rawPayload)
+          ? rawPayload as { preferences?: Partial<Record<SelectableModelTask, string>>; error?: string }
+          : null;
+        if (!res.ok || payload === null) {
+          applyLocal(prevPrefs);
+          setSelectedModelLabel(prevSelectedModel);
+          setSelectedModel?.(prevSelectedModel);
+          setModelPrefSaveError(
+            payload?.error || `Could not save the strong-model pin (HTTP ${String(res.status)}) — the choice may revert on reload.`,
+          );
+          return;
+        }
+        if (payload.preferences && typeof payload.preferences === 'object') {
+          // Server echoes bare ids; keep the local composite form.
+          const validated = parseModelPrefs(payload.preferences, ['coding', 'planning', 'chat', 'vision']);
+          const merged: Partial<Record<SelectableModelTask, string>> = { ...validated };
+          for (const task of ['coding', 'planning', 'chat', 'vision'] as SelectableModelTask[]) {
+            if (validated[task] === STRONG_PIN_MODEL) {
+              merged[task] = modelPrefValue('gemini', STRONG_PIN_MODEL);
+            }
+          }
+          applyLocal(merged);
+        }
+      } catch {
+        applyLocal(prevPrefs);
+        setSelectedModelLabel(prevSelectedModel);
+        setSelectedModel?.(prevSelectedModel);
+        setModelPrefSaveError('Could not reach the server to save the strong-model pin — the choice may revert on reload.');
+      } finally {
+        modelPrefSaveInFlightRef.current = Math.max(0, modelPrefSaveInFlightRef.current - 1);
+        setStrongPinSaving(false);
+      }
+    });
+    modelPrefChainRef.current = run.catch(() => {});
   };
   /** Coder engine options — a coder ENGINE, not a model: 'Chat' runs
    * the parallel coders on the coding chain; 'Antigravity' runs each
@@ -3457,6 +3541,41 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                         onClick={() => { setShowModelDropdown(false); }}
                       />
                       <div role="menu" className="absolute bottom-full mb-2 left-0 sm:left-auto sm:right-0 bg-[#1c1d22] border border-slate-700 rounded-xl p-1.5 shadow-2xl z-50 w-[200px] sm:w-[240px] max-w-[calc(100vw-32px)]">
+                        {/* Strong-model pin: one tap pins Hydrogen for
+                            coding/planning/chat/vision (tried first
+                            everywhere); Auto clears every pin. */}
+                        <div className="flex gap-1 px-1 pb-1.5 mb-1 border-b border-slate-800">
+                          <button
+                            type="button"
+                            disabled={strongPinSaving}
+                            aria-pressed={isStrongPinned(taskModelPrefs)}
+                            title="সব কাজে Hydrogen আগে চলবে (কোটা বেশি খরচ হতে পারে)"
+                            onClick={() => { handleStrongPin(true); }}
+                            className={cn(
+                              "flex-1 min-h-10 px-2 rounded text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50",
+                              isStrongPinned(taskModelPrefs)
+                                ? "bg-amber-500/25 text-amber-200 border border-amber-400/50"
+                                : "text-slate-300 hover:bg-slate-800 border border-slate-700",
+                            )}
+                          >
+                            ★ Hydrogen pin
+                          </button>
+                          <button
+                            type="button"
+                            disabled={strongPinSaving}
+                            aria-pressed={Object.keys(taskModelPrefs).length === 0 && effectiveModel === 'Default'}
+                            title="সব pin মুছে Auto chain-এ ফিরুন"
+                            onClick={() => { handleStrongPin(false); }}
+                            className={cn(
+                              "flex-1 min-h-10 px-2 rounded text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50",
+                              Object.keys(taskModelPrefs).length === 0 && effectiveModel === 'Default'
+                                ? "bg-indigo-600/30 text-indigo-200 border border-indigo-500/50"
+                                : "text-slate-300 hover:bg-slate-800 border border-slate-700",
+                            )}
+                          >
+                            Auto
+                          </button>
+                        </div>
                         <div className="flex flex-wrap gap-1 px-1 pb-1.5 mb-1 border-b border-slate-800">
                           {MODEL_TASK_TABS.map((tab) => (
                             <button
@@ -3892,7 +4011,11 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             )}
 
             {/* Live Preview Runtime Error Banner */}
-            {!isPreviewFullscreen && previewErrors.length > 0 && (
+            {/* 1-tap Fix stays reachable in fullscreen too (the
+                Sandpack banner already did; the iframe banner was
+                hidden there, leaving a broken fullscreen preview
+                with no fix path). */}
+            {previewErrors.length > 0 && (
               <div className="bg-rose-950/90 border-b border-rose-500/40 px-4 py-2.5 flex items-center justify-between gap-3 flex-shrink-0">
                 <div className="flex items-center gap-2.5 min-w-0">
                   <AlertTriangle className="w-4 h-4 text-rose-400 flex-shrink-0" />
@@ -3909,6 +4032,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 <div className="flex items-center gap-2 flex-shrink-0">
                   <button
                     type="button"
+                    disabled={isBusy}
+                    aria-label="Fix this preview error with Nexus"
+                    title={isBusy ? 'কাজ চলছে — শেষ হলে Fix চাপুন' : 'এক ট্যাপে এই এরর ফিক্স করতে বলুন'}
                     onClick={() => {
                       const errSummary = previewErrors
                         .map((e) => `${e.message}${e.line ? ` (line ${String(e.line)}:${String(e.col ?? 0)})` : ''}`)
@@ -3919,7 +4045,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                         errSummary.split('\n'),
                       ));
                     }}
-                    className="px-2.5 py-1 rounded-lg bg-rose-500 hover:bg-rose-400 text-white text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer"
+                    className="px-2.5 py-1 rounded-lg bg-rose-500 hover:bg-rose-400 disabled:opacity-50 disabled:cursor-not-allowed text-white text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer"
                   >
                     <Bug className="w-3 h-3" />
                     <span>Fix with Nexus</span>
@@ -4055,6 +4181,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     showCode={sandpackShowCode && !isPreviewFullscreen}
                     fullscreen={isPreviewFullscreen}
                     onRuntimeErrorChange={setSandpackRuntimeError}
+                    fixDisabled={isBusy}
                     onSendFixPrompt={(errSummary) => {
                       setActiveCoderTab('chat');
                       handleSend(untrustedPreviewErrorPrompt(

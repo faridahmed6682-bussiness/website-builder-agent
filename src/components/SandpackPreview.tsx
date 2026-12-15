@@ -22,6 +22,9 @@ export interface SandpackPreviewProps {
   onSendFixPrompt?: (errorSummary: string) => void;
   onRuntimeErrorChange?: (hasError: boolean) => void;
   fullscreen?: boolean;
+  /** A turn is already running: the 1-tap Fix is disabled instead of
+   * firing a send the busy gate would only reject. */
+  fixDisabled?: boolean;
 }
 
 const ENTRY_CANDIDATES = [
@@ -484,6 +487,7 @@ interface SandpackInnerProps {
   onSendFixPrompt?: (errorSummary: string) => void;
   onRuntimeErrorChange?: (hasError: boolean) => void;
   fullscreen?: boolean;
+  fixDisabled?: boolean;
 }
 
 const SandpackInner: React.FC<SandpackInnerProps> = ({
@@ -494,6 +498,7 @@ const SandpackInner: React.FC<SandpackInnerProps> = ({
   onSendFixPrompt,
   onRuntimeErrorChange,
   fullscreen = false,
+  fixDisabled = false,
 }) => {
   const { sandpack, dispatch, listen } = useSandpack();
   const bundlerError = useErrorMessage();
@@ -590,8 +595,11 @@ const SandpackInner: React.FC<SandpackInnerProps> = ({
             {onSendFixPrompt && (
               <button
                 type="button"
+                disabled={fixDisabled}
+                aria-label="Fix this preview error with Nexus"
+                title={fixDisabled ? 'কাজ চলছে — শেষ হলে Fix চাপুন' : 'এক ট্যাপে এই এরর ফিক্স করতে বলুন'}
                 onClick={() => { onSendFixPrompt(activeError); }}
-                className="px-2.5 py-1 rounded-lg bg-rose-500 hover:bg-rose-400 text-white text-[11px] font-semibold flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+                className="px-2.5 py-1 rounded-lg bg-rose-500 hover:bg-rose-400 disabled:opacity-50 disabled:cursor-not-allowed text-white text-[11px] font-semibold flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
               >
                 <Bug className="w-3 h-3" />
                 <span>Fix with Nexus</span>
@@ -754,6 +762,7 @@ export const SandpackPreview: React.FC<SandpackPreviewProps> = ({
   onSendFixPrompt,
   onRuntimeErrorChange,
   fullscreen = false,
+  fixDisabled = false,
 }) => {
   const prepared = useMemo(
     () => prepareSandpackConfig(files, dependencies, entry),
@@ -806,6 +815,7 @@ export const SandpackPreview: React.FC<SandpackPreviewProps> = ({
           onSendFixPrompt={onSendFixPrompt}
           onRuntimeErrorChange={onRuntimeErrorChange}
           fullscreen={fullscreen}
+          fixDisabled={fixDisabled}
         />
       </SandpackProvider>
     </div>

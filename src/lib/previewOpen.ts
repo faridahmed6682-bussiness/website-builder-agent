@@ -144,6 +144,36 @@ export function modelPrefMatches(
   return pref === id && isFirstProviderForId;
 }
 
+/** Strong-model pin: one tap pins Hydrogen for EVERY selectable task
+ * (coding/planning/chat/vision) so routing tries it first everywhere
+ * (server prependPreferredModel / savedTaskPref), and one tap on Auto
+ * clears all four pins back to the automatic chains. Pure helpers —
+ * the batch body is exactly what POST /api/models/preferences
+ * accepts ({preferences:{task:model|''}}), validated+persisted once
+ * server-side (S22-M6), so a pin can never land half-applied. */
+export const STRONG_PIN_MODEL = 'gemini-4-hydrogen';
+const STRONG_PIN_TASKS = ['coding', 'planning', 'chat', 'vision'] as const;
+type StrongPinTask = typeof STRONG_PIN_TASKS[number];
+
+export function strongPinPreferences(pin: boolean): Record<StrongPinTask, string> {
+  const value = pin ? STRONG_PIN_MODEL : '';
+  return { coding: value, planning: value, chat: value, vision: value };
+}
+
+/** True only when every task pref names Hydrogen (bare id or the
+ * local provider:id composite). A partial pin (e.g. coding only,
+ * set per-tab) is NOT the strong pin, so the toggle never claims
+ * more than routing will actually do. */
+export function isStrongPinned(
+  prefs: Partial<Record<StrongPinTask, string>>,
+): boolean {
+  return STRONG_PIN_TASKS.every((task) => {
+    const pref = prefs[task];
+    return pref === STRONG_PIN_MODEL
+      || pref === modelPrefValue('gemini', STRONG_PIN_MODEL);
+  });
+}
+
 /** B26-M8: a preview URL is trusted only when it is same-origin and
  * its pathname is inside this session's /projects/<id>/ directory —
  * never a substring test (evil.example/?x=<id> passed that). */

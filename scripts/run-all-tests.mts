@@ -88,7 +88,7 @@ const runnerArgs: string[] = [];
 const FLOORS: ReadonlyArray<readonly [string, number, number]> = [
   ['server/agent/__tests__', testFiles.length, 328],
   ['server/worker/__tests__', workerTestFiles.length, 2],
-  ['src/lib/__tests__', clientTestFiles.length, 5],
+  ['src/lib/__tests__', clientTestFiles.length, 7],
   ['scripts/*-proof.mts', proofFiles.length, 43],
 ];
 for (const [dir, count, floor] of FLOORS) {
