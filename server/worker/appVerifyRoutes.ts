@@ -85,7 +85,7 @@ export function parseAppVerifyFiles(raw: unknown): ParsedFiles {
   if (raw.length > APP_VERIFY_MAX_FILES) {
     return {
       ok: false, status: 413,
-      error: `Too many files (${raw.length}, max ${APP_VERIFY_MAX_FILES}).`,
+      error: `Too many files (${String(raw.length)}, max ${String(APP_VERIFY_MAX_FILES)}).`,
     };
   }
   const seen = new Set<string>();
@@ -112,7 +112,7 @@ export function parseAppVerifyFiles(raw: unknown): ParsedFiles {
     if (total > APP_VERIFY_MAX_DECODED_BYTES) {
       return {
         ok: false, status: 413,
-        error: `Project is too large to verify via the worker (max ${APP_VERIFY_MAX_DECODED_BYTES} bytes).`,
+        error: `Project is too large to verify via the worker (max ${String(APP_VERIFY_MAX_DECODED_BYTES)} bytes).`,
       };
     }
     files.push({ path: entry.path, bytes });
@@ -135,6 +135,14 @@ export function registerAppVerifyRoutes(app: Express, deps: AppVerifyDeps = {}):
   app.post('/api/verify/build', (req: Request, res: Response) => {
     void (async () => {
       res.setHeader('Cache-Control', 'no-store');
+      // App timeout/cancel closes the socket: abort the worker call
+      // so verifyInFlight (and the large-body slot) frees at once
+      // instead of pinning retries to 409 for the whole remote
+      // deadline (up to 20 min) after the app already fell back.
+      const abort = new AbortController();
+      res.once('close', () => {
+        if (!res.writableEnded) abort.abort();
+      });
       let tempDir: string | null = null;
       try {
         const detailed = await identity(req);
@@ -173,10 +181,11 @@ export function registerAppVerifyRoutes(app: Express, deps: AppVerifyDeps = {}):
             await mkdir(path.dirname(dest), { recursive: true });
             await writeFile(dest, file.bytes);
           }
-          const result: VerifyResult | null = await verify({
-            kind: 'build',
-            projectDir: tempDir,
-          });
+          const result: VerifyResult | null = await verify(
+            { kind: 'build', projectDir: tempDir },
+            { signal: abort.signal },
+          );
+          if (abort.signal.aborted) return undefined;
           if (!result) {
             return res.status(503).json({
               error: 'The build worker is unavailable right now — the app check still applies.',
@@ -195,6 +204,7 @@ export function registerAppVerifyRoutes(app: Express, deps: AppVerifyDeps = {}):
           verifyInFlight = false;
         }
       } catch {
+        if (abort.signal.aborted || res.headersSent || res.destroyed) return undefined;
         return res.status(500).json({ error: 'Worker build verify failed unexpectedly.' });
       } finally {
         if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);

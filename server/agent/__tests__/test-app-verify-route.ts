@@ -52,11 +52,11 @@ await check('payload validation: caps, duplicates, base64, package.json', () => 
     { path: 'package.json', contentB64: 'not!!base64' },
   ]).ok, false);
   const many = Array.from({ length: 401 }, (_, i) => ({
-    path: i === 0 ? 'package.json' : `src/f${i}.ts`, contentB64: b64('x'),
+    path: i === 0 ? 'package.json' : `src/f${String(i)}.ts`, contentB64: b64('x'),
   }));
   const capped = parseAppVerifyFiles(many);
   assert.strictEqual(capped.ok, false);
-  if (!capped.ok) assert.strictEqual(capped.status, 413);
+  assert.strictEqual((capped as { status?: number }).status, 413);
 });
 
 // Route behaviour with injected seams.
@@ -66,10 +66,12 @@ let verifyResult: unknown = {
   stderrCapped: '', durationMs: 123,
 };
 let verifyCalls = 0;
+let hangUntilAbort = false;
+let sawAbortSignal = false;
 const app = express();
 app.use(express.json({ limit: '10mb' }));
 registerAppVerifyRoutes(app, {
-  identity: async () => identityMode === 'signed-out'
+  identity: () => Promise.resolve(identityMode === 'signed-out'
     ? { identity: null, pairingId: null, pairingBoundToUid: false, bearerRejected: false }
     : {
         identity: {
@@ -77,9 +79,17 @@ registerAppVerifyRoutes(app, {
           isOwner: identityMode === 'owner',
         },
         pairingId: null, pairingBoundToUid: false, bearerRejected: false,
-      },
-  verify: async () => {
+      }),
+  verify: async (_job: unknown, opts?: { signal?: AbortSignal }) => {
     verifyCalls += 1;
+    if (hangUntilAbort) {
+      sawAbortSignal = Boolean(opts?.signal);
+      await new Promise<void>((resolve) => {
+        if (opts?.signal?.aborted) resolve();
+        else opts?.signal?.addEventListener('abort', () => { resolve(); }, { once: true });
+      });
+      return null;
+    }
     return verifyResult as never;
   },
 });
@@ -87,7 +97,7 @@ const server = app.listen(0, '127.0.0.1');
 await new Promise<void>((resolve) => server.once('listening', resolve));
 const address = server.address();
 assert.ok(address && typeof address === 'object');
-const base = `http://127.0.0.1:${address.port}`;
+const base = `http://127.0.0.1:${String(address.port)}`;
 async function post(body: unknown): Promise<{ status: number; json: Record<string, unknown> }> {
   const res = await fetch(`${base}/api/verify/build`, {
     method: 'POST',
@@ -140,6 +150,37 @@ await check('worker unavailable (null): honest 503, no local fallback', async ()
   assert.strictEqual(r.status, 503);
 });
 
+await check('client disconnect aborts worker call and frees the slot', async () => {
+  identityMode = 'owner';
+  verifyResult = {
+    exitCode: 0, stdout: 'built', stderr: '', stdoutCapped: 'built',
+    stderrCapped: '', durationMs: 1,
+  };
+  hangUntilAbort = true;
+  const controller = new AbortController();
+  const pending = fetch(`${base}/api/verify/build`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ files: goodFiles }),
+    signal: controller.signal,
+  }).catch(() => null);
+  // Let the route reach the hanging verify, then drop the socket
+  // (the app timeout/cancel shape).
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  controller.abort();
+  await pending;
+  hangUntilAbort = false;
+  assert.strictEqual(sawAbortSignal, true);
+  // Slot freed: the next owner verify runs instead of 409 (poll
+  // briefly — socket close processing is async server-side).
+  let status = 0;
+  for (let i = 0; i < 20 && status !== 200; i += 1) {
+    status = (await post({ files: goodFiles })).status;
+    if (status !== 200) await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  assert.strictEqual(status, 200);
+});
+
 await check('wiring: heavy guard + registration + scoped parser', () => {
   assert.strictEqual(apiGuardFamily('/api/verify/build', 'POST'), 'heavy');
   const serverSrc = readFileSync(path.join(REPO_ROOT, 'server.ts'), 'utf-8');
@@ -149,9 +190,9 @@ await check('wiring: heavy guard + registration + scoped parser', () => {
 
 server.close();
 if (failures.length > 0) {
-  console.error(`\napp-verify-route: ${checks - failures.length}/${checks} checks passed`);
+  console.error(`\napp-verify-route: ${String(checks - failures.length)}/${String(checks)} checks passed`);
   for (const f of failures) console.error(`  FAIL: ${f}`);
   process.exit(1);
 } else {
-  console.log(`\napp-verify-route: ${checks}/${checks} checks passed`);
+  console.log(`\napp-verify-route: ${String(checks)}/${String(checks)} checks passed`);
 }
