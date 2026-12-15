@@ -555,6 +555,8 @@ export function apiGuardFamily(url: string, method: string): ApiGuardFamily {
     || url.startsWith('/api/secrets')
     || /\/share-token(\/revoke)?$/.test(url)
     || url.startsWith('/api/voice/')
+    // WhatsApp pairing/tools verify a Firebase token per hit.
+    || url.startsWith('/api/whatsapp/')
     || url === '/api/jobs'
     || url === '/api/deploy' || url.startsWith('/api/deploy/')
     || url === '/api/projects/deploy-html'

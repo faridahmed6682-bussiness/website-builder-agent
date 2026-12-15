@@ -102,6 +102,7 @@ import { classifyTask } from './server/agent/llmClient.ts';
 import { freeTierEnabled, shouldApplyFreeTierCaps, admitFreeTurn, releaseFreeSlot, ensureFreeTierCapsReady, noteFreeTierOwnerTurnStart, noteFreeTierOwnerTurnEnd, touchFreeTierOwnerTurn, touchFreeSlot, freeTierVisitorStatus, recordFreeTurnUsage, FREE_TIER_MESSAGES } from './server/agent/freeTierCaps.ts';
 import { FREE_CHAT_MAX_BODY_BYTES, createFreeChatBodyParser, registerFreeChatRoute } from './server/agent/freeChatRoute.ts';
 import { freeProviderById, freeProviderLaneStatus, diagnoseFreeLanes, isFreeProviderLaneConfigured, normalizePreferredFreeLaneId, validateFreeProviderRegistryAtBoot, isFreeTierConfigured, warmUpFreeLanesDiscovery } from './server/agent/freeProviders.ts';
+import { authorizeWhatsAppRequest, disconnectWhatsApp, startWhatsAppPairing, whatsAppPairingStatus, WHATSAPP_PAIRING_UNAVAILABLE_CODE, WHATSAPP_UNAVAILABLE_MESSAGE } from './server/agent/whatsappPairing.ts';
 import { recordKeySuccess, recordKeyFailure, normalizeKeyGroup, isKeyUsable, reserveDailyUse, refundDailyUse, setProjectId, setKeyGroup, leaseKey, releaseKey } from './server/agent/keyState.ts';
 export { normalizeKeyGroup } from './server/agent/keyState.ts';
 import {
@@ -2196,6 +2197,106 @@ export async function startServer() {
     const report = await diagnoseFreeLanes({ force: bodyRecord(req).force === true });
     return res.json({ success: true, ...report });
   }));
+  // WhatsApp linked-device pairing (app contract: WhatsAppPairing.kt
+  // + WhatsAppTools.kt). Every /api/whatsapp/… call must carry BOTH
+  // a verified Firebase Bearer and the site pairing id bound to
+  // that same account (or owner pairing + admin Bearer) — pairing
+  // state is per-account, never anonymous or cross-account. No
+  // linked-device transport ships yet (see whatsappPairing.ts), so
+  // status is an honest not_connected/available:false and start /
+  // chats / messages / send answer 501, which the app renders as
+  // "server pairing is not set up yet" — never a fake code or a
+  // fake connected state.
+  const whatsAppStatusThrottle = new SlidingWindowBuckets();
+  const whatsAppMutateThrottle = new SlidingWindowBuckets();
+  async function whatsAppGuard(req: Request, res: Response): Promise<string | null> {
+    res.setHeader('Cache-Control', 'no-store');
+    await ensurePairingRegistryReady().catch(() => false);
+    const pairingId = resolvePairingId(req);
+    let bearerUid: string | null = null;
+    let isAdmin = false;
+    const authHeader = req.headers.authorization;
+    if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+      try {
+        const profile = await verifyFirebaseIdToken(authHeader.slice('Bearer '.length).trim());
+        bearerUid = profile.uid;
+        isAdmin = roleForEmail(profile.email, profile.email_verified) === 'admin';
+      } catch { bearerUid = null; }
+    }
+    let pairingUid: string | null = null;
+    if (pairingId) {
+      try {
+        pairingUid = (await getGoogleIdentity(pairingId))?.uid ?? null;
+      } catch { pairingUid = null; }
+    }
+    const decision = authorizeWhatsAppRequest({
+      bearerUid,
+      pairingId,
+      pairingUid,
+      isOwnerPairing: pairingId !== null && isOwnerPairing(pairingId),
+      isAdmin,
+    });
+    if (!decision.allowed) {
+      res.status(decision.httpStatus).json({ success: false, error: decision.error });
+      return null;
+    }
+    return decision.uid;
+  }
+  app.get('/api/whatsapp/pairing/status', toAsyncHandler(async (req, res) => {
+    // The app polls every 5 s for up to ~3 min while pairing.
+    const throttle = dualThrottleCheck(whatsAppStatusThrottle, 60, 60_000, req);
+    if (!throttle.allowed) {
+      res.setHeader('Retry-After', String(throttle.retryAfterSeconds));
+      return res.status(429).json({ success: false, error: 'Too many status checks — please wait a minute and try again.' });
+    }
+    const uid = await whatsAppGuard(req, res);
+    if (!uid) return;
+    return res.json(await whatsAppPairingStatus(uid));
+  }));
+  app.post('/api/whatsapp/pairing/start', toAsyncHandler(async (req, res) => {
+    const throttle = dualThrottleCheck(whatsAppMutateThrottle, 6, 60_000, req);
+    if (!throttle.allowed) {
+      res.setHeader('Retry-After', String(throttle.retryAfterSeconds));
+      return res.status(429).json({ success: false, error: 'Too many pairing attempts — please wait a minute and try again.' });
+    }
+    const uid = await whatsAppGuard(req, res);
+    if (!uid) return;
+    const result = await startWhatsAppPairing(uid, bodyRecord(req).phone);
+    if (!result.ok) {
+      return res.status(result.httpStatus).json({ success: false, error: result.error, code: result.code });
+    }
+    return res.json(result.status);
+  }));
+  app.post('/api/whatsapp/pairing/disconnect', toAsyncHandler(async (req, res) => {
+    const throttle = dualThrottleCheck(whatsAppMutateThrottle, 6, 60_000, req);
+    if (!throttle.allowed) {
+      res.setHeader('Retry-After', String(throttle.retryAfterSeconds));
+      return res.status(429).json({ success: false, error: 'Too many pairing attempts — please wait a minute and try again.' });
+    }
+    const uid = await whatsAppGuard(req, res);
+    if (!uid) return;
+    return res.json(await disconnectWhatsApp(uid));
+  }));
+  // Tool surface (whatsapp_list_chats / read / send): same guard,
+  // honest 501 until a transport exists — the app tools already
+  // map 501 to "not set up on the server yet".
+  const whatsAppToolUnavailable = toAsyncHandler(async (req: Request, res: Response) => {
+    const uid = await whatsAppGuard(req, res);
+    if (!uid) return;
+    const status = await whatsAppPairingStatus(uid);
+    if (!status.available) {
+      return res.status(501).json({ success: false, state: 'not_connected', connected: false, error: WHATSAPP_UNAVAILABLE_MESSAGE, code: WHATSAPP_PAIRING_UNAVAILABLE_CODE });
+    }
+    if (!status.connected) {
+      return res.status(409).json({ success: false, state: status.state, connected: false, error: 'WhatsApp is not connected — pair it first from menu → Connectors.' });
+    }
+    // A transport is connected but tool execution is not wired
+    // yet; say so instead of returning an empty fake success.
+    return res.status(501).json({ success: false, state: 'connected', connected: true, error: 'WhatsApp is paired, but chat tools are not wired on the server yet.', code: WHATSAPP_PAIRING_UNAVAILABLE_CODE });
+  });
+  app.get('/api/whatsapp/chats', whatsAppToolUnavailable);
+  app.get('/api/whatsapp/messages', whatsAppToolUnavailable);
+  app.post('/api/whatsapp/send', whatsAppToolUnavailable);
   app.post('/api/auth/unpair', toAsyncHandler(async (req, res) => {
     // S18-M4 (R1): unpair deletes the pairing's registry record — the id
     // no longer selects its slots if the cookie is ever replayed. (Its
