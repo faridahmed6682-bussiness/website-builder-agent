@@ -2272,7 +2272,22 @@ interface FreeChatSseChannel {
    * reasoning_summary, content-part vs delta audio, and
    * choice/delta/message logprobs (legacy tokens[] included)
    * all combine across spellings, then flush in the shape the
-   * provider last used. */
+   * provider last used. For audio content parts the variant
+   * also encodes the part's original `type` (empty when the
+   * part was typeless) so flush reconstructs that exact type
+   * instead of inventing 'audio'/'output_audio'.
+   *
+   * Accepted isolation (F2e, deliberate — do not "unify"):
+   * reasoning_details[].summary (detail) vs the object/flat/part
+   * summary, audio transcript vs audio data, and answer content
+   * vs audio transcript are SEPARATE channels. Those are
+   * distinct surfaces a client collects separately (per-detail
+   * summary vs top-level summary; text rendition vs encoded
+   * audio; answer text vs audio rendition), so a key split
+   * across two of them does not reassemble in any one collected
+   * string, while unifying them would flush held text onto the
+   * wrong surface. A whole key on any one surface is still
+   * caught by the per-event deep scrub. */
   variant?: string;
 }
 interface FreeChatSseHeld {
@@ -2281,84 +2296,173 @@ interface FreeChatSseHeld {
   template: Record<string, unknown>;
 }
 
+/** Append held text to container[field] without ever replacing
+ * an existing value of an unknown shape (F2e): a string field
+ * absorbs the text in place, an array field gains it as a new
+ * entry, a record field absorbs it into its string `text`
+ * (other record fields preserved), and any other existing
+ * value (number/boolean/null/record without a text string) is
+ * preserved verbatim as the first element of a wrapping array
+ * with the held text after it. Only an absent field is created
+ * as a plain string. */
+function appendHeldStringField(
+  container: Record<string, unknown>, field: string, text: string,
+): void {
+  const existing = container[field];
+  if (existing === undefined || typeof existing === 'string') {
+    container[field] = `${typeof existing === 'string' ? existing : ''}${text}`;
+  } else if (Array.isArray(existing)) {
+    existing.push(text);
+  } else if (isRecord(existing) && typeof existing.text === 'string') {
+    existing.text = `${existing.text}${text}`;
+  } else {
+    container[field] = [existing, text];
+  }
+}
+
+/** Return container[field] as a record for held-text
+ * scaffolding, creating it when absent and preserving a
+ * non-record existing value instead of replacing it: a string
+ * or array value is kept under `preserveField` (e.g. a string
+ * delta becomes { content: <string> }), any other unknown
+ * value is kept verbatim as preserveField's sole array entry. */
+function ensureHeldRecord(
+  container: Record<string, unknown>, field: string, preserveField: string,
+): Record<string, unknown> {
+  const existing = container[field];
+  if (isRecord(existing)) return existing;
+  const record: Record<string, unknown> = {};
+  if (typeof existing === 'string' || Array.isArray(existing)) {
+    record[preserveField] = existing;
+  } else if (existing !== undefined) {
+    record[preserveField] = [existing];
+  }
+  container[field] = record;
+  return record;
+}
+
+/** Return container[field] as an array for held-text
+ * scaffolding, preserving a non-array existing value verbatim
+ * as the first entry instead of replacing it. */
+function ensureHeldArray(
+  container: Record<string, unknown>, field: string,
+): unknown[] {
+  const existing = container[field];
+  if (Array.isArray(existing)) return existing;
+  const entries: unknown[] = existing === undefined ? [] : [existing];
+  container[field] = entries;
+  return entries;
+}
+
 /** Append held summary text to container[field], reconstructing
- * the shape the held fragment arrived in (plain string,
- * summary_text entry, or bare-string entry) when the field is
- * absent. When the finishing event already carries the field in
- * another shape, that value is never destroyed: a string field
+ * the shape the held fragment arrived in (plain string, bare
+ * entry, summary_text entry with a `text` or `summary_text`
+ * field, or a record { text } / { summary_text }) when the
+ * field is absent. When the finishing event already carries
+ * the field in another shape, that value is never destroyed
+ * or replaced — including unknown shapes: a string field
  * absorbs entry-0 text in place, an entries field absorbs
- * string text into entry 0, and a held entry past index 0
- * converts a string field into entries with the existing string
- * preserved as entry 0. */
+ * text into its entry, a record field absorbs text into its
+ * text/summary_text string (other fields preserved), a held
+ * entry past index 0 converts a string/record/unknown field
+ * into entries with the existing value preserved as entry 0,
+ * and an unknown entry value is preserved verbatim beside the
+ * reconstructed held entry. */
 function appendHeldSummary(
   container: Record<string, unknown>, field: string, held: FreeChatSseHeld,
 ): void {
   const shape = (held.channel.variant ?? '').split(':')[1] ?? 'string';
   const subIndex = held.channel.subIndex ?? 0;
   const existing = container[field];
-  const makeEntry = (text: string): unknown => (
-    shape === 'bare' ? text : { type: 'summary_text', text }
-  );
-  if (shape === 'string') {
-    if (typeof existing === 'string' || existing === undefined) {
-      container[field] = `${typeof existing === 'string' ? existing : ''}${held.text}`;
-      return;
-    }
-    if (Array.isArray(existing)) {
-      if (existing.length === 0) existing.push(makeEntry(held.text));
-      else if (typeof existing[0] === 'string') existing[0] = `${existing[0]}${held.text}`;
-      else if (isRecord(existing[0])) {
-        existing[0].text = `${typeof existing[0].text === 'string' ? existing[0].text : ''}${held.text}`;
-      } else existing.push(makeEntry(held.text));
-      return;
-    }
-    container[field] = held.text;
+  const makeEntry = (text: string): unknown => {
+    if (shape === 'bare') return text;
+    if (shape === 'entry-summary-text') return { summary_text: text };
+    return { type: 'summary_text', text };
+  };
+  const makeShape = (text: string): unknown => {
+    if (shape === 'string') return text;
+    if (shape === 'record') return { text };
+    if (shape === 'record-summary-text') return { summary_text: text };
+    const entries: unknown[] = [];
+    while (entries.length < subIndex) entries.push(makeEntry(''));
+    entries.push(makeEntry(text));
+    return entries;
+  };
+  if (existing === undefined) {
+    container[field] = makeShape(held.text);
     return;
   }
   if (Array.isArray(existing)) {
     while (existing.length <= subIndex) existing.push(makeEntry(''));
     const entry: unknown = existing[subIndex];
     if (typeof entry === 'string') existing[subIndex] = `${entry}${held.text}`;
-    else if (isRecord(entry)) {
-      entry.text = `${typeof entry.text === 'string' ? entry.text : ''}${held.text}`;
-    } else existing[subIndex] = makeEntry(held.text);
+    else if (isRecord(entry) && typeof entry.text === 'string') {
+      entry.text = `${entry.text}${held.text}`;
+    } else if (isRecord(entry) && typeof entry.summary_text === 'string') {
+      entry.summary_text = `${entry.summary_text}${held.text}`;
+    } else if (isRecord(entry)) {
+      // Unknown record entry: keep its fields, add the held text.
+      entry.text = held.text;
+    } else {
+      existing[subIndex] = [entry, makeEntry(held.text)];
+    }
     return;
   }
-  if (typeof existing === 'string' && subIndex === 0) {
+  if (subIndex === 0 && typeof existing === 'string') {
     container[field] = `${existing}${held.text}`;
     return;
   }
-  const entries: unknown[] = [];
-  if (typeof existing === 'string') entries.push(makeEntry(existing));
+  if (subIndex === 0 && isRecord(existing)) {
+    if (typeof existing.text === 'string') {
+      existing.text = `${existing.text}${held.text}`;
+    } else if (typeof existing.summary_text === 'string') {
+      existing.summary_text = `${existing.summary_text}${held.text}`;
+    } else {
+      existing.text = held.text;
+    }
+    return;
+  }
+  // Held entry past index 0 (or an unknown existing shape):
+  // convert to entries with the existing value preserved as
+  // entry 0 verbatim, never replaced.
+  const entries: unknown[] = [
+    typeof existing === 'string' ? makeEntry(existing) : existing,
+  ];
   while (entries.length <= subIndex) entries.push(makeEntry(''));
-  entries[subIndex] = makeEntry(held.text);
+  if (subIndex === 0) entries.push(makeEntry(held.text));
+  else entries[subIndex] = makeEntry(held.text);
   container[field] = entries;
 }
 
 /** Append a reconstructed content part to delta.content without
- * destroying an existing string/array content value. */
+ * destroying an existing content value of any shape: an array
+ * gains the part, a string (even empty) is preserved as a text
+ * part, and a record or unknown value is preserved verbatim as
+ * the first entry. Only absent content becomes [part]. */
 function appendHeldContentPart(
   delta: Record<string, unknown>, part: Record<string, unknown>,
 ): void {
   const existing = delta.content;
-  if (Array.isArray(existing)) {
-    existing.push(part);
-  } else if (typeof existing === 'string' && existing !== '') {
-    delta.content = [{ type: 'text', text: existing }, part];
-  } else if (isRecord(existing)) {
-    delta.content = [existing, part];
-  } else {
+  if (existing === undefined) {
     delta.content = [part];
+  } else if (Array.isArray(existing)) {
+    existing.push(part);
+  } else if (typeof existing === 'string') {
+    delta.content = [{ type: 'text', text: existing }, part];
+  } else {
+    delta.content = [existing, part];
   }
 }
 
 /** Append held delta text to an event's channel field, creating
- * the choice/delta/tool-call scaffolding when absent. */
+ * the choice/delta/tool-call scaffolding when absent. F2e:
+ * scaffolding and target fields already present in an unknown
+ * shape on the finishing event are preserved verbatim (wrapped
+ * or kept under a content/arguments field), never replaced. */
 function appendHeldToSseEvent(
   event: Record<string, unknown>, held: FreeChatSseHeld,
 ): void {
-  if (!Array.isArray(event.choices)) event.choices = [];
-  const choices = event.choices as unknown[];
+  const choices = ensureHeldArray(event, 'choices');
   let choice = choices.find(
     (c) => isRecord(c) && c.index === held.channel.choiceIndex,
   ) as Record<string, unknown> | undefined;
@@ -2367,64 +2471,138 @@ function appendHeldToSseEvent(
     choices.push(choice);
   }
   if (held.channel.kind === 'text') {
-    choice.text = `${typeof choice.text === 'string' ? choice.text : ''}${held.text}`;
+    appendHeldStringField(choice, 'text', held.text);
     return;
   }
   if (held.channel.kind === 'logprobToken') {
-    // Variant is `<holder>:<shape>`: holder choice/delta/message,
-    // shape content/refusal token objects, legacy tokens[]
-    // (bare strings or token objects), or a bare logprobs array.
-    // Flush back into the same holder/shape the fragment used.
-    const [holderName, shape] = (held.channel.variant ?? 'choice:content').split(':');
-    if (!isRecord(choice.delta)) choice.delta = {};
+    // Variant is `<holder>:<shape>`: holder choice/delta/message;
+    // shape content/refusal token objects (or -bare strings,
+    // -text objects, -string field), legacy tokens[] (bare
+    // strings, token or text objects), a bare logprobs array
+    // (array/array-bare/array-text), a plain logprobs string,
+    // or a direct { token } / { text } logprobs object. Flush
+    // back into the same holder/shape the fragment used,
+    // preserving any different/unknown shape already present.
+    const [holderName, shapeRaw] = (held.channel.variant ?? 'choice:content').split(':');
+    const shape = shapeRaw || 'content';
     let container: Record<string, unknown> = choice;
     if (holderName === 'delta') {
-      container = choice.delta as Record<string, unknown>;
+      container = ensureHeldRecord(choice, 'delta', 'content');
     } else if (holderName === 'message') {
-      if (!isRecord(choice.message)) choice.message = {};
-      container = choice.message as Record<string, unknown>;
+      container = ensureHeldRecord(choice, 'message', 'content');
     }
     const bare = shape === 'tokens' || shape === 'array-bare'
-      || (shape ?? '').endsWith('-bare');
+      || shape === 'string' || shape.endsWith('-bare')
+      || shape.endsWith('-string');
+    const textEntry = shape === 'direct-text' || shape.endsWith('-text');
     const entry: unknown = bare
       ? held.text
-      : { token: held.text, logprob: null, bytes: null };
-    if (shape === 'array' || shape === 'array-bare'
-      || Array.isArray(container.logprobs)) {
-      if (!Array.isArray(container.logprobs)) container.logprobs = [];
-      (container.logprobs as unknown[]).push(entry);
+      : textEntry
+        ? { text: held.text }
+        : { token: held.text, logprob: null, bytes: null };
+    const existing = container.logprobs;
+    if (shape === 'string') {
+      if (existing === undefined || typeof existing === 'string') {
+        container.logprobs = `${typeof existing === 'string' ? existing : ''}${held.text}`;
+      } else if (Array.isArray(existing)) {
+        existing.push(held.text);
+      } else if (isRecord(existing)
+        && (Array.isArray(existing.content) || Array.isArray(existing.tokens))) {
+        const list = (Array.isArray(existing.content)
+          ? existing.content : existing.tokens) as unknown[];
+        list.push(held.text);
+      } else {
+        container.logprobs = [existing, held.text];
+      }
       return;
     }
-    if (!isRecord(container.logprobs)) container.logprobs = {};
-    const logprobs = container.logprobs as Record<string, unknown>;
-    const field = (shape ?? 'content').startsWith('tokens')
-      ? 'tokens'
-      : (shape ?? 'content').replace(/-bare$/, '');
-    if (!Array.isArray(logprobs[field])) {
-      logprobs[field] = logprobs[field] === undefined ? [] : [logprobs[field]];
+    if (shape === 'direct-token' || shape === 'direct-text') {
+      const field = shape === 'direct-text' ? 'text' : 'token';
+      if (existing === undefined) {
+        container.logprobs = { [field]: held.text };
+      } else if (typeof existing === 'string') {
+        container.logprobs = { [field]: `${existing}${held.text}` };
+      } else if (Array.isArray(existing)) {
+        existing.push(entry);
+      } else if (isRecord(existing)) {
+        appendHeldStringField(existing, field, held.text);
+      } else {
+        container.logprobs = [existing, { [field]: held.text }];
+      }
+      return;
     }
-    (logprobs[field] as unknown[]).push(entry);
+    if (shape === 'array' || shape === 'array-bare' || shape === 'array-text') {
+      if (existing === undefined) {
+        container.logprobs = [entry];
+      } else if (Array.isArray(existing)) {
+        existing.push(entry);
+      } else if (isRecord(existing)
+        && (Array.isArray(existing.content) || Array.isArray(existing.tokens))) {
+        const list = (Array.isArray(existing.content)
+          ? existing.content : existing.tokens) as unknown[];
+        list.push(entry);
+      } else {
+        container.logprobs = [existing, entry];
+      }
+      return;
+    }
+    // Field shapes: content/refusal/tokens (+ -bare/-text/-string).
+    const field = shape.startsWith('tokens')
+      ? 'tokens'
+      : shape.replace(/-(bare|text|string)$/, '');
+    const reconstruct = (): Record<string, unknown> => (
+      shape.endsWith('-string')
+        ? { [field]: held.text }
+        : { [field]: [entry] }
+    );
+    if (existing === undefined) {
+      container.logprobs = reconstruct();
+    } else if (Array.isArray(existing)) {
+      existing.push(entry);
+    } else if (typeof existing === 'string') {
+      if (bare) container.logprobs = `${existing}${held.text}`;
+      else container.logprobs = { [field]: [existing, entry] };
+    } else if (isRecord(existing)) {
+      const fieldValue = existing[field];
+      if (fieldValue === undefined) {
+        existing[field] = shape.endsWith('-string') ? held.text : [entry];
+      } else if (Array.isArray(fieldValue)) {
+        fieldValue.push(entry);
+      } else if (typeof fieldValue === 'string' && bare) {
+        existing[field] = `${fieldValue}${held.text}`;
+      } else {
+        existing[field] = [fieldValue, entry];
+      }
+    } else {
+      container.logprobs = [existing, reconstruct()];
+    }
     return;
   }
-  if (!isRecord(choice.delta)) choice.delta = {};
-  const delta = choice.delta as Record<string, unknown>;
+  const delta = ensureHeldRecord(choice, 'delta', 'content');
   if (held.channel.kind === 'content' || held.channel.kind === 'reasoning') {
     const field = held.channel.kind === 'content' ? 'content' : 'reasoning_content';
-    delta[field] = `${typeof delta[field] === 'string' ? delta[field] : ''}${held.text}`;
+    const existing = delta[field];
+    if (held.channel.kind === 'content' && Array.isArray(existing)) {
+      existing.push({ type: 'text', text: held.text });
+    } else if (held.channel.kind === 'content' && existing !== undefined
+      && typeof existing !== 'string'
+      && !(isRecord(existing) && typeof existing.text === 'string')) {
+      delta[field] = [existing, { type: 'text', text: held.text }];
+    } else {
+      appendHeldStringField(delta, field, held.text);
+    }
     return;
   }
   if (held.channel.kind === 'functionArgs' || held.channel.kind === 'functionName') {
-    if (!isRecord(delta.function_call)) delta.function_call = {};
-    const fn = delta.function_call as Record<string, unknown>;
+    const fn = ensureHeldRecord(delta, 'function_call', 'arguments');
     const field = held.channel.kind === 'functionArgs' ? 'arguments' : 'name';
-    fn[field] = `${typeof fn[field] === 'string' ? fn[field] : ''}${held.text}`;
+    appendHeldStringField(fn, field, held.text);
     return;
   }
   if (held.channel.kind === 'reasoningDetail'
     || held.channel.kind === 'reasoningSummary'
     || held.channel.kind === 'reasoningDetailData') {
-    if (!Array.isArray(delta.reasoning_details)) delta.reasoning_details = [];
-    const details = delta.reasoning_details as unknown[];
+    const details = ensureHeldArray(delta, 'reasoning_details');
     let detail = details.find(
       (d) => isRecord(d) && d.index === held.channel.toolIndex,
     ) as Record<string, unknown> | undefined;
@@ -2439,57 +2617,133 @@ function appendHeldToSseEvent(
       details.push(detail);
     }
     if (held.channel.kind === 'reasoningDetail') {
-      detail.text = `${typeof detail.text === 'string' ? detail.text : ''}${held.text}`;
+      appendHeldStringField(detail, 'text', held.text);
     } else if (held.channel.kind === 'reasoningDetailData') {
-      detail.data = `${typeof detail.data === 'string' ? detail.data : ''}${held.text}`;
+      appendHeldStringField(detail, 'data', held.text);
     } else {
-      appendHeldSummary(detail, 'summary', held);
+      // Spelling detail -> summary, detail-text -> summary_text.
+      const spelling = (held.channel.variant ?? '').split(':')[0];
+      appendHeldSummary(
+        detail, spelling === 'detail-text' ? 'summary_text' : 'summary', held,
+      );
     }
     return;
   }
   if (held.channel.kind === 'reasoningObjectSummary') {
-    // Variant spelling is the last one seen: `flat:*` flushes to
-    // reasoning_summary, `reasoning:*` to reasoning.summary; the
-    // other spelling already on the event is left untouched.
-    if ((held.channel.variant ?? '').startsWith('flat:')) {
-      appendHeldSummary(delta, 'reasoning_summary', held);
-    } else {
+    // Variant spelling is the last one seen: flat -> the
+    // reasoning_summary field, flat-text -> summary_text,
+    // summary -> the summary field, reasoning/reasoning-text ->
+    // reasoning.summary / reasoning.summary_text, and
+    // part[@<type>]/part-text[@<type>] -> a content part. The
+    // other spellings already on the event are left untouched.
+    const spelling = (held.channel.variant ?? '').split(':')[0] ?? 'flat';
+    const [spellingBase, encodedType] = spelling.split('@');
+    if (spellingBase === 'part' || spellingBase === 'part-text'
+      || spellingBase === 'part-entry') {
+      const part: Record<string, unknown> = {};
+      if (encodedType) {
+        try { part.type = decodeURIComponent(encodedType); } catch { part.type = encodedType; }
+      }
+      if (spellingBase === 'part-entry') {
+        appendHeldStringField(part, 'text', held.text);
+      } else {
+        appendHeldSummary(
+          part, spellingBase === 'part-text' ? 'summary_text' : 'summary', held,
+        );
+      }
+      appendHeldContentPart(delta, part);
+    } else if (spellingBase === 'reasoning' || spellingBase === 'reasoning-text') {
       if (!isRecord(delta.reasoning)) {
-        if (typeof delta.reasoning === 'string' && delta.reasoning !== '') {
-          delta.reasoning_content = `${typeof delta.reasoning_content === 'string' ? delta.reasoning_content : ''}${delta.reasoning}`;
+        const existingReasoning = delta.reasoning;
+        if (existingReasoning !== undefined) {
+          // Preserve a string/array/unknown reasoning value
+          // under reasoning_content instead of replacing it.
+          if (typeof existingReasoning === 'string'
+            && typeof delta.reasoning_content === 'string') {
+            delta.reasoning_content = `${delta.reasoning_content}${existingReasoning}`;
+          } else if (delta.reasoning_content === undefined) {
+            delta.reasoning_content = existingReasoning;
+          } else {
+            delta.reasoning_content = [delta.reasoning_content, existingReasoning];
+          }
         }
         delta.reasoning = {};
       }
       appendHeldSummary(
-        delta.reasoning as Record<string, unknown>, 'summary', held,
+        delta.reasoning as Record<string, unknown>,
+        spellingBase === 'reasoning-text' ? 'summary_text' : 'summary',
+        held,
       );
+    } else {
+      const field = spellingBase === 'flat-text'
+        ? 'summary_text'
+        : spellingBase === 'summary' ? 'summary' : 'reasoning_summary';
+      appendHeldSummary(delta, field, held);
     }
     return;
   }
   if (held.channel.kind === 'audioTranscript' || held.channel.kind === 'audioData') {
     const field = held.channel.kind === 'audioTranscript' ? 'transcript' : 'data';
-    // Content-part fragments flush back as a content part in the
-    // shape they arrived in, never into delta.audio; holder
-    // fragments (delta/message/choice audio) flush to delta.audio.
-    if (held.channel.variant === 'part') {
-      appendHeldContentPart(delta, { type: 'audio', [field]: held.text });
-    } else if (held.channel.variant === 'part-audio') {
-      appendHeldContentPart(delta, { type: 'audio', audio: { [field]: held.text } });
-    } else if (held.channel.variant === 'part-data') {
-      appendHeldContentPart(delta, { type: 'audio', data: held.text });
-    } else if (held.channel.variant === 'part-output-audio') {
-      appendHeldContentPart(delta, {
-        type: 'output_audio', output_audio: { [field]: held.text },
-      });
+    const variant = held.channel.variant ?? '';
+    if (variant.startsWith('part:')) {
+      // Variant part:<encoded original type>:<shape>; shape is
+      // direct, a nested record field (audio/output_audio/
+      // input_audio), that field as a string, or that field as
+      // an array (array entries reconstruct as one entry).
+      const [, encodedType, shapeRaw] = variant.split(':');
+      const shape = shapeRaw || 'direct';
+      const part: Record<string, unknown> = {};
+      if (encodedType) {
+        try { part.type = decodeURIComponent(encodedType); } catch { part.type = encodedType; }
+      }
+      if (shape === 'direct') {
+        part[field] = held.text;
+      } else if (shape.endsWith('-array-string')) {
+        part[shape.replace(/-array-string$/, '')] = [held.text];
+      } else if (shape.endsWith('-string')) {
+        part[shape.replace(/-string$/, '')] = held.text;
+      } else if (shape.endsWith('-array')) {
+        part[shape.replace(/-array$/, '')] = [{ [field]: held.text }];
+      } else {
+        part[shape] = { [field]: held.text };
+      }
+      appendHeldContentPart(delta, part);
+      return;
+    }
+    // Holder variant holder:<holder>:<field>:<shape>; flush to
+    // delta.<field> in the shape the fragment arrived in
+    // (record/string/array), preserving a different or unknown
+    // shape already present on the finishing event.
+    const [, , holderFieldRaw, shapeRaw] = variant.split(':');
+    const holderField = holderFieldRaw || 'audio';
+    const shape = shapeRaw || 'record';
+    const existing = delta[holderField];
+    const reconstruct = (): unknown => {
+      if (shape === 'string') return held.text;
+      if (shape === 'array-string') return [held.text];
+      if (shape === 'array') return [{ [field]: held.text }];
+      return { [field]: held.text };
+    };
+    if (existing === undefined) {
+      delta[holderField] = reconstruct();
+    } else if (typeof existing === 'string') {
+      // A string holder is audio data; a held transcript is a
+      // separate surface (accepted isolation), so keep the
+      // string as data beside it instead of merging into it.
+      if (field === 'data') delta[holderField] = `${existing}${held.text}`;
+      else delta[holderField] = { data: existing, transcript: held.text };
+    } else if (Array.isArray(existing)) {
+      existing.push(shape === 'array-string' || shape === 'string'
+        ? held.text
+        : { [field]: held.text });
+    } else if (isRecord(existing)) {
+      appendHeldStringField(existing, field, held.text);
     } else {
-      if (!isRecord(delta.audio)) delta.audio = {};
-      const audio = delta.audio as Record<string, unknown>;
-      audio[field] = `${typeof audio[field] === 'string' ? audio[field] : ''}${held.text}`;
+      delta[holderField] = [existing, reconstruct()];
     }
     return;
   }
-  if (!Array.isArray(delta.tool_calls)) delta.tool_calls = [];
-  const toolCalls = delta.tool_calls as unknown[];
+  const toolCalls = ensureHeldArray(delta, 'tool_calls');
   let toolCall = toolCalls.find(
     (t) => isRecord(t) && t.index === held.channel.toolIndex,
   ) as Record<string, unknown> | undefined;
@@ -2501,10 +2755,9 @@ function appendHeldToSseEvent(
     };
     toolCalls.push(toolCall);
   }
-  if (!isRecord(toolCall.function)) toolCall.function = { name: '', arguments: '' };
-  const fn = toolCall.function as Record<string, unknown>;
+  const fn = ensureHeldRecord(toolCall, 'function', 'arguments');
   const field = held.channel.kind === 'toolName' ? 'name' : 'arguments';
-  fn[field] = `${typeof fn[field] === 'string' ? fn[field] : ''}${held.text}`;
+  appendHeldStringField(fn, field, held.text);
 }
 
 /** SSE scrub transform. Line-buffered (a key split across
@@ -2545,7 +2798,24 @@ function appendHeldToSseEvent(
  * last-seen shape is kept on the channel so flush reconstructs
  * it (content part, summary entries, flat spelling, legacy
  * tokens) without destroying a different shape already present
- * on the finishing event. */
+ * on the finishing event.
+ *
+ * F2e: the remaining wire shapes of those streams register on
+ * the same channels — holder output_audio/input_audio and
+ * holder audio as a string/array, typeless part data,
+ * input_audio parts, string/array audio/output_audio part
+ * fields (the audio variant encodes the part's original type,
+ * empty when typeless), summary as a record { text }, entries
+ * with a summary_text field, a direct summary_text field, and
+ * summary content parts, and logprobs as a plain string, a
+ * direct { token } / { text } object, { text } entries, or a
+ * string content/refusal/tokens field. Flush (appendHeld*)
+ * never replaces an existing finishing-event value of an
+ * unknown shape; it is preserved verbatim beside the held
+ * text. Accepted isolation: detail summary vs object/flat/part
+ * summary, audio transcript vs audio data, and answer content
+ * vs audio transcript remain separate channels (see the
+ * channel variant note for why). */
 function scrubFreeChatSseStream(
   source: ReadableStream<Uint8Array>,
   laneKey: string,
@@ -2624,13 +2894,17 @@ function scrubFreeChatSseStream(
           set: (v: string) => { holder[field] = v; },
         });
       };
-      // A summary may be a plain string fragment or an array of
-      // summary_text entries (or bare strings). One channel per
+      // A summary may be a plain string, a record { text } /
+      // { summary_text }, or an array of entries (bare strings,
+      // { text }, or { summary_text }). One channel per
       // detail/entry index across all shapes and spellings: the
-      // string shape is entry 0, so a key split string->entry,
-      // entry->string, or reasoning.summary->reasoning_summary
-      // still combines; `spelling` only records the last shape
-      // for flush reconstruction.
+      // string/record shapes are entry 0, so a key split
+      // string->entry, record->summary_text field, or
+      // reasoning.summary->reasoning_summary still combines;
+      // `spelling` only records the last shape for flush
+      // reconstruction. Detail summaries stay isolated from
+      // object/flat/part summaries (accepted isolation, see the
+      // channel variant note).
       const addSummaryField = (
         holder: Record<string, unknown>,
         field: string,
@@ -2638,69 +2912,155 @@ function scrubFreeChatSseStream(
         toolIndex = 0,
         spelling = 'detail',
       ): void => {
-        if (typeof holder[field] === 'string') {
+        const value = holder[field];
+        if (typeof value === 'string') {
           addStringField(
             holder, field, kind, toolIndex, 0, `${spelling}:string`, 'summary:0',
           );
           return;
         }
-        if (!Array.isArray(holder[field])) return;
-        holder[field].forEach((entry, entryIndex) => {
+        if (isRecord(value)) {
+          addStringField(
+            value, 'text', kind, toolIndex, 0, `${spelling}:record`, 'summary:0',
+          );
+          addStringField(
+            value, 'summary_text', kind, toolIndex, 0,
+            `${spelling}:record-summary-text`, 'summary:0',
+          );
+          return;
+        }
+        if (!Array.isArray(value)) return;
+        value.forEach((entry, entryIndex) => {
           if (isRecord(entry)) {
             addStringField(
               entry, 'text', kind, toolIndex, entryIndex,
               `${spelling}:entry`, `summary:${String(entryIndex)}`,
             );
+            addStringField(
+              entry, 'summary_text', kind, toolIndex, entryIndex,
+              `${spelling}:entry-summary-text`, `summary:${String(entryIndex)}`,
+            );
           } else if (typeof entry === 'string') {
             addStringField(
-              holder[field] as Record<string, unknown>,
+              value as unknown as Record<string, unknown>,
               String(entryIndex), kind, toolIndex, entryIndex,
               `${spelling}:bare`, `summary:${String(entryIndex)}`,
             );
           }
         });
       };
+      // Audio fragments in any nested shape: a record
+      // { transcript, data }, a plain string (data), or an
+      // array of string/record entries. `variantFor` maps the
+      // shape suffix to the channel variant; transcript and
+      // data stay separate channels (accepted isolation).
+      const addAudioValue = (
+        holder: Record<string, unknown>,
+        field: string,
+        variantFor: (shape: string) => string,
+      ): void => {
+        const value = holder[field];
+        if (typeof value === 'string') {
+          addStringField(
+            holder, field, 'audioData', 0, undefined, variantFor('string'), 'audio',
+          );
+        } else if (isRecord(value)) {
+          addStringField(
+            value, 'transcript', 'audioTranscript',
+            0, undefined, variantFor('record'), 'audio',
+          );
+          addStringField(
+            value, 'data', 'audioData', 0, undefined, variantFor('record'), 'audio',
+          );
+        } else if (Array.isArray(value)) {
+          value.forEach((entry, entryIndex) => {
+            if (typeof entry === 'string') {
+              addStringField(
+                value as unknown as Record<string, unknown>, String(entryIndex),
+                'audioData', 0, undefined, variantFor('array-string'), 'audio',
+              );
+            } else if (isRecord(entry)) {
+              addStringField(
+                entry, 'transcript', 'audioTranscript',
+                0, undefined, variantFor('array'), 'audio',
+              );
+              addStringField(
+                entry, 'data', 'audioData', 0, undefined, variantFor('array'), 'audio',
+              );
+            }
+          });
+        }
+      };
       // Content may arrive as text parts instead of a string;
       // each part's text rides the same channel, in order.
       const addContentField = (holder: Record<string, unknown>): void => {
         addStringField(holder, 'content', 'content');
+        if (isRecord(holder.content)) {
+          addStringField(holder.content, 'text', 'content');
+          return;
+        }
         if (!Array.isArray(holder.content)) return;
-        for (const part of holder.content) {
-          if (!isRecord(part)) continue;
-          addStringField(part, 'text', 'content');
+        holder.content.forEach((partRaw, partIndex) => {
+          if (typeof partRaw === 'string') {
+            addStringField(
+              holder.content as Record<string, unknown>,
+              String(partIndex), 'content',
+            );
+            return;
+          }
+          if (!isRecord(partRaw)) return;
+          const part = partRaw;
+          const partType = typeof part.type === 'string' ? part.type : '';
+          const encodedType = encodeURIComponent(partType);
+          // A summary part: summary/summary_text fields in any
+          // summary shape, or a summary-typed part's own
+          // text/summary_text, ride the object summary channel;
+          // the variant encodes the original part type.
+          addSummaryField(
+            part, 'summary', 'reasoningObjectSummary', 0, `part@${encodedType}`,
+          );
+          addSummaryField(
+            part, 'summary_text', 'reasoningObjectSummary', 0,
+            `part-text@${encodedType}`,
+          );
+          if (partType.includes('summary')) {
+            addStringField(
+              part, 'text', 'reasoningObjectSummary', 0, 0,
+              `part-entry@${encodedType}:entry`, 'summary:0',
+            );
+            // summary_text already registered above as a field;
+            // do not also ride it as content.
+          } else {
+            addStringField(part, 'text', 'content');
+          }
           addStringField(part, 'refusal', 'content');
           // Audio content parts carry transcript/data fragments
           // on the same logical channel as holder audio (a split
-          // part->delta still combines); the variant remembers
-          // the part shape for flush reconstruction.
-          addStringField(
-            part, 'transcript', 'audioTranscript', 0, undefined, 'part', 'audio',
+          // part->delta still combines); the variant encodes the
+          // part's original type (empty when typeless) and shape
+          // for flush reconstruction. Direct data registers for
+          // audio-typed and typeless parts; nested
+          // audio/output_audio/input_audio register as a record,
+          // a plain string, or an array, whatever the part type.
+          const partVariant = (shape: string): string => (
+            `part:${encodedType}:${shape}`
           );
-          if (typeof part.type === 'string' && part.type.includes('audio')) {
+          addStringField(
+            part, 'transcript', 'audioTranscript', 0, undefined,
+            partVariant('direct'), 'audio',
+          );
+          if (partType === '' || partType.includes('audio')) {
             addStringField(
-              part, 'data', 'audioData', 0, undefined, 'part-data', 'audio',
+              part, 'data', 'audioData', 0, undefined,
+              partVariant('direct'), 'audio',
             );
           }
-          if (isRecord(part.audio)) {
-            addStringField(
-              part.audio, 'transcript', 'audioTranscript',
-              0, undefined, 'part-audio', 'audio',
-            );
-            addStringField(
-              part.audio, 'data', 'audioData', 0, undefined, 'part-audio', 'audio',
-            );
+          for (const nestedField of ['audio', 'output_audio', 'input_audio']) {
+            addAudioValue(part, nestedField, (shape) => partVariant(
+              shape === 'record' ? nestedField : `${nestedField}-${shape}`,
+            ));
           }
-          if (isRecord(part.output_audio)) {
-            addStringField(
-              part.output_audio, 'transcript', 'audioTranscript',
-              0, undefined, 'part-output-audio', 'audio',
-            );
-            addStringField(
-              part.output_audio, 'data', 'audioData',
-              0, undefined, 'part-output-audio', 'audio',
-            );
-          }
-        }
+        });
       };
       // Every delta-split text channel, not just content/args:
       // a key split across tool-call NAME fragments,
@@ -2730,16 +3090,22 @@ function scrubFreeChatSseStream(
             ? detailRaw.index : detailPosition;
           addStringField(detailRaw, 'text', 'reasoningDetail', detailIndex);
           // reasoning.summary details stream summary fragments
-          // (string or summary_text entries) per detail index;
+          // (string, record, or summary_text entries, under
+          // summary or summary_text) per detail index;
           // reasoning.encrypted details stream data fragments
           // the client concatenates to pass back.
           addSummaryField(detailRaw, 'summary', 'reasoningSummary', detailIndex);
+          addSummaryField(
+            detailRaw, 'summary_text', 'reasoningSummary', detailIndex, 'detail-text',
+          );
           addStringField(detailRaw, 'data', 'reasoningDetailData', detailIndex);
         });
       };
-      // reasoning as an object: { summary: string | entries },
-      // plus text/content spellings riding the reasoning
-      // channel; and the flat reasoning_summary spelling.
+      // reasoning as an object: { summary/summary_text: string |
+      // record | entries }, plus text/content spellings riding
+      // the reasoning channel; and the flat reasoning_summary /
+      // summary_text / summary spellings on the holder itself.
+      // All are one logical summary channel (see addSummaryField).
       const addReasoningObject = (holder: Record<string, unknown>): void => {
         if (isRecord(holder.reasoning)) {
           addStringField(holder.reasoning, 'text', 'reasoning');
@@ -2747,33 +3113,45 @@ function scrubFreeChatSseStream(
           addSummaryField(
             holder.reasoning, 'summary', 'reasoningObjectSummary', 0, 'reasoning',
           );
+          addSummaryField(
+            holder.reasoning, 'summary_text', 'reasoningObjectSummary', 0,
+            'reasoning-text',
+          );
         }
-        // Cross-spelling: reasoning_summary is the same logical
-        // summary channel as reasoning.summary (see addSummaryField).
         addSummaryField(
           holder, 'reasoning_summary', 'reasoningObjectSummary', 0, 'flat',
         );
+        addSummaryField(
+          holder, 'summary_text', 'reasoningObjectSummary', 0, 'flat-text',
+        );
+        addSummaryField(
+          holder, 'summary', 'reasoningObjectSummary', 0, 'summary',
+        );
       };
-      const addAudioTranscript = (
+      // Holder audio: audio/output_audio/input_audio on the
+      // choice/delta/message, each a record { transcript, data },
+      // a plain string (data), or an array of entries — the
+      // same logical channels as audio content parts.
+      const addAudioHolder = (
         holder: Record<string, unknown>, holderName: string,
       ): void => {
-        if (isRecord(holder.audio)) {
-          addStringField(
-            holder.audio, 'transcript', 'audioTranscript',
-            0, undefined, holderName, 'audio',
-          );
-          addStringField(
-            holder.audio, 'data', 'audioData', 0, undefined, holderName, 'audio',
-          );
+        for (const field of ['audio', 'output_audio', 'input_audio']) {
+          addAudioValue(holder, field, (shape) => (
+            `holder:${holderName}:${field}:${shape}`
+          ));
         }
       };
       // Logprobs tokens concatenate into the generated text.
       // Modern content/refusal token objects, legacy tokens[]
       // bare strings (the content channel in legacy spelling),
-      // and a bare logprobs array are one channel per class
-      // across choice/delta/message holders; the variant keeps
-      // holder+shape for flush. top_logprobs alternatives are
-      // per-event replacements, not held (audit note above).
+      // a bare logprobs array, a plain logprobs string, a
+      // direct { token } / { text } logprobs object, { text }
+      // entries, and string content/refusal/tokens fields are
+      // one channel per class across choice/delta/message
+      // holders; the variant keeps holder+shape for flush.
+      // Content and refusal stay isolated. top_logprobs
+      // alternatives are per-event replacements, not held
+      // (audit note above).
       const addLogprobs = (
         holder: Record<string, unknown>, holderName: string,
       ): void => {
@@ -2787,6 +3165,10 @@ function scrubFreeChatSseStream(
           );
         };
         const registerTokens = (tokens: unknown, shape: string): void => {
+          if (typeof tokens === 'string') {
+            register(holder.logprobs as Record<string, unknown>, shape, `${shape}-string`);
+            return;
+          }
           if (!Array.isArray(tokens)) return;
           tokens.forEach((tokenRaw, tokenIndex) => {
             if (isRecord(tokenRaw)) {
@@ -2794,6 +3176,7 @@ function scrubFreeChatSseStream(
                 tokenRaw, 'token',
                 shape === 'tokens' ? 'tokens-object' : shape,
               );
+              register(tokenRaw, 'text', `${shape}-text`);
             } else if (typeof tokenRaw === 'string') {
               register(
                 tokens as unknown as Record<string, unknown>, String(tokenIndex),
@@ -2803,9 +3186,13 @@ function scrubFreeChatSseStream(
             }
           });
         };
-        if (Array.isArray(holder.logprobs)) {
+        if (typeof holder.logprobs === 'string') {
+          register(holder, 'logprobs', 'string');
+        } else if (Array.isArray(holder.logprobs)) {
           registerTokens(holder.logprobs, 'array');
         } else if (isRecord(holder.logprobs)) {
+          register(holder.logprobs, 'token', 'direct-token');
+          register(holder.logprobs, 'text', 'direct-text');
           registerTokens(holder.logprobs.content, 'content');
           registerTokens(holder.logprobs.refusal, 'refusal');
           registerTokens(holder.logprobs.tokens, 'tokens');
@@ -2826,7 +3213,7 @@ function scrubFreeChatSseStream(
         addToolCalls(delta);
         addFunctionCall(delta);
         addReasoningDetails(delta);
-        addAudioTranscript(delta, 'delta');
+        addAudioHolder(delta, 'delta');
         addLogprobs(delta, 'delta');
       }
       if (isRecord(choice.message)) {
@@ -2837,13 +3224,13 @@ function scrubFreeChatSseStream(
         addToolCalls(choice.message);
         addFunctionCall(choice.message);
         addReasoningDetails(choice.message);
-        addAudioTranscript(choice.message, 'message');
+        addAudioHolder(choice.message, 'message');
         addLogprobs(choice.message, 'message');
       }
       addReasoningStrings(choice);
       addReasoningObject(choice);
       addReasoningDetails(choice);
-      addAudioTranscript(choice, 'choice');
+      addAudioHolder(choice, 'choice');
       addLogprobs(choice, 'choice');
       addStringField(choice, 'text', 'text');
     });

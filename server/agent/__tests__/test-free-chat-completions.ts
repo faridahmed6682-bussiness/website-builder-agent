@@ -2038,6 +2038,395 @@ await check('core stream scrub F2d: audio part flush, summary shape unification,
   fp.resetFreeProvidersForTests();
 });
 
+// --- core: SSE scrub F2e remaining shapes + non-destructive flush ------------------
+await check('core stream scrub F2e: holder/part audio, summary record/field/part, logprobs string/direct/text, unknown-shape preservation, isolation', async () => {
+  const laneKey = 'plainlanevalue123456';
+  const env = { ...KILL_KEYLESS, ZAI_API_KEY: laneKey };
+  const streamText = async (sse: string): Promise<string> => {
+    fp.resetFreeProvidersForTests();
+    const fetchFn = (async () => new Response(sse, {
+      status: 200, headers: { 'Content-Type': 'text/event-stream' },
+    })) as typeof fetch;
+    const out = await fp.freeProviderChatCompletion(
+      { messages: MESSAGES, stream: true }, { env, fetchFn },
+    );
+    assert.equal(out.kind, 'stream');
+    if (out.kind !== 'stream') return '';
+    const text = await out.response.text();
+    out.settle('success');
+    return text;
+  };
+  type Rec = Record<string, unknown>;
+  const ev = (choice: Rec): string => (
+    `data: ${JSON.stringify({ choices: [{ index: 0, finish_reason: null, ...choice }] })}\n\n`
+  );
+  const events = (text: string): Rec[] => text
+    .split('\n')
+    .filter((line) => line.startsWith('data: ') && !line.includes('[DONE]'))
+    .map((line) => JSON.parse(line.slice('data: '.length)) as Rec);
+  const choiceOf = (event: Rec): Rec => (event.choices as Rec[] | undefined)?.[0] ?? {};
+  const deltaOf = (event: Rec): Rec => (choiceOf(event).delta as Rec | undefined) ?? {};
+  // Concatenate, in wire order, every string stored under one of
+  // `keys` (array entries inherit their parent key), mimicking a
+  // client collecting that channel across events/shapes.
+  const collectKeys = (text: string, keys: string[]): string => {
+    let out = '';
+    const walk = (value: unknown, parentKey: string): void => {
+      if (typeof value === 'string') {
+        if (keys.includes(parentKey)) out += value;
+        return;
+      }
+      if (Array.isArray(value)) {
+        for (const item of value) walk(item, parentKey);
+        return;
+      }
+      if (typeof value === 'object' && value !== null) {
+        for (const [k, v] of Object.entries(value as Rec)) walk(v, k);
+      }
+    };
+    for (const event of events(text)) walk(event, '');
+    return out;
+  };
+  const collectAudioData = (text: string): string => collectKeys(
+    text, ['data', 'audio', 'output_audio', 'input_audio'],
+  );
+  const collectTranscript = (text: string): string => collectKeys(text, ['transcript']);
+  const collectSummary = (text: string): string => collectKeys(
+    text, ['summary', 'summary_text', 'reasoning_summary', 'text'],
+  );
+  const collectLogprobs = (text: string): string => collectKeys(
+    text, ['logprobs', 'token', 'text', 'content', 'refusal', 'tokens'],
+  );
+  const split = async (
+    first: Rec, second: Rec, collect: (text: string) => string, label: string,
+  ): Promise<string> => {
+    const text = await streamText(
+      ev(first) + ev({ ...second, finish_reason: 'stop' }) + 'data: [DONE]\n\n',
+    );
+    assert.ok(!collect(text).includes(laneKey), `${label}: split key redacted`);
+    assert.ok(collect(text).includes('[key-redacted]'), `${label}: ${collect(text)}`);
+    return text;
+  };
+
+  // (1) Audio: holder output_audio, holder string/array, part
+  // typeless data / input_audio / string audio/output_audio.
+  await split(
+    { delta: { output_audio: { data: 'plainlane' } } },
+    { delta: { output_audio: { data: 'value123456' } } },
+    collectAudioData, 'holder output_audio record',
+  );
+  await split(
+    { message: { output_audio: { transcript: 'plainlane' } } },
+    { delta: { audio: { transcript: 'value123456' } } },
+    collectTranscript, 'message output_audio transcript',
+  );
+  await split(
+    { delta: { audio: 'plainlane' } },
+    { delta: { audio: ['value123456'] } },
+    collectAudioData, 'holder audio string->array',
+  );
+  await split(
+    { delta: { output_audio: [{ data: 'plainlane' }] } },
+    { delta: { audio: 'value123456' } },
+    collectAudioData, 'holder output_audio array->audio string',
+  );
+  await split(
+    { delta: { content: [{ data: 'plainlane' }] } },
+    { delta: { audio: 'value123456' } },
+    collectAudioData, 'typeless part data->holder string',
+  );
+  await split(
+    { delta: { content: [{ type: 'input_audio', input_audio: { data: 'plainlane' } }] } },
+    { delta: { content: [{ type: 'audio', audio: 'value123456' }] } },
+    collectAudioData, 'input_audio part->string audio part',
+  );
+  await split(
+    { delta: { output_audio: 'plainlane' } },
+    { delta: { content: [{ type: 'output_audio', output_audio: 'value123456' }] } },
+    collectAudioData, 'holder output_audio string->string output_audio part',
+  );
+  // Flush reconstructs the original part type (encoded in the
+  // variant), including typeless parts staying typeless.
+  let text = await streamText(
+    ev({ delta: { content: [{ type: 'audio_delta', audio: { data: 'hello p' } }] } })
+    + 'data: [DONE]\n\n',
+  );
+  {
+    const parts = deltaOf(events(text).at(-1) ?? {}).content as Rec[];
+    assert.equal(parts[0]?.type, 'audio_delta', 'original part type preserved on flush');
+    assert.equal((parts[0]?.audio as Rec | undefined)?.data, 'p');
+  }
+  text = await streamText(
+    ev({ delta: { content: [{ data: 'hello p' }] } }) + 'data: [DONE]\n\n',
+  );
+  {
+    const parts = deltaOf(events(text).at(-1) ?? {}).content as Rec[];
+    assert.equal(parts[0]?.type, undefined, 'typeless part flushes typeless');
+    assert.equal(parts[0]?.data, 'p');
+  }
+  text = await streamText(
+    ev({ delta: { content: [{ type: 'custom_audio', audio: 'hello p' }] } })
+    + 'data: [DONE]\n\n',
+  );
+  {
+    const parts = deltaOf(events(text).at(-1) ?? {}).content as Rec[];
+    assert.equal(parts[0]?.type, 'custom_audio', 'string-audio part type preserved');
+    assert.equal(parts[0]?.audio, 'p', 'string audio flushes as a string');
+  }
+  text = await streamText(`${ev({ delta: { audio: ['hello p'] } })}data: [DONE]\n\n`);
+  assert.deepEqual(deltaOf(events(text).at(-1) ?? {}).audio, ['p'],
+    'holder audio array flushes as an array');
+  text = await streamText(
+    `${ev({ delta: { output_audio: 'hello p' } })}data: [DONE]\n\n`,
+  );
+  assert.equal(deltaOf(events(text).at(-1) ?? {}).output_audio, 'p',
+    'holder output_audio string flushes as a string');
+
+  // (2) Summary: record { text }, entry summary_text field,
+  // direct summary_text field, part summary.
+  await split(
+    { delta: { reasoning: { summary: { text: 'plainlane' } } } },
+    { delta: { reasoning_summary: 'value123456' } },
+    collectSummary, 'summary record->flat string',
+  );
+  await split(
+    { delta: { reasoning_details: [{ type: 'reasoning.summary', index: 0, summary: [{ summary_text: 'plainlane' }] }] } },
+    { delta: { reasoning_details: [{ type: 'reasoning.summary', index: 0, summary: { text: 'value123456' } }] } },
+    collectSummary, 'detail entry summary_text->record',
+  );
+  await split(
+    { delta: { summary_text: 'plainlane' } },
+    { delta: { reasoning: { summary: 'value123456' } } },
+    collectSummary, 'delta summary_text field->reasoning summary',
+  );
+  await split(
+    { delta: { reasoning_details: [{ type: 'reasoning.summary', index: 0, summary_text: 'plainlane' }] } },
+    { delta: { reasoning_details: [{ type: 'reasoning.summary', index: 0, summary: 'value123456' }] } },
+    collectSummary, 'detail summary_text field->summary',
+  );
+  await split(
+    { delta: { content: [{ type: 'reasoning', summary: 'plainlane' }] } },
+    { delta: { reasoning_summary: 'value123456' } },
+    collectSummary, 'part summary->flat summary',
+  );
+  await split(
+    { delta: { content: [{ type: 'summary_text', text: 'plainlane' }] } },
+    { delta: { summary_text: 'value123456' } },
+    collectSummary, 'summary-typed part->summary_text field',
+  );
+  text = await streamText(
+    ev({ delta: { reasoning: { summary: { text: 'hello p' } } } }) + 'data: [DONE]\n\n',
+  );
+  assert.deepEqual(
+    (deltaOf(events(text).at(-1) ?? {}).reasoning as Rec | undefined)?.summary, { text: 'p' },
+    'summary record flushes as a record',
+  );
+  text = await streamText(
+    ev({ delta: { reasoning: { summary_text: 'hello p' } } }) + 'data: [DONE]\n\n',
+  );
+  assert.equal(
+    (deltaOf(events(text).at(-1) ?? {}).reasoning as Rec | undefined)?.summary_text, 'p',
+    'reasoning summary_text field flushes in place',
+  );
+  text = await streamText(
+    ev({ delta: { content: [{ type: 'reasoning', summary: { text: 'hello p' } }] } })
+    + 'data: [DONE]\n\n',
+  );
+  {
+    const parts = deltaOf(events(text).at(-1) ?? {}).content as Rec[];
+    assert.equal(parts[0]?.type, 'reasoning', 'summary part type preserved on flush');
+    assert.deepEqual(parts[0]?.summary, { text: 'p' }, 'part summary record flushes');
+  }
+  text = await streamText(
+    ev({ delta: { content: [{ type: 'summary_text', text: 'hello p' }] } })
+    + 'data: [DONE]\n\n',
+  );
+  {
+    const parts = deltaOf(events(text).at(-1) ?? {}).content as Rec[];
+    assert.equal(parts[0]?.type, 'summary_text');
+    assert.equal(parts[0]?.text, 'p', 'summary-typed part flushes as a part');
+  }
+
+  // (3) Logprobs: plain string, direct token/text objects,
+  // { text } entries, string fields.
+  await split(
+    { delta: {}, logprobs: 'plainlane' },
+    { delta: {}, logprobs: 'value123456' },
+    collectLogprobs, 'logprobs string',
+  );
+  await split(
+    { delta: { logprobs: { token: 'plainlane', logprob: -0.1 } } },
+    { delta: { logprobs: 'value123456' } },
+    collectLogprobs, 'direct token object->logprobs string',
+  );
+  await split(
+    { delta: {}, logprobs: { text: 'plainlane' } },
+    { delta: {}, logprobs: { content: [{ token: 'value123456' }] } },
+    collectLogprobs, 'direct text object->content token',
+  );
+  await split(
+    { delta: {}, logprobs: { content: [{ text: 'plainlane' }] } },
+    { delta: {}, logprobs: { tokens: ['value123456'] } },
+    collectLogprobs, 'content text entry->legacy tokens',
+  );
+  await split(
+    { delta: {}, logprobs: { content: 'plainlane' } },
+    { delta: {}, logprobs: { tokens: [{ text: 'value123456' }] } },
+    collectLogprobs, 'string content field->tokens text entry',
+  );
+  text = await streamText(`${ev({ delta: {}, logprobs: 'hello p' })}data: [DONE]\n\n`);
+  assert.equal(choiceOf(events(text).at(-1) ?? {}).logprobs, 'p',
+    'logprobs string flushes as a string');
+  text = await streamText(
+    `${ev({ delta: { logprobs: { text: 'hello p' } } })}data: [DONE]\n\n`,
+  );
+  assert.deepEqual(deltaOf(events(text).at(-1) ?? {}).logprobs, { text: 'p' },
+    'direct text logprobs flushes as a direct object');
+
+  // (4) appendHeld* never replaces an unknown existing shape.
+  const preserved = async (
+    first: Rec, finishing: Rec, needle: string, label: string,
+  ): Promise<string> => {
+    const out = await streamText(
+      ev(first) + ev({ ...finishing, finish_reason: 'stop' }) + 'data: [DONE]\n\n',
+    );
+    const last = JSON.stringify(events(out).at(-1) ?? {});
+    assert.ok(last.includes(needle), `${label}: existing value preserved in ${last}`);
+    assert.ok(last.includes('"p"') || last.includes('p"') || last.includes('[p]'),
+      `${label}: held text present in ${last}`);
+    return out;
+  };
+  await preserved(
+    { delta: { reasoning_summary: 'hello p' } },
+    { delta: { reasoning_summary: 42 } },
+    '42', 'unknown summary shape',
+  );
+  await preserved(
+    { delta: { reasoning_summary: 'hello p' } },
+    { delta: { reasoning_summary: { foo: 'keepme' } } },
+    'keepme', 'unknown summary record fields',
+  );
+  await preserved(
+    { delta: { reasoning_summary: ['hello p'] } },
+    { delta: { reasoning_summary: [42] } },
+    '42', 'unknown summary entry',
+  );
+  await preserved(
+    { delta: { content: [{ type: 'audio', audio: { data: 'hello p' } }] } },
+    { delta: { content: 42 } },
+    '42', 'unknown content shape under part flush',
+  );
+  await preserved(
+    { delta: { content: 'hello p' } },
+    { delta: { content: 42 } },
+    '42', 'unknown content shape under content flush',
+  );
+  await preserved(
+    { delta: {}, logprobs: { tokens: ['hello p'] } },
+    { delta: {}, logprobs: 42 },
+    '42', 'unknown logprobs shape',
+  );
+  await preserved(
+    { delta: {}, logprobs: { content: [{ token: 'hello p' }] } },
+    { delta: {}, logprobs: { content: 42 } },
+    '42', 'unknown logprobs field shape',
+  );
+  await preserved(
+    { delta: { audio: 'hello p' } },
+    { delta: { audio: 42 } },
+    '42', 'unknown audio holder shape',
+  );
+  await preserved(
+    { delta: { content: 'hello p' } },
+    { delta: 'keepme' },
+    'keepme', 'unknown delta shape',
+  );
+  await preserved(
+    { delta: { reasoning: { summary: ['first', 'hello p'] } } },
+    { delta: { reasoning: 42 } },
+    '42', 'unknown reasoning shape',
+  );
+  await preserved(
+    { delta: { tool_calls: [{ index: 0, type: 'function', function: { name: 'f', arguments: 'hello p' } }] } },
+    { delta: { tool_calls: 42 } },
+    '42', 'unknown tool_calls shape',
+  );
+  await preserved(
+    { delta: { function_call: { name: 'f', arguments: 'hello p' } } },
+    { delta: { function_call: 'keepme' } },
+    'keepme', 'unknown function_call shape',
+  );
+
+  await split(
+    { delta: { content: [{ type: 'audio', audio: ['plainlane'] }] } },
+    { delta: { content: [{ type: 'output_audio', output_audio: [{ data: 'value123456' }] }] } },
+    collectAudioData, 'part audio array->output_audio array',
+  );
+  await split(
+    { delta: {}, logprobs: { refusal: [{ text: 'plainlane' }] } },
+    { delta: {}, logprobs: { refusal: 'value123456' } },
+    collectLogprobs, 'refusal text entry->refusal string field',
+  );
+  text = await streamText(
+    ev({ delta: { reasoning_details: [{ type: 'reasoning.summary', index: 0, summary: [{ summary_text: 'hello p' }] }] } })
+    + 'data: [DONE]\n\n',
+  );
+  {
+    const details = deltaOf(events(text).at(-1) ?? {}).reasoning_details as Rec[];
+    assert.deepEqual(details[0]?.summary, [{ summary_text: 'p' }],
+      'entry summary_text flushes in entry summary_text shape');
+  }
+  await preserved(
+    { delta: { audio: { transcript: 'hello p' } } },
+    { delta: { audio: 'keepdata' } },
+    'keepdata', 'audio data string beside held transcript',
+  );
+  await preserved(
+    { message: { logprobs: { tokens: ['hello p'] } } },
+    { message: 'keepme' },
+    'keepme', 'unknown message shape under logprobs flush',
+  );
+  await preserved(
+    { delta: { reasoning_details: [{ type: 'reasoning.summary', index: 0, summary: 'hello p' }] } },
+    { delta: { reasoning_details: 42 } },
+    '42', 'unknown reasoning_details shape',
+  );
+  await preserved(
+    { delta: {}, logprobs: { text: 'hello p' } },
+    { delta: {}, logprobs: 42 },
+    '42', 'unknown logprobs shape under direct text flush',
+  );
+
+  // (5) Accepted isolation: detail vs object summary,
+  // transcript vs data, content vs transcript. Halves on the
+  // two surfaces are neither combined nor lost.
+  text = await streamText(
+    ev({ delta: { reasoning_details: [{ type: 'reasoning.summary', index: 0, summary: 'plainlane' }] } })
+    + ev({ delta: { reasoning_summary: 'value123456' }, finish_reason: 'stop' })
+    + 'data: [DONE]\n\n',
+  );
+  assert.ok(collectSummary(text).includes('plainlane'), 'detail summary half preserved');
+  assert.ok(collectSummary(text).includes('value123456'), 'object summary half preserved');
+  assert.ok(!collectSummary(text).includes('[key-redacted]'),
+    'detail/object summaries stay isolated');
+  text = await streamText(
+    ev({ delta: { audio: { transcript: 'plainlane' } } })
+    + ev({ delta: { audio: { data: 'value123456' } }, finish_reason: 'stop' })
+    + 'data: [DONE]\n\n',
+  );
+  assert.equal(collectTranscript(text), 'plainlane', 'transcript half preserved');
+  assert.equal(collectAudioData(text), 'value123456', 'data half preserved');
+  text = await streamText(
+    ev({ delta: { content: 'plainlane' } })
+    + ev({ delta: { audio: { transcript: 'value123456' } }, finish_reason: 'stop' })
+    + 'data: [DONE]\n\n',
+  );
+  assert.ok(collectKeys(text, ['content']).includes('plainlane'),
+    'content half preserved');
+  assert.equal(collectTranscript(text), 'value123456', 'transcript half preserved');
+  fp.resetFreeProvidersForTests();
+});
+
 // --- body-limit seam ----------------------------------------------------------------
 await check('body seam: byte caps fit scoped parser; >2MB validator-legal body parses', async () => {
   assert.ok(
