@@ -1,7 +1,9 @@
 /* Photo Enhance + Photo Studio service worker — offline, cache-first for
    icons, stale-while-revalidate for html/js/css/manifest so updates land
    without a hard refresh. Only this app's own cache + static assets. */
-const CACHE = 'photo-enhance-v3';
+const CACHE = 'photo-enhance-v4';
+const AI_CACHE = 'photo-enhance-ai-v1'; /* AI model + CDN library, cache-first */
+const AI_HOSTS = new Set(['cdn.jsdelivr.net', 'staticimgly.com']);
 const CACHE_PREFIX = 'photo-enhance-';
 const ASSETS = [
   './',
@@ -37,7 +39,7 @@ self.addEventListener('activate', (event) => {
     caches.keys()
       /* Delete ONLY this app's older caches — never another app's. */
       .then((keys) => Promise.all(
-        keys.filter((k) => k.startsWith(CACHE_PREFIX) && k !== CACHE)
+        keys.filter((k) => k.startsWith(CACHE_PREFIX) && k !== CACHE && k !== AI_CACHE)
             .map((k) => caches.delete(k))
       ))
       .then(() => self.clients.claim())
@@ -48,6 +50,22 @@ self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET') return;
   const url = new URL(request.url);
+  /* AI model/library from CDN: cache-first so repeat use is offline.
+     Only these two hosts, only GET (checked above). */
+  if (AI_HOSTS.has(url.hostname)) {
+    event.respondWith(
+      caches.open(AI_CACHE).then(async (cache) => {
+        const cached = await cache.match(request);
+        if (cached) return cached;
+        const fresh = await fetch(request);
+        if (fresh && (fresh.ok || fresh.type === 'opaque')) {
+          cache.put(request, fresh.clone());
+        }
+        return fresh;
+      })
+    );
+    return;
+  }
   /* Runtime caching is restricted to this app's own static assets. */
   if (url.origin !== self.location.origin || !ASSET_PATHS.has(url.pathname)) return;
 

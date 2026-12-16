@@ -1,7 +1,11 @@
 'use strict';
-/* Photo Enhance + Photo Studio — 100% client-side. No API key, no upload,
-   no external CDN, works offline. Enhance, passport crop, background
-   remove/replace, dress recolor and print sheets all run in <canvas>. */
+/* Photo Enhance + Photo Studio — 100% client-side. No API key, no upload:
+   the photo never leaves the phone. Enhance, passport crop, dress recolor
+   and print sheets run in <canvas> offline. Background removal uses the
+   free ISNet AI model (@imgly/background-removal) running in the browser —
+   remove.bg-style hair edges, HD output. First use downloads the model
+   (~80 MB) once, then it is cached and works offline; if the model cannot
+   load, a plain-background flood-fill fallback is used and labelled. */
 
 const PRESETS = [
   { id: 'auto',         bn: '✨ অটো',        en: 'Auto',
@@ -337,6 +341,8 @@ const els = {
 
 const state = {
   image: null, width: 0, height: 0, name: 'photo', rotation: 0,
+  aiMask: null, /* AI cutout canvas (alpha = subject), rotated-frame coords */
+  aiBusy: false,
   settings: { brightness: 0, contrast: 0, saturation: 0, sharpness: 0, clarity: 0, autoLevels: false },
   studio: {
     mode: 'enhance', sizeId: 'passport',
@@ -403,6 +409,7 @@ async function loadFile(file) {
     state.height = img.naturalHeight || img.height;
     state.name = (file.name || 'photo').replace(/\.[^.]+$/, '') || 'photo';
     state.rotation = 0;
+    state.aiMask = null;
     state.studio.dressPicked = null;
     state.studio.bgSample = null;
     state.studio.pickMode = null;
@@ -580,24 +587,50 @@ function drawBackdrop(ctx, w, h) {
   ctx.fillStyle = preset.css; ctx.fillRect(0, 0, w, h);
 }
 
-/* Background remove/replace + dress recolor on a canvas; returns new canvas. */
-function applyColorOps(canvas) {
+/* Background remove/replace + dress recolor on a canvas; returns new canvas.
+   frame = { baseW, baseH, crop } maps the AI mask (full rotated frame) onto
+   this canvas, which may be a studio crop of the enhanced base. */
+function applyColorOps(canvas, frame) {
   const st = state.studio;
   const needBg = st.bgMode !== 'none';
   if (!needBg && !st.dressPicked) return canvas;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  if (needBg) {
-    const sample = st.bgSample ||
-      sampleCornerColor(imageData.data, canvas.width, canvas.height);
-    applyBgRemoveToData(imageData.data, canvas.width, canvas.height,
-                        sample, st.bgTolerance, st.bgFeather);
+  if (needBg && state.aiMask) {
+    /* AI cutout: keep only subject pixels (hair-level alpha from ISNet). */
+    const mask = document.createElement('canvas');
+    mask.width = canvas.width; mask.height = canvas.height;
+    const mctx = mask.getContext('2d');
+    mctx.imageSmoothingEnabled = true;
+    mctx.imageSmoothingQuality = 'high';
+    if (frame && frame.crop) {
+      const sx = state.aiMask.width / frame.baseW;
+      const sy = state.aiMask.height / frame.baseH;
+      mctx.drawImage(state.aiMask,
+        frame.crop.x * sx, frame.crop.y * sy,
+        frame.crop.w * sx, frame.crop.h * sy,
+        0, 0, canvas.width, canvas.height);
+    } else {
+      mctx.drawImage(state.aiMask, 0, 0, canvas.width, canvas.height);
+    }
+    ctx.globalCompositeOperation = 'destination-in';
+    ctx.drawImage(mask, 0, 0);
+    ctx.globalCompositeOperation = 'source-over';
   }
-  if (st.dressPicked) {
-    recolorDressData(imageData.data, canvas.width, canvas.height,
-                     st.dressPicked, hexToRgb(st.dressTarget), st.dressTolerance);
+  if (st.dressPicked || (needBg && !state.aiMask)) {
+    const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    if (needBg && !state.aiMask) {
+      /* Fallback only (AI model not loaded yet): plain-background flood fill. */
+      const sample = st.bgSample ||
+        sampleCornerColor(imageData.data, canvas.width, canvas.height);
+      applyBgRemoveToData(imageData.data, canvas.width, canvas.height,
+                          sample, st.bgTolerance, st.bgFeather);
+    }
+    if (st.dressPicked) {
+      recolorDressData(imageData.data, canvas.width, canvas.height,
+                       st.dressPicked, hexToRgb(st.dressTarget), st.dressTolerance);
+    }
+    ctx.putImageData(imageData, 0, 0);
   }
-  ctx.putImageData(imageData, 0, 0);
   if (needBg && st.bgMode !== 'transparent') {
     const out = document.createElement('canvas');
     out.width = canvas.width; out.height = canvas.height;
@@ -630,7 +663,7 @@ function buildPhoto(maxDim, exact) {
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(base, crop.x, crop.y, crop.w, crop.h, 0, 0, canvas.width, canvas.height);
   }
-  return { canvas: applyColorOps(canvas), source, base, crop };
+  return { canvas: applyColorOps(canvas, { baseW: base.width, baseH: base.height, crop }), source, base, crop };
 }
 
 /* ---------- preview ---------- */
@@ -811,8 +844,18 @@ els.autoLevels.addEventListener('change', () => {
   scheduleRender();
 });
 els.compare.addEventListener('input', updateCompare);
-$('rotateLeft').addEventListener('click', () => { state.rotation = (state.rotation + 270) % 360; renderPreview(); });
-$('rotateRight').addEventListener('click', () => { state.rotation = (state.rotation + 90) % 360; renderPreview(); });
+function rotateBy(deg) {
+  state.rotation = (state.rotation + deg) % 360;
+  if (state.aiMask) { /* mask is in the old rotated frame */
+    state.aiMask = null;
+    if (state.studio.bgMode !== 'none') {
+      els.status.textContent = '🔄 ছবি ঘোরানো হয়েছে — ব্যাকগ্রাউন্ডের জন্য আবার AI বাটনে ট্যাপ করুন।';
+    }
+  }
+  renderPreview();
+}
+$('rotateLeft').addEventListener('click', () => rotateBy(270));
+$('rotateRight').addEventListener('click', () => rotateBy(90));
 $('resetBtn').addEventListener('click', () => applyPreset(PRESETS[PRESETS.length - 1]));
 $('newPhotoBtn').addEventListener('click', () => {
   els.editor.hidden = true;
@@ -856,6 +899,70 @@ SIZE_PRESETS.forEach((preset) => {
 });
 els.faceGuideToggle.addEventListener('change', renderPreview);
 
+/* ---------- AI background removal (remove.bg-style, in-browser) ---------- */
+const AI_CDN = 'https://cdn.jsdelivr.net/npm/@imgly/background-removal@1.7.0/+esm';
+let aiModulePromise = null;
+function canvasToBlob(canvas, type) {
+  return new Promise((resolve, reject) =>
+    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('toBlob failed'))), type));
+}
+/* One click: download model once (~80 MB, cached after), run ISNet on the
+   HD (max 3000px) rotated frame, keep the alpha cutout as the mask.
+   Returns true on success; on failure the flood-fill fallback stays. */
+async function ensureAiMask() {
+  if (state.aiMask) return true;
+  if (state.aiBusy || !state.image) return false;
+  state.aiBusy = true;
+  const btn = $('bgRemoveBtn');
+  btn.disabled = true;
+  const photoAtStart = state.image;
+  const rotationAtStart = state.rotation;
+  try {
+    els.status.textContent = '🤖 AI মডেল লোড হচ্ছে… প্রথমবার ~80 MB ডাউনলোড হবে, পরে ক্যাশ থেকে চলবে। ছবি ফোনের বাইরে যাবে না।';
+    if (!aiModulePromise) aiModulePromise = import(AI_CDN);
+    const mod = await aiModulePromise;
+    const removeBackground = mod.removeBackground || (mod.default && mod.default.removeBackground) || mod.default;
+    const srcCanvas = drawRotated(3000); /* HD input (mask upscales to 4000px download); 3000 caps RAM on low-end phones */
+    const srcBlob = await canvasToBlob(srcCanvas, 'image/png');
+    let lastPct = -1;
+    const outBlob = await removeBackground(srcBlob, {
+      model: 'isnet_fp16', /* hair-edge quality, ~80 MB (quint8 is rougher) */
+      device: 'cpu',
+      progress: (key, current, total) => {
+        if (!total) return;
+        const pct = Math.round((current / total) * 100);
+        if (pct === lastPct) return;
+        lastPct = pct;
+        els.status.textContent = String(key).startsWith('fetch')
+          ? '🤖 AI মডেল ডাউনলোড হচ্ছে… ' + pct + '% (প্রথমবারই, পরে ক্যাশ)'
+          : '🤖 AI ব্যাকগ্রাউন্ড মুছছে… ' + pct + '%';
+      },
+      output: { format: 'image/png', quality: 1, type: 'foreground' }
+    });
+    if (state.image !== photoAtStart || state.rotation !== rotationAtStart) {
+      els.status.textContent = '⚠️ ছবি বদলে গেছে — আবার AI বাটনে ট্যাপ করুন।';
+      return false;
+    }
+    const cutout = await decodeImage(outBlob);
+    const mask = document.createElement('canvas');
+    mask.width = cutout.naturalWidth || cutout.width;
+    mask.height = cutout.naturalHeight || cutout.height;
+    mask.getContext('2d').drawImage(cutout, 0, 0);
+    if (cutout.close) cutout.close();
+    state.aiMask = mask;
+    els.status.textContent = '✅ AI ব্যাকগ্রাউন্ড মুছে গেছে (HD, চুলের কিনারাসহ) — PNG ডাউনলোডে স্বচ্ছ থাকবে, প্রিসেটে এক ট্যাপে নতুন ব্যাকগ্রাউন্ড।';
+    return true;
+  } catch (err) {
+    aiModulePromise = null; /* allow retry after a network failure */
+    els.status.textContent = '⚠️ AI মডেল লোড হয়নি (ইন্টারনেট লাগবে প্রথমবার) — আপাতত plain-background পদ্ধতিতে করা হয়েছে। আবার ট্যাপ করে চেষ্টা করুন।';
+    return false;
+  } finally {
+    state.aiBusy = false;
+    btn.disabled = false;
+    renderPreview();
+  }
+}
+
 /* background: one-tap presets */
 BG_PRESETS.forEach((preset) => {
   const btn = document.createElement('button');
@@ -864,18 +971,20 @@ BG_PRESETS.forEach((preset) => {
   btn.dataset.id = preset.id;
   btn.innerHTML = '<span class="swatch-color" style="background:' + preset.css + '"></span>' +
     preset.bn + '<small>' + preset.en + '</small>';
-  btn.addEventListener('click', () => {
+  btn.addEventListener('click', async () => {
     state.studio.bgMode = 'preset';
     state.studio.bgPreset = preset.id;
     syncStudioUI(); renderPreview();
-    els.status.textContent = '✅ ব্যাকগ্রাউন্ড: ' + preset.bn + ' · Background applied in one tap.';
+    if (await ensureAiMask()) {
+      els.status.textContent = '✅ ব্যাকগ্রাউন্ড: ' + preset.bn + ' · AI cutout + one-tap background.';
+    }
   });
   els.bgSwatches.appendChild(btn);
 });
-$('bgRemoveBtn').addEventListener('click', () => {
+$('bgRemoveBtn').addEventListener('click', async () => {
   state.studio.bgMode = 'transparent';
   syncStudioUI(); renderPreview();
-  els.status.textContent = '✂️ ব্যাকগ্রাউন্ড মুছে গেছে — PNG ডাউনলোডে স্বচ্ছ (transparent) থাকবে। চাইলে উপরের প্রিসেটে এক ট্যাপে নতুন ব্যাকগ্রাউন্ড দিন।';
+  await ensureAiMask(); /* status + re-render handled inside */
 });
 $('bgNoneBtn').addEventListener('click', () => {
   state.studio.bgMode = 'none';
@@ -886,6 +995,7 @@ els.bgCustomColor.addEventListener('input', () => {
   state.studio.bgMode = 'custom';
   state.studio.bgColor = els.bgCustomColor.value;
   syncStudioUI(); scheduleRender();
+  ensureAiMask();
 });
 els.bgImageInput.addEventListener('change', async () => {
   const file = els.bgImageInput.files[0];
@@ -906,6 +1016,7 @@ els.bgImageInput.addEventListener('change', async () => {
     state.studio.bgImage = bgImg;
     state.studio.bgMode = 'image';
     syncStudioUI(); renderPreview();
+    ensureAiMask();
     els.status.textContent = '✅ নিজের ছবি ব্যাকগ্রাউন্ড হয়ে গেছে · Custom image background applied.';
   } catch (e) {
     els.status.textContent = '⚠️ ব্যাকগ্রাউন্ড ছবিটা খোলা যায়নি · Could not open that background image.';
