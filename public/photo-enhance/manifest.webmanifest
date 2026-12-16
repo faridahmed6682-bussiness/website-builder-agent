@@ -1,0 +1,44 @@
+{
+  "background_color": "#0f172a",
+  "categories": [
+    "photo",
+    "utilities"
+  ],
+  "description": "Free offline photo enhancer + photo studio: passport photo, background remove/replace, dress color change, print sheet. ছবি সুন্দর করুন, পাসপোর্ট ছবি বানান।",
+  "dir": "ltr",
+  "display": "standalone",
+  "icons": [
+    {
+      "purpose": "any",
+      "sizes": "192x192",
+      "src": "icons/icon-192.png",
+      "type": "image/png"
+    },
+    {
+      "purpose": "any",
+      "sizes": "512x512",
+      "src": "icons/icon-512.png",
+      "type": "image/png"
+    },
+    {
+      "purpose": "maskable",
+      "sizes": "192x192",
+      "src": "icons/icon-maskable-192.png",
+      "type": "image/png"
+    },
+    {
+      "purpose": "maskable",
+      "sizes": "512x512",
+      "src": "icons/icon-maskable-512.png",
+      "type": "image/png"
+    }
+  ],
+  "id": "/photo-enhance/",
+  "lang": "bn",
+  "name": "Photo Enhance — ছবি সুন্দর করুন",
+  "orientation": "portrait",
+  "scope": "/photo-enhance/",
+  "short_name": "Photo Enhance",
+  "start_url": "/photo-enhance/",
+  "theme_color": "#7c3aed"
+}

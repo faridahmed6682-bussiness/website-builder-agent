@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Photo Enhance — ছবি সুন্দর করুন · Photo Studio</title>
+<meta name="description" content="Free offline photo enhancer + photo studio: passport photo, background remove/replace, dress color change, print sheet. ছবি আপলোড করে এক ট্যাপে সুন্দর করুন — no upload, no API key.">
+<meta name="theme-color" content="#7c3aed">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Photo Enhance">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+<link rel="apple-touch-icon" sizes="180x180" href="icons/apple-touch-icon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <img src="icons/icon-192.png" alt="" width="40" height="40">
+    <div>
+      <h1>Photo Enhance</h1>
+      <p>ছবি সুন্দর করুন · ফটো স্টুডিও · এক ট্যাপেই</p>
+    </div>
+  </div>
+  <button id="installBtn" class="install-btn" type="button" hidden>⬇ Install<br><span>ইনস্টল করুন</span></button>
+</header>
+
+<main>
+  <!-- Upload -->
+  <section id="uploadSection" class="card">
+    <div id="dropZone" class="drop-zone" tabindex="0" role="button" aria-label="Upload photo / ছবি আপলোড করুন">
+      <div class="drop-icon" aria-hidden="true">🖼️</div>
+      <h2>ছবি দিন / Add a photo</h2>
+      <p>এখানে ছবি টেনে ছাড়ুন, অথবা নিচের বাটন চাপুন<br>
+         <span class="en">Drag &amp; drop a photo here, or tap a button below</span></p>
+    </div>
+    <div class="btn-row">
+      <label class="btn btn-primary" for="galleryInput">🖼️ গ্যালারি<br><span>Gallery</span></label>
+      <label class="btn btn-secondary" for="cameraInput">📷 ক্যামেরা<br><span>Camera</span></label>
+    </div>
+    <input id="galleryInput" type="file" accept="image/*" hidden>
+    <input id="cameraInput" type="file" accept="image/*" capture="environment" hidden>
+    <p class="privacy">🔒 ছবি আপনার ফোনেই থাকে — সার্ভারে যায় না। ইন্টারনেট ছাড়াও চলে।<br>
+      <span class="en">Your photo stays on your phone. Works fully offline.</span></p>
+  </section>
+
+  <!-- Editor -->
+  <section id="editorSection" class="card" hidden>
+    <div id="compareWrap" class="compare-wrap">
+      <canvas id="afterCanvas"></canvas>
+      <canvas id="beforeCanvas" class="before-canvas"></canvas>
+      <svg id="faceGuide" class="face-guide" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true" hidden>
+        <ellipse cx="50" cy="40" rx="27" ry="31"></ellipse>
+        <line x1="8" y1="9" x2="92" y2="9"></line>
+        <line x1="8" y1="40" x2="92" y2="40"></line>
+        <line x1="8" y1="71" x2="92" y2="71"></line>
+        <line x1="50" y1="2" x2="50" y2="98"></line>
+      </svg>
+      <span class="tag tag-before" id="tagBefore">আগে · Before</span>
+      <span class="tag tag-after" id="tagAfter">পরে · After</span>
+      <div id="compareLine" class="compare-line" aria-hidden="true"><span class="compare-handle">⇔</span></div>
+      <input id="compareSlider" class="compare-slider" type="range" min="0" max="100" value="50"
+             aria-label="Before after compare / আগে পরে তুলনা">
+    </div>
+    <p class="hint" id="compareHint">মাঝের লাইন টেনে আগে–পরে দেখুন · Drag the line to compare</p>
+    <p id="fileInfo" class="file-info" aria-live="polite"></p>
+
+    <div class="mode-tabs" role="tablist" aria-label="Mode">
+      <button id="tabEnhance" class="mode-tab active" type="button" role="tab" aria-selected="true">✨ এনহ্যান্স<br><small>Enhance</small></button>
+      <button id="tabStudio" class="mode-tab" type="button" role="tab" aria-selected="false">📸 ফটো স্টুডিও<br><small>Passport · Background · Print</small></button>
+    </div>
+
+    <!-- ===== Enhance controls ===== -->
+    <div id="enhanceControls">
+      <h3>স্টাইল বাছুন · Choose a style</h3>
+      <div id="presetRow" class="preset-row" role="group" aria-label="Presets"></div>
+
+      <h3>নিজে ঠিক করুন · Adjust</h3>
+      <div class="sliders">
+        <label class="slider-row"><span>☀️ উজ্জ্বলতা<br><small>Brightness</small></span>
+          <input id="brightness" type="range" min="-100" max="100" value="0"><output id="brightnessVal">0</output></label>
+        <label class="slider-row"><span>◐ কনট্রাস্ট<br><small>Contrast</small></span>
+          <input id="contrast" type="range" min="-100" max="100" value="0"><output id="contrastVal">0</output></label>
+        <label class="slider-row"><span>🎨 রঙ<br><small>Saturation</small></span>
+          <input id="saturation" type="range" min="-100" max="100" value="0"><output id="saturationVal">0</output></label>
+        <label class="slider-row"><span>✨ শার্পনেস<br><small>Sharpness</small></span>
+          <input id="sharpness" type="range" min="0" max="100" value="0"><output id="sharpnessVal">0</output></label>
+        <label class="check-row">
+          <input id="autoLevels" type="checkbox">
+          <span>অটো লেভেল (আলো-ছায়া ঠিক করা) · Auto levels</span>
+        </label>
+      </div>
+
+      <div class="btn-row">
+        <button id="rotateLeft" class="btn btn-ghost" type="button">↺ বামে ঘোরান<br><span>Rotate left</span></button>
+        <button id="rotateRight" class="btn btn-ghost" type="button">↻ ডানে ঘোরান<br><span>Rotate right</span></button>
+        <button id="resetBtn" class="btn btn-ghost" type="button">⟲ রিসেট<br><span>Reset</span></button>
+      </div>
+    </div>
+
+    <!-- ===== Photo Studio controls ===== -->
+    <div id="studioControls" hidden>
+      <h3>📐 ছবির সাইজ · Photo size</h3>
+      <div id="sizeRow" class="chip-row" role="group" aria-label="Photo size"></div>
+      <p class="hint" id="sizeInfo"></p>
+      <div class="sliders">
+        <label class="slider-row"><span>🔍 জুম<br><small>Zoom</small></span>
+          <input id="cropZoom" type="range" min="100" max="300" value="100"><output id="cropZoomVal">1.0×</output></label>
+        <label class="slider-row"><span>↔️ ডান–বাম<br><small>Left–right</small></span>
+          <input id="cropX" type="range" min="-50" max="50" value="0"><output id="cropXVal">0</output></label>
+        <label class="slider-row"><span>↕️ উপর–নিচ<br><small>Up–down</small></span>
+          <input id="cropY" type="range" min="-50" max="50" value="0"><output id="cropYVal">0</output></label>
+        <label class="check-row">
+          <input id="faceGuideToggle" type="checkbox" checked>
+          <span>মুখের গাইড লাইন দেখান · Face guide (মুখ ডিম্বাকার ঘরে, চোখ মাঝের লাইনে রাখুন)</span>
+        </label>
+      </div>
+      <p class="hint">ছবিটা আঙুল দিয়ে টেনেও জায়গা ঠিক করা যায় · Drag the photo to position it</p>
+
+      <h3>🪄 ব্যাকগ্রাউন্ড · Background remove / change</h3>
+      <p class="honest">⚠️ সত্যি কথা: একরঙা / plain background-এ (দেয়াল, পর্দা) সবচেয়ে ভালো কাজ করে।
+        জটিল ব্যাকগ্রাউন্ডে কিনারা নিখুঁত নাও হতে পারে।<br>
+        <span class="en">Honest note: works best on a plain background; busy backgrounds may leave rough edges.</span></p>
+      <div class="btn-row">
+        <button id="bgRemoveBtn" class="btn btn-primary" type="button">✂️ ব্যাকগ্রাউন্ড মুছুন<br><span>Remove background (transparent)</span></button>
+        <button id="bgNoneBtn" class="btn btn-ghost" type="button">↩️ আসল ব্যাকগ্রাউন্ড<br><span>Original background</span></button>
+      </div>
+      <p class="hint">এক ট্যাপে নতুন ব্যাকগ্রাউন্ড · One-tap background presets</p>
+      <div id="bgSwatches" class="swatch-row" role="group" aria-label="Background presets"></div>
+      <div class="btn-row">
+        <label class="btn btn-ghost" for="bgCustomColor">🎨 নিজের রঙ<br><span>Custom color</span></label>
+        <input id="bgCustomColor" type="color" value="#ffffff" class="color-input" aria-label="Custom background color">
+        <label class="btn btn-ghost" for="bgImageInput">🖼️ নিজের ছবি ব্যাকগ্রাউন্ড<br><span>Custom image background</span></label>
+        <input id="bgImageInput" type="file" accept="image/*" hidden>
+      </div>
+      <div class="sliders">
+        <label class="slider-row"><span>🎚️ টলারেন্স<br><small>Tolerance</small></span>
+          <input id="bgTolerance" type="range" min="0" max="100" value="30"><output id="bgToleranceVal">30</output></label>
+        <label class="slider-row"><span>🪶 কিনারা নরম<br><small>Feather edge</small></span>
+          <input id="bgFeather" type="range" min="0" max="12" value="3"><output id="bgFeatherVal">3</output></label>
+      </div>
+      <div class="btn-row">
+        <button id="bgPickBtn" class="btn btn-ghost" type="button">🎯 ব্যাকগ্রাউন্ডের রঙ ছবি থেকে নিন<br><span>Tap photo to sample background color</span></button>
+      </div>
+      <p class="hint" id="bgSampleInfo">ব্যাকগ্রাউন্ডের রঙ ছবির কোণা থেকে অটো নেওয়া হয় · Background color is auto-sampled from the corners</p>
+
+      <h3>👕 পোশাকের রঙ বদল · Dress / clothing color</h3>
+      <p class="honest">প্রথমে বাটন চেপে পোশাকের উপর ট্যাপ করুন, তারপর নতুন রঙ বাছুন।
+        আলো-ছায়া (shading) থাকবে, ত্বকের রঙ বাঁচানোর চেষ্টা করা হয়।<br>
+        <span class="en">Tap the dress to pick its color, then choose the new color. Shading is preserved; skin tones are protected approximately.</span></p>
+      <div class="btn-row">
+        <button id="dressPickBtn" class="btn btn-primary" type="button">👆 পোশাকে ট্যাপ করুন<br><span>Tap dress to pick color</span></button>
+        <button id="dressClearBtn" class="btn btn-ghost" type="button">↩️ রঙ বদল বন্ধ<br><span>Clear dress color</span></button>
+      </div>
+      <p class="hint" id="dressInfo">এখনো পোশাকের রঙ বাছা হয়নি · No dress color picked yet</p>
+      <div id="dressSwatches" class="swatch-row" role="group" aria-label="Dress target colors"></div>
+      <div class="btn-row">
+        <label class="btn btn-ghost" for="dressCustomColor">🎨 নিজের রঙ<br><span>Custom dress color</span></label>
+        <input id="dressCustomColor" type="color" value="#2563eb" class="color-input" aria-label="Custom dress color">
+      </div>
+      <div class="sliders">
+        <label class="slider-row"><span>🎚️ টলারেন্স<br><small>Color tolerance</small></span>
+          <input id="dressTolerance" type="range" min="5" max="90" value="35"><output id="dressToleranceVal">35</output></label>
+      </div>
+
+      <h3>🖨️ প্রিন্ট শিট · Print sheet</h3>
+      <div class="chip-row" role="group" aria-label="Sheet size">
+        <button id="sheetA4" class="chip active" type="button">A4 শিট<br><small>2480×3508 · 300dpi</small></button>
+        <button id="sheet4x6" class="chip" type="button">4×6 শিট<br><small>1800×1200 · 300dpi</small></button>
+      </div>
+      <div class="chip-row" id="copiesRow" role="group" aria-label="Copies"></div>
+      <p class="hint" id="sheetInfo"></p>
+      <canvas id="sheetPreview" class="sheet-preview" width="360" height="510" aria-label="Print sheet preview"></canvas>
+      <div class="btn-row">
+        <button id="downloadSheetJpg" class="btn btn-primary" type="button">⬇ শিট JPG<br><span>Download sheet JPG</span></button>
+        <button id="downloadSheetPng" class="btn btn-secondary" type="button">⬇ শিট PNG<br><span>Download sheet PNG</span></button>
+      </div>
+    </div>
+
+    <h3>ডাউনলোড · Download</h3>
+    <p class="hint" id="downloadHint">সর্বোচ্চ 4000px সাইজে ডাউনলোড হবে · Max 4000px</p>
+    <div class="btn-row">
+      <button id="downloadJpg" class="btn btn-primary" type="button">⬇ JPG ডাউনলোড<br><span>Download JPG</span></button>
+      <button id="downloadPng" class="btn btn-secondary" type="button">⬇ PNG ডাউনলোড<br><span>Download PNG</span></button>
+    </div>
+    <button id="newPhotoBtn" class="btn btn-ghost btn-wide" type="button">＋ নতুন ছবি · New photo</button>
+  </section>
+  <!-- Status lives outside both sections so upload errors are visible too -->
+  <p id="status" class="status status-main" aria-live="polite"></p>
+</main>
+
+<footer>Photo Enhance · ফটো স্টুডিও · ফ্রি · অফলাইন · কোনো অ্যাকাউন্ট লাগবে না</footer>
+<script src="app.js"></script>
+</body>
+</html>
