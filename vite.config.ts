@@ -119,7 +119,7 @@ export default defineConfig(() => {
               options: { cacheName: 'nexus-chunks', expiration: { maxEntries: 64, maxAgeSeconds: 30 * 24 * 60 * 60 } },
             },
           ],
-          navigateFallbackDenylist: [/^\/api\//, /^\/api$/, /^\/v1\//, /^\/v1$/, /^\/projects\//, /^\/projects$/, /^\/generated\//, /^\/generated$/, /^\/internal\//, /^\/internal$/, /^\/photo-enhance\//, /^\/photo-enhance$/, /^\/ads\.txt$/],
+          navigateFallbackDenylist: [/^\/api\//, /^\/api$/, /^\/v1\//, /^\/v1$/, /^\/projects\//, /^\/projects$/, /^\/generated\//, /^\/generated$/, /^\/internal\//, /^\/internal$/],
           // B15-M5: was 5 MB — workbox SILENTLY excludes a chunk over
           // the cap from the precache (build warning only), degrading
           // offline/installability with no failure. Cap just above
