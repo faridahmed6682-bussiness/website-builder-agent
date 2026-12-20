@@ -9,7 +9,7 @@ import {
   Lock
 } from 'lucide-react';
 import { useModalKeyboard } from '../lib/useModalKeyboard';
-import { fetchPairings, adoptPairing, fetchOwnPairingStatus } from '../lib/serverAuth';
+import { fetchPairings, adoptPairing, fetchOwnPairingStatus, createPairingCode } from '../lib/serverAuth';
 import type { PairingInfo } from '../lib/serverAuth';
 
 /** Short "x minutes/hours/days ago" for a pairing's last-seen time. */
@@ -101,6 +101,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   // L6 (r2p1-s26): a failed adoption — shown under the Paired browsers
   // list so it cannot be mistaken for a success.
   const [adoptError, setAdoptError] = useState<string | null>(null);
+  const [pairCode, setPairCode] = useState('');
   // L9 (r2p2-s26): generation guard — close/reopen (or an
   // adopt-triggered reload racing the open load) could apply a stale
   // list last. Only the latest load of the current open may apply.
@@ -249,10 +250,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="min-w-0">
                 <div className="font-bold text-white">Browser pairing</div>
                 <div className="text-[11px] text-slate-400">
-                  Token pairing is no longer available (server lock removed). A fresh browser gains owner access by adoption from an owner browser — see Paired browsers below.
+                  DivePilot app pair করতে code বানান, app-এ ৬ সংখ্যা বসান। Code ১০ মিনিট, একবারই চলবে।
                 </div>
               </div>
             </div>
+            <button onClick={() => { void createPairingCode().then(setPairCode).catch(() => setPairCode('')); }} className="mt-3 px-3 py-2 bg-cyan-600 hover:bg-cyan-500 text-white rounded-lg font-semibold text-[12px] cursor-pointer">DivePilot pairing code বানান</button>
+            {pairCode && <div className="mt-2 text-2xl font-mono tracking-[0.3em] text-cyan-300">{pairCode}</div>}
           </div>
 
           {/* Paired browsers — R4 S05 H1: the list the R3 comment
