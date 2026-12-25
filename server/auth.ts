@@ -351,7 +351,16 @@ export function resolvePairingId(req: { headers: { cookie?: string | string[]; '
   if (PAIRING_ID_RE.test(raw)) return raw;
   const header = req.headers['x-nexus-pairing'];
   const headerVal = Array.isArray(header) ? header[0] || '' : header || '';
-  return PAIRING_ID_RE.test(headerVal) ? headerVal : null;
+  if (PAIRING_ID_RE.test(headerVal)) return headerVal;
+  // Extension bridge: a paired extension has no cookie jar; it
+  // presents its 128-bit pairing id as the Bearer token issued at
+  // pair time (extensionToken). Registry/revocation checks still
+  // apply downstream, exactly as for the header form.
+  const auth = req.headers.authorization;
+  const authVal = Array.isArray(auth) ? auth[0] || '' : auth || '';
+  const bearer = authVal.startsWith('Bearer ') ? authVal.slice(7).trim() : '';
+  const ext = bearer.startsWith('ext_') ? bearer.slice(4) : '';
+  return PAIRING_ID_RE.test(ext) ? ext : null;
 }
 
 /** R3 S01 C-1/M-6 — the owner test for owner-only gates. True ONLY

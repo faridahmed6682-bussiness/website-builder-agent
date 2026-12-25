@@ -59,7 +59,7 @@ import { canRestoreServerKeys, isKeyPoolReadFailed, isKeyPoolDocInvalid, isPoolS
 import { listCloudSessions, getCloudSession, saveCloudSession, deleteCloudSession } from './server/agent/cloudSessions.ts';
 import { claimSession, projectDirStem, countSessionsForOwner, hasSessionAccessNoClaim, listSessionIdsForOwner, withProjectDirLock, releaseSessionClaim } from './server/agent/sessionOwnership.ts';
 import { isSessionTombstoned, markSessionTombstoned } from './server/agent/sessionTombstones.ts';
-import { decodeStaticPath, isLoopbackAddress, validPort, trustProxyEnabled, isCrossSiteMutation, mintShareToken, verifyShareToken, shareTokenExpiry, normalizeRoutePath, throttleIpKey, makeLogLimiter, SlidingWindowBuckets, checkTwoBucketSets, normalizeStaticSegment, verifiedShareBucketKey, apiGuardFamily, ReservationLedger, generatedImageExtension, imageDimensionsFromHeader, MAX_UPLOAD_IMAGE_PIXELS } from './server/agent/auditPass1Guards.ts';
+import { decodeStaticPath, isLoopbackAddress, validPort, trustProxyEnabled, isCrossSiteMutation, isExtensionOrigin, isExtensionBridgePath, mintShareToken, verifyShareToken, shareTokenExpiry, normalizeRoutePath, throttleIpKey, makeLogLimiter, SlidingWindowBuckets, checkTwoBucketSets, normalizeStaticSegment, verifiedShareBucketKey, apiGuardFamily, ReservationLedger, generatedImageExtension, imageDimensionsFromHeader, MAX_UPLOAD_IMAGE_PIXELS } from './server/agent/auditPass1Guards.ts';
 import { startDeploy, getDeployJob, deployStatus, restoreDeployJobs, cancelDeployJob, flushDeployJobPersists, stopDeployProducers } from './server/agent/deployService.ts';
 import { deployHtmlFile, refreshBlogRssForSessionDir } from './server/agent/websiteDeployer.ts';
 import {
@@ -1262,16 +1262,18 @@ export async function startServer() {
     if (origin) {
       const host = req.headers.host || '';
       const allowed = allowedCorsOrigins.includes(origin)
+        || (isExtensionOrigin(origin) && isExtensionBridgePath(req.originalUrl || ''))
         || origin === `https://${host}`
         || origin === `http://${host}`;
       if (allowed) {
         res.setHeader('Access-Control-Allow-Origin', origin);
         res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Expose-Headers', 'X-Free-Lane, X-Free-Model, X-Free-Train-On-Prompts, X-Free-Caution-Lane, Retry-After, X-Request-Id');
       }
       if (req.method === 'OPTIONS') {
         if (allowed) {
           res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-          res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+          res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-nexus-pairing');
           res.setHeader('Access-Control-Max-Age', '86400');
         }
         return res.status(allowed ? 204 : 403).end();
@@ -1309,7 +1311,7 @@ export async function startServer() {
   // sandboxed preview cannot mutate the API with the owner's cookie).
   app.use('/api', (req, res, next) => {
     if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') { next(); return; }
-    if (isCrossSiteMutation(req.headers, req.headers.host || '', allowedCorsOrigins)) {
+    if (isCrossSiteMutation(req.headers, req.headers.host || '', allowedCorsOrigins, req.originalUrl || '')) {
       res.status(403).json({ success: false, error: 'Cross-site request refused.' });
       return;
     }
@@ -1692,7 +1694,7 @@ export async function startServer() {
     }
     const token = strVal(bodyRecord(req).token).trim();
     const code = strVal(bodyRecord(req).code).trim();
-    const viaCode = code !== '' && redeemPairingCode(code);
+    const viaCode = (code !== '' && redeemPairingCode(code)) || (/^\d{6}$/.test(token) && redeemPairingCode(token));
     if (!viaCode && (!token || !checkServerAuthToken(token))) {
       return res.status(401).json({ success: false, error: 'Wrong pairing code or token.', code: SERVER_AUTH_REQUIRED_CODE });
     }
@@ -1715,7 +1717,7 @@ export async function startServer() {
     const pairingId = setPairingIdCookie(req, res, { forceNew: presentedRevoked });
     // S18-M4 (R1): record the pairing server-side so the owner can list
     // and revoke it (best-effort — pairing must never fail on registry IO).
-    try { registerPairing(pairingId, { claimOwnerIfNone: false }); if (viaCode) adoptOwnerPairing(pairingId); } catch { /* registry write failed — pairing still succeeds */ }
+    try { registerPairing(pairingId, { claimOwnerIfNone: false }); if (viaCode && !isExtensionOrigin(req.headers.origin)) adoptOwnerPairing(pairingId); } catch { /* registry write failed — pairing still succeeds */ }
     // S07-H1: wait for the cloud write to land (bounded 10 s inside
     // flush) so a redeploy right after pairing cannot lose the record.
     await flushPairingRegistryToCloud();
@@ -1728,7 +1730,7 @@ export async function startServer() {
     // not, and the old bare { success: true } let the "Pair this browser"
     // button promise owner powers a second browser never got. isOwner is
     // read after registration, so it reflects the first-pair-wins rule.
-    res.json({ success: true, pairingId, isOwner: isOwnerPairing(pairingId) });
+    res.json({ success: true, pairingId, extensionToken: 'ext_' + pairingId, isOwner: isOwnerPairing(pairingId) });
   }));
   // R4 S05 H1: this browser's own pairing id + owner state, so the UI
   // can tell whether it is an owner and tag itself in the pairings list.
@@ -3198,9 +3200,10 @@ export async function startServer() {
       // Bearer token is forwarded, only when present; the field is
       // omitted entirely when absent.
       const authHeader = req.headers.authorization;
-      const bearerToken = typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+      const rawBearer = typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
         ? authHeader.slice('Bearer '.length).trim()
         : undefined;
+      const bearerToken = rawBearer && !rawBearer.startsWith('ext_') ? rawBearer : undefined;
       // FreeAI keyless free tier admission (S3, R04): caps apply
       // ONLY to a keyless non-owner non-admin turn, decided
       // server-side here before startDetachedChatTurn. Owner,

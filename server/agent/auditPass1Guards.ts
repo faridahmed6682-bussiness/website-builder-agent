@@ -49,11 +49,32 @@ export function trustProxyEnabled(env: Record<string, string | undefined>): bool
  * ('null' — e.g. a sandboxed preview iframe) without the pairing
  * header a real non-browser client presents. No Origin at all
  * (curl/app) passes — the pairing/owner gates still apply. */
+/** Browser-extension origin (Chrome/Lemur/Firefox). A web page
+ * cannot spoof this Origin; any installed extension can present
+ * one, so this only lifts the CORS/cross-site fence — pairing and
+ * owner gates still decide access. */
+export function isExtensionOrigin(origin: unknown): boolean {
+  return typeof origin === 'string'
+    && /^(?:chrome|moz)-extension:\/\/[a-z0-9][a-z0-9-]{7,127}$/i.test(origin);
+}
+
+const BRIDGE_PATHS = new Set([
+  '/api/auth/pair', '/api/auth/me', '/api/free/chat/completions',
+  '/api/free/models', '/api/gemini/chat', '/api/gemini/cancel',
+  '/api/gemini/answer-question', '/api/models/chain',
+]);
+export function isExtensionBridgePath(url: string): boolean {
+  const path = normalizeRoutePath(url);
+  return BRIDGE_PATHS.has(path) || /^\/api\/gemini\/turns\/[^/]+\/stream$/.test(path);
+}
+
 export function isCrossSiteMutation(
   headers: Record<string, string | string[] | undefined>,
   host: string,
   allowedOrigins: readonly string[],
+  url = '',
 ): boolean {
+  if (isExtensionOrigin(headers.origin) && isExtensionBridgePath(url)) return false;
   const fetchSite = String(headers['sec-fetch-site'] ?? '').toLowerCase();
   if (fetchSite === 'cross-site') return true;
   const origin = headers.origin;

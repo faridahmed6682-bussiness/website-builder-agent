@@ -495,7 +495,7 @@ export function registerFreeChatRoute(app: Express, deps: FreeChatRouteDeps): vo
     const authHeader = req.headers.authorization;
     const bearer = typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
       ? authHeader.slice('Bearer '.length).trim() : '';
-    if (bearer) {
+    if (bearer && !bearer.startsWith('ext_')) {
       try {
         const profile = await deps.verifyFirebaseIdToken(bearer);
         uid = profile.uid;
