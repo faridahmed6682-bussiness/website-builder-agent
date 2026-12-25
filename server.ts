@@ -164,7 +164,7 @@ import { registerLiveTabs, unregisterLiveTab, unregisterLiveTabsForOwner } from 
 import { searchWeb } from './server/agent/webSearch.ts';
 import { attachVoiceLive, closeAllVoiceLiveSessions, closeVoiceLiveSessionsForOwner, bindVoiceConversationIdAsync, VOICE_LIVE_MODELS } from './server/agent/voiceLive.ts';
 import { registerPairing, removePairing, revokePairing, listPairings, adoptOwnerPairing, isPairingRegistered, isPairingRevoked, isOwnerPairing, ensurePairingRegistryReady, flushPairingRegistryToCloud, canOwnerCancelRevokedWork, relinquishOwnerPairing, waitForPairingRegistryHydrated, onPairingRegistryHydrated, listRevokedPairingIds, setPairingReferenceProvider, touchPairingLastSeen } from './server/agent/pairingRegistry.ts';
-import { createPairingCode, redeemPairingCode } from './server/agent/pairingCode.ts';
+import { createPairingCode, redeemPairingCodeScoped } from './server/agent/pairingCode.ts';
 import { attachLiveScreencast, closeLiveScreencastsForOwner, acquireLiveStreamSlot, releaseLiveStreamSlot } from './server/agent/liveScreencastProxy.ts';
 import { attachUnknownUpgradeFallback } from './server/agent/upgradeFallback.ts';
 import { atomicWriteFileSync, preserveCorruptFile } from './server/agent/atomicFile.ts';
@@ -1694,7 +1694,8 @@ export async function startServer() {
     }
     const token = strVal(bodyRecord(req).token).trim();
     const code = strVal(bodyRecord(req).code).trim();
-    const viaCode = (code !== '' && redeemPairingCode(code)) || (/^\d{6}$/.test(token) && redeemPairingCode(token));
+    const viaCodeScope = (code !== '' ? redeemPairingCodeScoped(code) : null) || (/^\d{6}$/.test(token) ? redeemPairingCodeScoped(token) : null);
+    const viaCode = viaCodeScope !== null;
     if (!viaCode && (!token || !checkServerAuthToken(token))) {
       return res.status(401).json({ success: false, error: 'Wrong pairing code or token.', code: SERVER_AUTH_REQUIRED_CODE });
     }
@@ -1717,7 +1718,7 @@ export async function startServer() {
     const pairingId = setPairingIdCookie(req, res, { forceNew: presentedRevoked });
     // S18-M4 (R1): record the pairing server-side so the owner can list
     // and revoke it (best-effort — pairing must never fail on registry IO).
-    try { registerPairing(pairingId, { claimOwnerIfNone: false }); if (viaCode && !isExtensionOrigin(req.headers.origin)) adoptOwnerPairing(pairingId); } catch { /* registry write failed — pairing still succeeds */ }
+    try { registerPairing(pairingId, { claimOwnerIfNone: false }); if (viaCodeScope === 'owner' && !isExtensionOrigin(req.headers.origin)) adoptOwnerPairing(pairingId); } catch { /* registry write failed — pairing still succeeds */ }
     // S07-H1: wait for the cloud write to land (bounded 10 s inside
     // flush) so a redeploy right after pairing cannot lose the record.
     await flushPairingRegistryToCloud();
@@ -2377,7 +2378,7 @@ export async function startServer() {
     await ensurePairingRegistryReady();
     if (!isOwnerRequest(req)) return res.status(403).json({ error: 'Owner only.', code: OWNER_PAIRING_REQUIRED_CODE });
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ success: true, ...createPairingCode() });
+    res.json({ success: true, ...createPairingCode(Date.now(), bodyRecord(req).scope === 'extension' ? 'extension' : 'owner') });
   }));
   app.get('/api/auth/pairings', toAsyncHandler(async (req, res) => {
     // S07-H1: hydrate before the owner gate + list read — an

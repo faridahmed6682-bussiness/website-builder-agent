@@ -117,8 +117,12 @@ export async function fetchOwnPairingStatus(): Promise<{ pairingId: string | nul
   }
 }
 
-export async function createPairingCode(): Promise<string> {
-  const res = await fetch('/api/auth/pair-code', { method: 'POST' });
+export async function createPairingCode(scope: 'owner' | 'extension' = 'owner'): Promise<string> {
+  const res = await fetch('/api/auth/pair-code', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ scope }),
+  });
   if (!res.ok) throw new Error('not-owner');
   const d = await res.json() as { code?: string };
   if (!d.code) throw new Error('no code');

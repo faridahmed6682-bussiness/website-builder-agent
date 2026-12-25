@@ -255,6 +255,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             </div>
             <button onClick={() => { void createPairingCode().then(setPairCode).catch(() => setPairCode('')); }} className="mt-3 px-3 py-2 bg-cyan-600 hover:bg-cyan-500 text-white rounded-lg font-semibold text-[12px] cursor-pointer">DivePilot pairing code বানান</button>
+            <button onClick={() => { void createPairingCode('extension').then(setPairCode).catch(() => setPairCode('')); }} className="mt-3 ml-2 px-3 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg font-semibold text-[12px] cursor-pointer">Extension pairing code বানান</button>
             {pairCode && <div className="mt-2 text-2xl font-mono tracking-[0.3em] text-cyan-300">{pairCode}</div>}
           </div>
 
