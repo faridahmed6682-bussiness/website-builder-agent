@@ -103,7 +103,9 @@ export function mountScanRelay(
     const s = sessions.get(req.params.id);
     if (!s || s.owner !== owner) { res.status(404).json({ success: false, error: 'not-found' }); return; }
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ success: true, ready: Boolean(s.image), image: s.image, expires: s.expires });
+    const image = s.image;
+    if (image) sessions.delete(req.params.id); // consume-once
+    res.json({ success: true, ready: Boolean(image), image, expires: s.expires });
   });
 
   app.delete('/api/scan/sessions/:id', (req, res) => {
