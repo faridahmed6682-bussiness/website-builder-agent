@@ -26,6 +26,7 @@ import dotenv from 'dotenv';
 import { loadOctokit } from './server/agent/lazyDeps.ts';
 import { checkServerAuthToken, getServerAuthToken, setServerAuthCookie, clearServerAuthCookie, resolvePairingId, isOwnerRequest, requestIsHttps, setPairingIdCookie, clearPairingIdCookie, SERVER_AUTH_REQUIRED_CODE } from './server/auth.ts';
 import { scrubKeyMaterial, installConsoleScrub, scrubbedErrorText, KEY_MATERIAL_RE } from './server/agent/keyScrub.ts';
+import { mountScanRelay } from './server/scanRelay.ts';
 import { formatMemoryUsage, heapLimitsSummary, startMemorySampler } from './server/agent/memoryInstrumentation.ts';
 import {
   executeServerTool,
@@ -1537,6 +1538,13 @@ export async function startServer() {
     next();
   });
   app.use(express.json({ limit: '2mb' }));
+  mountScanRelay(app, {
+    ownerOf: (req) => {
+      const id = resolvePairingId(req);
+      return id && isPairingRegistered(id) && !isPairingRevoked(id) ? id : null;
+    },
+    publicOrigin: (req) => `${requestIsHttps(req) ? 'https' : 'http'}://${req.headers.host}`,
+  });
   // Pass2 B28-L4: 5xx/error log lines are rate-limited with a
   // suppressed-count summary (a flood used to bury the log).
   const api5xxLog = makeLogLimiter((line: string) => console.error(line));

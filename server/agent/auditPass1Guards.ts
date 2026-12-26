@@ -65,7 +65,8 @@ const BRIDGE_PATHS = new Set([
 ]);
 export function isExtensionBridgePath(url: string): boolean {
   const path = normalizeRoutePath(url);
-  return BRIDGE_PATHS.has(path) || /^\/api\/gemini\/turns\/[^/]+\/stream$/.test(path);
+  return BRIDGE_PATHS.has(path) || /^\/api\/gemini\/turns\/[^/]+\/stream$/.test(path)
+    || path === '/api/scan/sessions' || /^\/api\/scan\/sessions\/[^/]+$/.test(path);
 }
 
 export function isCrossSiteMutation(
